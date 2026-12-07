@@ -7,6 +7,9 @@ vec4 mainImage(vec2 fragCoord, float time)
 - fragCoord：像素 UV，0~1，**左下原点、y 向上**（与 Shadertoy/OpenGL 一致：(0,0) 在左下，(1,1) 在右上，y=0 是画面底部）——不是 AE 的左上原点
 - time：合成时间（秒）；返回值 vec4 像素颜色（RGBA）
 
+返回值按**输入 alpha**（蒙版与上游效果之后）缩放（预乘口径）：只能减少覆盖，不能增加；
+全透明图层上生成请改挂不透明层。
+
 ## 内置变量（宿主已声明，直接使用，禁止重新声明；唯一例外见下方 iChannel1/2/3 那行与硬性规则 2） <!-- topic:builtins -->
 - uniform sampler2D iChannel0  —— 输入图层当前帧（用 texture(iChannel0, uv) 采样，uv 为 0~1 坐标）
 - uniform sampler2D iChannel1/2/3 —— 可选：映射图层（合成里另选一个图层当输入），**唯一要你自己声明才启用的内置** → 见「映射图层」节

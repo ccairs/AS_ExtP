@@ -307,6 +307,7 @@
         var _handlers = {};
         var _destroyed = false;
         var _busy = false;
+        var _relinkAbort = null;   // 当前重定位扫描的停止入口（销毁/停用时解除暂停等待）
         var _selectGen = 0;   // _onSelect 重入防护：每次选中自增，异步回调比对代龄丢弃过期者
         var IMPORT_WARN_COUNT = 100;   // 批量导入文件数超此值，先弹确认提示
         var NOTICE_THRESHOLD = 20;     // 批量操作超过此数量才显示进度条（少量操作静默处理）
@@ -662,12 +663,16 @@
         var btnArchive = _mkBtn(AEI18n.t('归档区'), 'secondary');
         btnArchive.title = AEI18n.t('查看归档区（7 天后自动清理，可恢复/立即清理）');
         btnArchive.addEventListener('click', function () { _openArchivePanel(); });
+        var btnRelink = _mkBtn(AEI18n.t('定位丢失'), 'secondary');
+        btnRelink.title = AEI18n.t('为丢失素材指定新位置：选文件自动匹配同目录与同结构路径；选文件夹则递归查找同名文件');
+        btnRelink.addEventListener('click', function () { _relinkByFolder(); });
         var btnCleanMissing = _mkBtn(AEI18n.t('清理索引'), 'secondary');
         btnCleanMissing.title = AEI18n.t('清理丢失索引（原文件不存在但索引仍在的条目）');
         btnCleanMissing.addEventListener('click', function () {
             _cleanMissing();
         });
         tb.appendChild(btnArchive);
+        tb.appendChild(btnRelink);
         tb.appendChild(btnCleanMissing);
         tb.appendChild(btnClearCache);
         pane.appendChild(tb);
@@ -792,14 +797,30 @@
             renderItemContextmenu: function (item, x, y) {
                 var r = item._raw || item;
                 var count = _tv.getSelectedCount();
+                var anyMissing = !!r.missing;
                 var menu;
                 if (count > 1) {
+                    // 多选里只要有一个丢失条目就给出批量重定位入口（对全部丢失条目生效）
+                    var selIds = _tv.getSelectedIds();
+                    var all = store.list();
+                    for (var si = 0; si < selIds.length && !anyMissing; si++) {
+                        for (var ai = 0; ai < all.length; ai++) {
+                            if (all[ai].id === selIds[si] && all[ai].missing) { anyMissing = true; break; }
+                        }
+                    }
                     menu = [
                         { label: '导入AE (' + count + ')', action: 'batchImportAE' },
                         { label: '归档选中 (' + count + ')', action: 'batchDelete', danger: true }
                     ];
+                    if (anyMissing) menu.unshift({ label: AEI18n.t('重新定位丢失素材…'), action: 'relinkFolder' });
                 } else {
                     menu = [{ label: AEI18n.t('重命名'), action: 'rename' }];
+                    if (r.missing) {
+                        menu.unshift(
+                            { label: AEI18n.t('重新定位…'), action: 'relinkFile' },
+                            { label: AEI18n.t('从文件夹查找…'), action: 'relinkFolder' }
+                        );
+                    }
                     if (r.type === 'video' || r.type === 'image') menu.push({ label: AEI18n.t('全屏播放'), action: 'fullscreen' });
                     menu.push({ label: AEI18n.t('导入AE'), action: 'importToAE' });
                     menu.push({ label: AEI18n.t('打开所在位置'), action: 'openLocation' });
@@ -808,6 +829,12 @@
                 global.AEAssetsShared.showAssetsMenu(x, y, menu, function (act) {
                     if (act === 'batchDelete') _batchDelete();
                     else if (act === 'batchImportAE') _batchImportAE();
+                    else if (act === 'relinkFile') _relinkByFile(r.id);
+                    else if (act === 'relinkFolder') {
+                        var scope = (count > 1) ? _tv.getSelectedIds() : [r.id];
+                        if (r.missing && scope.indexOf(r.id) === -1) scope.push(r.id);
+                        _relinkByFolder(scope);
+                    }
                     else if (act === 'rename') _tv.beginRename(item.id);
                     else if (act === 'fullscreen') _fullscreen(item.id);
                     else if (act === 'importToAE') _importToAE(item.id).catch(function (e) { if (global.AEToast) AEToast.error(AEI18n.t('导入AE失败: ') + (e.message || e)); });
@@ -830,7 +857,11 @@
             if (_coverPv) return _coverPv;
             var SH = global.AEAssetsShared;
             if (!SH || typeof SH.createPreviewStore !== 'function') return null;
-            _coverPv = SH.createPreviewStore({ AEFS: global.AEFS, dataDir: dataDir, lib: 'asset-refs' });
+            _coverPv = SH.createPreviewStore({
+                AEFS: global.AEFS, dataDir: dataDir, lib: 'asset-refs',
+                // 滚动中暂停缩略图/封面生成（滚动帧优先），停止后由 onScrollIdle → resume 续跑
+                shouldPause: function () { return !!(_tv && _tv.isScrolling && _tv.isScrolling()); }
+            });
             return _coverPv;
         }
 
@@ -859,12 +890,18 @@
                 if (!u) return null;
                 if (r.type === 'image') {
                     // 序列帧首帧多为 4K 级 PNG：网格缩略图走降采样缓存（异步产出），
-                    // 生成期间不加载原图——原图整批解码会卡滚动
+                    // 生成期间不加载原图——原图整批解码会卡滚动。
+                    // 发起时机交给树层：格子进视口才调用 asyncThumb（见 treeView._whenVisible）；
+                    // 渲染时就发起会让整批离屏格子排队读图，滚到的地方反而要等前面跑完。
                     if (r.sequence) {
-                        var st = _coverStore();
-                        var p = (st && typeof st.ensureImageCover === 'function')
-                            ? st.ensureImageCover(r.id, r.originalPath) : null;
-                        return { url: u, asyncThumbUrl: p || Promise.resolve(null) };
+                        return {
+                            url: u,
+                            asyncThumb: function () {
+                                var st = _coverStore();
+                                return (st && typeof st.ensureImageCover === 'function')
+                                    ? st.ensureImageCover(r.id, r.originalPath) : null;
+                            }
+                        };
                     }
                     return { url: u };
                 }
@@ -882,6 +919,8 @@
                 if (!p) return null;
                 return pv.ensureVideoCover(it.id, p);
             },
+            // 滚动停止后恢复被暂停的缩略图/封面生成队列（与 _coverStore 的 shouldPause 成对）
+            onScrollIdle: function () { if (_coverPv) _coverPv.resume(); },
             // 网格视频格子解码失败（CEF 88 解不了 HEVC 等）→ 转码兜底后换源播放。
             // 与详情区/全屏同一条转码链（transcodeMov 有磁盘缓存，第二次起直接命中）。
             // hint：treeView 给的转码文案句柄（`show(text)/hide()`），位置与生命周期都在那一层。
@@ -1435,14 +1474,27 @@
             return { originalPath: path, mime: file.type, size: file.size || 0, folder: folder };
         }
 
+        function _treeItems() {
+            return store.list().map(function (it) {
+                return { id: it.id, name: it.name, folder: it.folder, type: it.type, _raw: it };
+            });
+        }
+
         function _refresh() {
             if (_destroyed) return;
-            _tv.render(store.list().map(function (it) {
-                return { id: it.id, name: it.name, folder: it.folder, type: it.type, _raw: it };
-            }));
+            _tv.render(_treeItems());
             // 归档区按钮计数（删除=归档）
             var archN = _archivedCount();
             btnArchive.textContent = archN > 0 ? (AEI18n.t('归档区 (') + archN + ')') : AEI18n.t('归档区');
+        }
+
+        // 重新定位后只更新行数据：renderList 不重置选中集与滚动位置，详情随后按新路径重绘。
+        // 备注正在输入时跳过详情重建，避免 textarea 被整段替换、未失焦的输入丢失。
+        function _refreshListOnly() {
+            if (_destroyed) return;
+            _tv.renderList(_treeItems());
+            if (_notesEditing) return;
+            if (_tv.refreshDetail) _tv.refreshDetail();
         }
 
         function _onSelect(id) {
@@ -1562,6 +1614,10 @@
                 + '</div></div>'
                 // 操作按钮
                 + '<div class="assets-detail-actions">'
+                + (r.missing
+                    ? '<button class="btn btn-slice secondary" data-act="relink" data-id="' + _esc(r.id) + '">' + AEI18n.t('重新定位') + '</button>'
+                        + '<button class="btn btn-slice secondary" data-act="relinkFolder" data-id="' + _esc(r.id) + '">' + AEI18n.t('从文件夹查找…') + '</button>'
+                    : '')
                 + '<button class="btn btn-slice secondary" data-act="importAE" data-id="' + _esc(r.id) + '">' + AEI18n.t('导入AE') + '</button>'
                 + '<button class="btn btn-slice secondary" data-act="delete" data-id="' + _esc(r.id) + '">' + AEI18n.t('归档') + '</button>'
                 + '</div>'
@@ -1594,6 +1650,8 @@
         function _handleDetailAction(act, id) {
             if (act === 'fullscreen') _fullscreen(id);
             else if (act === 'importAE') _importToAE(id).catch(function (e) { if (global.AEToast) AEToast.error(AEI18n.t('导入AE失败: ') + (e.message || e)); });
+            else if (act === 'relink') _relinkByFile(id);
+            else if (act === 'relinkFolder') _relinkByFolder([id]);
             else if (act === 'delete') _delete(id);
         }
 
@@ -1635,6 +1693,275 @@
                     if (global.AEToast) AEToast.success(AEI18n.t('已归档「') + it.name + AEI18n.t('」（7 天后自动清理）'));
                 }).catch(function (e) { _busy = false; if (global.AEToast) AEToast.error(AEI18n.t('归档失败: ') + (e && e.message ? e.message : e)); });
             });
+        }
+
+        // ── 丢失素材重新定位 ──
+        // 文件模式：为锚点选新文件 → 先按旧目录到新目录映射同源目录（含子目录），
+        //   再在新文件所在目录按同名补齐；文件夹模式：递归扫描选定目录，
+        //   按同名 + 路径尾部重合度/体积评分匹配，同名并列不猜。
+        function _findItem(id) {
+            var list = store.list();
+            var key = String(id);
+            for (var i = 0; i < list.length; i++) {
+                if (String(list[i].id) === key) return list[i];
+            }
+            return null;
+        }
+
+        function _relinkTool() {
+            var SH = global.AEAssetsShared;
+            if (!SH || typeof SH.createRefRelinker !== 'function') return null;
+            return SH.createRefRelinker({ AEFS: global.AEFS });
+        }
+
+        // 限定本次重定位的条目：scopeIds 为空 = 全库丢失素材
+        function _scopeMissing(items, scopeIds) {
+            if (!scopeIds || !scopeIds.length) return items;
+            var wanted = {};
+            for (var i = 0; i < scopeIds.length; i++) wanted[String(scopeIds[i])] = true;
+            return items.filter(function (it) { return !!wanted[String(it.id)]; });
+        }
+
+        // 复用素材入库的 originalPath 字符校验：AEFS 探不到的路径不得写回索引
+        function _pathRejected(p) {
+            var SH = global.AEAssetsShared;
+            return (SH && typeof SH.checkOriginalPath === 'function') ? SH.checkOriginalPath(p) : null;
+        }
+
+        function _relinkByFile(id) {
+            if (_busy) { if (global.AEToast) AEToast.warn(AEI18n.t('正在执行操作，请等待')); return; }
+            if (!_relinkTool()) { if (global.AEToast) AEToast.warn(AEI18n.t('重新定位不可用')); return; }
+            var it = _findItem(id);
+            if (!it) { if (global.AEToast) AEToast.error(AEI18n.t('素材不存在')); return; }
+            if (!it.missing) { if (global.AEToast) AEToast.info(AEI18n.t('该素材已可访问，无需重新定位')); return; }
+            if (!global.AEPickGuard || typeof global.AEPickGuard.pickFile !== 'function') {
+                if (global.AEToast) AEToast.warn(AEI18n.t('文件选择不可用'));
+                return;
+            }
+            var started = global.AEPickGuard.pickFile({
+                title: AEI18n.t('重新定位素材'),
+                filter: AEI18n.t('所有文件:*.*')
+            }, function (picked) {
+                if (!picked || _destroyed) return;
+                var pickedType = (global.AEAssetsShared && typeof global.AEAssetsShared.detectType === 'function')
+                    ? global.AEAssetsShared.detectType(picked, '') : null;
+                if (!pickedType) {
+                    if (global.AEToast) AEToast.warn(AEI18n.t('不支持的类型: ') + picked);
+                    return;
+                }
+                var badPath = _pathRejected(picked);
+                if (badPath) {
+                    if (global.AEToast) AEToast.warn(String(badPath) + '：' + picked);
+                    return;
+                }
+                _runRelink({ anchorId: it.id, newPath: picked });
+            });
+            if (started === false && global.AEToast) AEToast.warn(AEI18n.t('正在执行操作，请等待'));
+        }
+
+        function _relinkByFolder(scopeIds) {
+            if (_busy) { if (global.AEToast) AEToast.warn(AEI18n.t('正在执行操作，请等待')); return; }
+            if (!_relinkTool()) { if (global.AEToast) AEToast.warn(AEI18n.t('重新定位不可用')); return; }
+            if (!global.AEPickGuard || typeof global.AEPickGuard.pickFolder !== 'function') {
+                if (global.AEToast) AEToast.warn(AEI18n.t('文件选择不可用'));
+                return;
+            }
+            // 先刷新丢失标记：目标范围内没有丢失条目就不弹目录选择框
+            _busy = true;
+            var scanNotice = global.AENotice ? global.AENotice.show({
+                id: 'assets-refs-relink-scan',
+                title: AEI18n.t('扫描丢失素材'),
+                message: AEI18n.t('正在扫描丢失文件…'),
+                tone: 'info',
+                dismissible: false
+            }) : null;
+            store.scanMissing().catch(function () { return null; }).then(function () {
+                if (scanNotice) { try { scanNotice.close(); } catch (_) {} }
+                _busy = false;
+                if (_destroyed) return;
+                if (!_scopeMissing(store.listMissing(), scopeIds).length) {
+                    if (global.AEToast) AEToast.info(AEI18n.t('没有丢失的素材'));
+                    return;
+                }
+                _refreshListOnly();
+                var started = global.AEPickGuard.pickFolder({
+                    title: AEI18n.t('选择包含丢失素材的文件夹')
+                }, function (dir) {
+                    if (!dir || _destroyed) return;
+                    _runRelink({ root: dir, skipScan: true, scopeIds: scopeIds });
+                });
+                if (started === false && global.AEToast) AEToast.warn(AEI18n.t('正在执行操作，请等待'));
+            });
+        }
+
+        function _relinkResultNotice(res, relinked, scopeIds) {
+            var rest = _scopeMissing(store.listMissing(), scopeIds).length;
+            var suffix = '';
+            if (res && res.ambiguous && res.ambiguous.length) {
+                suffix += AEI18n.t('；{n} 个同名文件有多个候选，未自动匹配', { n: res.ambiguous.length });
+            }
+            if (res && res.errors) suffix += AEI18n.t('；部分目录读取失败，结果可能不完整');
+            if (rest) suffix += AEI18n.t('；仍有 {n} 个未找到', { n: rest });
+            if (res && res.truncated) suffix += AEI18n.t('；扫描达到上限，结果可能不完整');
+            if (!global.AEToast) return;
+            if (relinked > 0) AEToast.success(AEI18n.t('已重新定位 {n} 个素材', { n: relinked }) + suffix);
+            else AEToast.warn(AEI18n.t('未找到可匹配的素材') + suffix);
+        }
+
+        function _runRelink(opts) {
+            if (_busy) { if (global.AEToast) AEToast.warn(AEI18n.t('正在执行操作，请等待')); return; }
+            var tool = _relinkTool();
+            if (!tool) { if (global.AEToast) AEToast.warn(AEI18n.t('重新定位不可用')); return; }
+            opts = opts || {};
+            var anchorId = opts.anchorId || null;
+            var scopeIds = opts.scopeIds || null;
+            _busy = true;
+            var notice = null;
+            var scanNotice = null;
+            var cancelled = false;
+            var paused = false;
+            var scannedDirs = 0;
+            var resumeWaiters = [];
+            var lastTick = 0;
+
+            function _flushResume() {
+                var waiters = resumeWaiters;
+                resumeWaiters = [];
+                for (var i = 0; i < waiters.length; i++) {
+                    try { waiters[i](); } catch (_) {}
+                }
+            }
+            function _waitIfPaused() {
+                if (!paused) return null;
+                return new Promise(function (resolve) { resumeWaiters.push(resolve); });
+            }
+            function _stopScan() {
+                cancelled = true;
+                paused = false;
+                _flushResume();
+            }
+            function _showScanNotice() {
+                if (!global.AENotice) return;
+                var message = paused
+                    ? AEI18n.t('已暂停')
+                    : AEI18n.t('正在扫描… 已检查 {n} 个目录', { n: scannedDirs });
+                var actions = paused
+                    ? [
+                        { label: AEI18n.t('恢复'), type: 'primary', keepOpen: true, onClick: function () { paused = false; _flushResume(); _showScanNotice(); } },
+                        { label: AEI18n.t('停止'), type: 'secondary', keepOpen: false, onClick: _stopScan }
+                    ]
+                    : [
+                        { label: AEI18n.t('暂停'), type: 'secondary', keepOpen: true, onClick: function () { paused = true; _showScanNotice(); } },
+                        { label: AEI18n.t('停止'), type: 'secondary', keepOpen: false, onClick: _stopScan }
+                    ];
+                notice = global.AENotice.show({
+                    id: 'assets-refs-relink',
+                    title: AEI18n.t('扫描丢失素材'),
+                    message: message,
+                    tone: 'info',
+                    dismissible: false,
+                    actions: actions
+                });
+            }
+            function _closeNotice() {
+                if (!notice) return;
+                try { notice.close(); } catch (_) {}
+                notice = null;
+            }
+            function _closeScanNotice() {
+                if (!scanNotice) return;
+                try { scanNotice.close(); } catch (_) {}
+                scanNotice = null;
+            }
+            function _progress(st) {
+                scannedDirs = (st && st.dirs) || scannedDirs;
+                if (!notice || paused) return;
+                var now = Date.now();
+                if (now - lastTick < 250) return;
+                lastTick = now;
+                try {
+                    global.AENotice.update('assets-refs-relink', {
+                        message: AEI18n.t('正在扫描… 已检查 {n} 个目录', { n: scannedDirs })
+                    });
+                } catch (_) {}
+            }
+
+            return Promise.resolve()
+                .then(function () {
+                    if (opts.skipScan) return null;
+                    // 扫描丢失标记可能涉及全库：给一张不可取消的短卡片，避免点完没有反馈
+                    if (global.AENotice) {
+                        scanNotice = global.AENotice.show({
+                            id: 'assets-refs-relink-scan',
+                            title: AEI18n.t('扫描丢失素材'),
+                            message: AEI18n.t('正在扫描丢失文件…'),
+                            tone: 'info',
+                            dismissible: false
+                        });
+                    }
+                    return store.scanMissing().catch(function () { return null; }).then(function () {
+                        _closeScanNotice();
+                    });
+                })
+                .then(function () {
+                    if (_destroyed) return null;
+                    var missing = _scopeMissing(store.listMissing(), scopeIds);
+                    if (!missing.length) {
+                        if (global.AEToast) AEToast.info(AEI18n.t('没有丢失的素材'));
+                        return null;
+                    }
+                    var anchor = anchorId ? _findItem(anchorId) : null;
+                    if (anchorId && (!anchor || !anchor.missing)) {
+                        if (global.AEToast) AEToast.info(AEI18n.t('该素材已可访问，无需重新定位'));
+                        return null;
+                    }
+                    if (!anchorId) {
+                        scannedDirs = 0;
+                        paused = false;
+                        _relinkAbort = _stopScan;
+                        _showScanNotice();
+                    }
+                    var plan = anchorId
+                        ? tool.planByAnchor(missing, anchor.originalPath, opts.newPath, {})
+                        : tool.planByFolder(missing, opts.root, {
+                            isCancelled: function () { return cancelled || _destroyed; },
+                            waitIfPaused: _waitIfPaused,
+                            onProgress: _progress
+                        });
+                    return plan.then(function (res) {
+                        if (_destroyed) return null;
+                        if (!res || res.cancelled || cancelled) {
+                            if (!_destroyed && cancelled && global.AEToast) AEToast.info(AEI18n.t('已取消'));
+                            return null;
+                        }
+                        var usable = [];
+                        for (var mi = 0; mi < res.matches.length; mi++) {
+                            if (!_pathRejected(res.matches[mi].path)) usable.push(res.matches[mi]);
+                        }
+                        if (!usable.length) {
+                            _relinkResultNotice(res, 0, scopeIds);
+                            return null;
+                        }
+                        var entries = usable.map(function (m) {
+                            return { id: m.item.id, path: m.path, size: m.size };
+                        });
+                        return store.relinkBatch(entries).then(function (r) {
+                            if (_destroyed) return;
+                            _refreshListOnly();
+                            if (anchorId) { try { _tv.select(anchorId); } catch (_) {} }
+                            _relinkResultNotice(res, (r && r.relinked) ? r.relinked : 0, scopeIds);
+                        });
+                    });
+                })
+                .catch(function (e) {
+                    if (!_destroyed && global.AEToast) AEToast.error(AEI18n.t('重新定位失败: ') + (e && e.message ? e.message : e));
+                })
+                .then(function () {
+                    if (_relinkAbort === _stopScan) _relinkAbort = null;
+                    _closeScanNotice();
+                    _closeNotice();
+                    _busy = false;
+                });
         }
 
         async function _cleanMissing() {
@@ -1934,6 +2261,8 @@
 
         function destroy() {
             _destroyed = true;
+            // 扫描暂停时 waitIfPaused 的 Promise 仍挂着：先停止并唤醒，避免扫描协程常驻
+            if (_relinkAbort) { try { _relinkAbort(); } catch (_) {} _relinkAbort = null; }
             _closeLightbox();
             if (_currentMovPlayer) { _currentMovPlayer.destroy(); _currentMovPlayer = null; }
             _stopPreviewPlayback();   // 卸载前停掉详情预览的自动播放（移除元素不会自动暂停）

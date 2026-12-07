@@ -90,9 +90,30 @@ void test_slot_row_band() {
     std::cout << "PASS test_slot_row_band\n";
 }
 
+// —— 分量数 vs 行数：按分量遍历的路径（关键帧打键/删键/键状态聚合）必须用
+// slotCompCount——色块控件单行画 1 行，但 vec3/vec4 仍是 3/4 个隐藏参数。
+// 这条曾写成"用行数当分量数"，表现为「颜色打关键帧只改变第一个分量」。
+void test_slot_comp_count() {
+    const glsl::Param f = mkParam(glsl::ParamType::Float, "uSpeed");
+    const glsl::Param v2 = mkParam(glsl::ParamType::Vec2, "uOffset");
+    const glsl::Param v2c = mkParam(glsl::ParamType::Vec2, "tint");
+    const glsl::Param v3 = mkParam(glsl::ParamType::Vec3, "uDir");
+    const glsl::Param v3c = mkParam(glsl::ParamType::Vec3, "fillColor");
+    const glsl::Param v4 = mkParam(glsl::ParamType::Vec4, "uColor");
+    assert(host::slotCompCount(f) == 1 && host::slotUiRows(f) == 1);
+    assert(host::slotCompCount(v2) == 2 && host::slotUiRows(v2) == 2);
+    assert(host::slotCompCount(v3) == 3 && host::slotUiRows(v3) == 3);
+    // 颜色命名的向量走色块单行：行数 1，但分量数必须仍是 2/3/4
+    assert(host::slotUiRows(v2c) == 1 && host::slotCompCount(v2c) == 2);
+    assert(host::slotUiRows(v3c) == 1 && host::slotCompCount(v3c) == 3);
+    assert(host::slotUiRows(v4) == 1 && host::slotCompCount(v4) == 4);
+    std::cout << "PASS test_slot_comp_count\n";
+}
+
 } // namespace
 
 void runSlotUiLayoutTests() {
     test_slot_ui_rows();
     test_slot_row_band();
+    test_slot_comp_count();
 }

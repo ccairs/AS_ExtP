@@ -50,6 +50,7 @@ add_library(as_effect_host MODULE
     src/aeLights.cpp
     src/aeParams.cpp
     src/customUI.cpp
+    src/paramKeyframes.cpp
     src/i18n.cpp
     ../shared/i18n/i18nRuntime.cpp
     "${AEFX_SDK_PATH}/Examples/Util/AEFX_SuiteHelper.c"
@@ -121,6 +122,8 @@ add_executable(glsl_core_tests
     tests/test_crash_forensics.cpp
     tests/test_param_map.cpp
     tests/test_acp_name.cpp
+    tests/test_frame_window.cpp
+    tests/test_param_keyframe_policy.cpp
     tests/test_i18n.cpp
     src/i18n.cpp
     ../shared/i18n/i18nRuntime.cpp

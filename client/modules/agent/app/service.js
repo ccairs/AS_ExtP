@@ -769,6 +769,7 @@ function updatePreviewScriptFromAgent(script, opts) {
             }
         } catch (_) {}
     }
+    // 两族提交都不改右抽屉显隐：抽屉展开/收起只由交互操作与模式切换决定。
     // GLSL 写入 shaderDraft（不写 script 的 previewDraft），也不走 script 的 prism 高亮
     if (!isShaderPreview) {
         try {
@@ -778,7 +779,8 @@ function updatePreviewScriptFromAgent(script, opts) {
                 previewDraft: generatedScript
             });
         } catch (_) {}
-        togglePreviewDrawer(true);
+        // 产物 pane 存的是上一次运行的执行体：预览区被提交替换后不再对应，标过期
+        markProductPaneStale();
         highlightCode(true);
     } else {
         // 提交即持久化 shaderDraft（与 main.js setPreviewCode 同款）：否则模块 unmount→重进时
@@ -791,7 +793,6 @@ function updatePreviewScriptFromAgent(script, opts) {
                 shaderDraft: generatedScript
             });
         } catch (_) {}
-        // 提交不改右抽屉显隐：抽屉展开/收起只由交互操作与模式切换决定。
     }
     // 是否真的落进了目标区：目标元素缺失时返回 false，提交工具据此报错而不是回 passed
     // （跳过写入仍报成功会变成"回执描述的内容没进预览区"这类静默失败）

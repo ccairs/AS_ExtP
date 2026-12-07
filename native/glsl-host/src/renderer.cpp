@@ -13,6 +13,7 @@
 #include "glCtxGenPolicy.h"  // 代际自增判据纯逻辑（可单测）
 #include "solverKeyIdentity.h"  // 谱系指纹哈希内核 + 实例身份混入（纯逻辑，见 tests/test_solver_key_identity.cpp）
 #include "solverMaskPolicy.h" // 时变掩码三态更新策略（可单测，见 tests/test_solver_mask_policy.cpp）
+#include "frameWindow.h"     // 渲染窗口：buffer 与图层画面的换算（可单测，见 tests/test_frame_window.cpp）
 #include "uniformParser.h"
 #include "errorLog.h"
 #include "errorFrame.h"
@@ -282,17 +283,19 @@ struct GLLock {
 // 实现见 pixelConvert.cpp（向量化实现，本文件依赖
 // glad/AE SDK，测试链接不进去）。本包装只做尺寸适配；「行列取最小值防越界」与
 // 通道重排/翻转/归一化语义都在被调函数内（tests/test_pixel_convert.cpp 守着）。
-static void writeOutputWorld(PF_LayerDef* output, const float* back, A_long W, A_long H) {
+static void writeOutputWorld(PF_LayerDef* output, const float* back, A_long W, A_long H,
+                             int32_t offX, int32_t offY) {
     host::writeOutputWorld(output->data, (int32_t)output->rowbytes,
                            (int32_t)output->width, (int32_t)output->height,
                            back, (int32_t)W, (int32_t)H,
-                           detectDepth(output->rowbytes, output->width));
+                           detectDepth(output->rowbytes, output->width), offX, offY);
 }
 
 // 帧缓冲复用：单上下文串行化下共享，避免每帧 2×W×H×4 float 堆分配抖动
 //（1280×1280 下每帧约 52MB，30fps 播放时会造成大量分配/释放与堆碎片）
 static std::vector<float> s_frameRgba;
 static std::vector<float> s_frameBack;
+static std::vector<float> s_frameAlpha;   // CPU 侧 alpha 收口的源帧 alpha（窗口尺寸）
 static std::vector<unsigned char> s_frameBytes8;   // 8bit 直取路径的读回缓冲（见 rf-u8 段）
 
 // 离屏 FBO：隐藏窗口默认 framebuffer 只有 8×8，直接渲染再读回
@@ -1572,6 +1575,8 @@ std::string buildFragmentSource(const char* glslSource, bool iteratePass) {
           "}\n"
         : "\nvoid main() {\n"
           "    fragColor = mainImage(vUv, uTime);\n"
+          // 输出按输入 alpha 收口（预乘口径：RGB 与 A 同乘），覆盖度不超过输入。
+          "    fragColor *= texture(iChannel0, vUv).a;\n"
           "}\n";
     return fs;
 }
@@ -1583,12 +1588,21 @@ std::string buildFragmentSource(const char* glslSource, bool iteratePass) {
 // 循环体移出本文件并向量化（renderer.cpp 依赖 glad/AE SDK，
 // 单测链接不进去；抽出的 TU 可被 glsl_core_tests 直接做逐位等价性验证）。
 // 本包装只负责尺寸适配（A_long → int32_t）与缓冲扩容。
+static void convertWorldToRgba(const PF_LayerDef* src, const host::FrameWindow& win,
+                               std::vector<float>& rgba) {
+    const int32_t w = win.width, h = win.height;
+    if (w <= 0 || h <= 0) { rgba.clear(); return; }
+    rgba.resize((size_t)w * h * 4);
+    host::convertWorldToRgba(src->data, (int32_t)src->rowbytes, w, h,
+                             detectDepth(src->rowbytes, src->width), rgba.data(),
+                             win.offsetX, win.offsetY);
+}
+
+// 整块 world 上传（映射图层：按图层参数检出，该通道不经过 SmartFX 请求、world 不带扩边，
+// 故不看 origin）
 static void convertWorldToRgba(const PF_LayerDef* src, std::vector<float>& rgba) {
-    const A_long W = src->width, H = src->height;
-    if (W <= 0 || H <= 0) { rgba.clear(); return; }
-    rgba.resize((size_t)W * H * 4);
-    host::convertWorldToRgba(src->data, (int32_t)src->rowbytes, (int32_t)W, (int32_t)H,
-                             detectDepth(src->rowbytes, src->width), rgba.data());
+    convertWorldToRgba(src, host::FrameWindow{0, 0, (int)src->width, (int)src->height, false},
+                       rgba);
 }
 
 // GPU / GL 版本信息写一次诊断日志。只在 gladLoadGL 成功后调用：glGetString 等
@@ -1650,7 +1664,8 @@ PF_Err renderFrame(PF_InData* in_data, PF_OutData* out_data,
                    const PF_LayerDef* const* historyLayers,
                    int historyCount,
                    double solveGeneration,
-                   uint64_t instanceInstanceId) {
+                   uint64_t instanceInstanceId,
+                   bool inputSolid) {
     (void)out_data;
     std::string err; // 本帧错误文本
     if (errorLogCap) errorLogOut[0] = 0;
@@ -1818,7 +1833,93 @@ PF_Err renderFrame(PF_InData* in_data, PF_OutData* out_data,
     // 失败占位帧走 GDI 光栅化（不触 GL 清除色），
     // 故无需 clearColor 快照-还原。
 
-    const A_long W = src->width, H = src->height;
+    // —— 渲染窗口：uv / uResolution / uAspect 以图层画面为基准 ——
+    // AE 下发的 buffer 未必等于画面：可能更大（效果链要求扩边时 origin 为负），也可能只
+    // 是画面的一块（查看器 ROI / 分块请求时 origin 非负、buffer 小于画面）。渲染目标恒为
+    // 整幅画面——shader 的 uv 只有相对整幅画面才有意义，按子块渲染会把图案压进那块矩形。
+    // 输入取 buffer ∩ 画面放到画面对应位置（未覆盖处留透明黑），输出按 world ∩ 画面回写，
+    // 输出 buffer 里画面之外的余量原样透传（换算与回退条件见 frameWindow.h）。
+    const bool downsample1to1 = in_data
+        ? (in_data->downsample_x.num == in_data->downsample_x.den &&
+           in_data->downsample_y.num == in_data->downsample_y.den)
+        : false;
+    // 窗口按各 world 自己的 origin/尺寸算：同一个图层、同一次请求，两侧几何通常一致，
+    // 但不假设一致（输出只按自己的世界回写）。
+    auto makeWindow = [&](const PF_LayerDef* world) {
+        return host::frameWindowOf((int)world->origin_x, (int)world->origin_y,
+                                   (int)world->width, (int)world->height,
+                                   in_data ? (int)in_data->width : 0,
+                                   in_data ? (int)in_data->height : 0,
+                                   downsample1to1);
+    };
+    const host::FrameWindow win = makeWindow(src);
+    const host::FrameWindow outWin = makeWindow(output);
+    if (outWin.renderW != win.renderW || outWin.renderH != win.renderH) {
+        // 两侧渲染基准不一致（只可能出自回退口径：输入/输出 buffer 尺寸不同）：按输出
+        // 自己的世界回写更安全，渲染目标仍取输入侧（上传与着色器都按它）。
+        rfLog("rf-window-geo-mismatch",
+              (long)(outWin.renderW * 10000 + outWin.renderH));
+    }
+    // 输出 buffer 里画面之外的余量靠「输入整块拷到输出」透传：该拷贝不做 origin 换算，
+    // 只在两侧 world 几何完全一致时正确——不一致时不猜位置，只落日志。
+    const bool passGeomMatch = outWin.offsetX == win.offsetX && outWin.offsetY == win.offsetY &&
+                               outWin.width == win.width && outWin.height == win.height;
+    auto passThroughMargins = [&]() {
+        if (!outWin.cropped) return;
+        if (passGeomMatch) { copyInputToOutput(src, output); return; }
+        rfLog("rf-passcopy-skip", 0);
+    };
+    {
+        // 窗口签名（变化时才落一行）：扩边/局部请求取证——AE 实际下发的 origin / buffer
+        // 尺寸 / 采样比，以及两侧换算出的窗口与渲染目标。src_origin 与 out_origin 分别
+        // 对应输入与输出 world；pre_src_origin 是 in_data 里「前序效果改过 buffer 尺寸」
+        // 的信道，三者一起看才能区分「AE 未填」与「本次没有扩边」。
+        char detail[460];
+        std::snprintf(detail, sizeof(detail),
+                      "src[off=%d,%d win=%dx%d tex=%d,%d buf=%ldx%ld origin=%ld,%ld crop=%d] "
+                      "out[off=%d,%d win=%dx%d tex=%d,%d buf=%ldx%ld origin=%ld,%ld crop=%d] "
+                      "target=%dx%d aligned=%d/%d layer=%ldx%ld pre_src_origin=%ld,%ld ds=%ld/%ld,%ld/%ld",
+                      win.offsetX, win.offsetY, win.width, win.height, win.texX, win.texY,
+                      (long)src->width, (long)src->height,
+                      (long)src->origin_x, (long)src->origin_y, win.cropped ? 1 : 0,
+                      outWin.offsetX, outWin.offsetY, outWin.width, outWin.height,
+                      outWin.texX, outWin.texY,
+                      (long)output->width, (long)output->height,
+                      (long)output->origin_x, (long)output->origin_y, outWin.cropped ? 1 : 0,
+                      win.renderW, win.renderH,
+                      win.frameAligned ? 1 : 0, outWin.frameAligned ? 1 : 0,
+                      (long)(in_data ? in_data->width : 0),
+                      (long)(in_data ? in_data->height : 0),
+                      (long)(in_data ? in_data->pre_effect_source_origin_x : 0),
+                      (long)(in_data ? in_data->pre_effect_source_origin_y : 0),
+                      (long)(in_data ? in_data->downsample_x.num : 0),
+                      (long)(in_data ? in_data->downsample_x.den : 0),
+                      (long)(in_data ? in_data->downsample_y.num : 0),
+                      (long)(in_data ? in_data->downsample_y.den : 0));
+        static thread_local std::string s_lastWindow;
+        if (s_lastWindow != detail) {
+            s_lastWindow = detail;
+            host::rfLogLine("rf-window", detail);
+        }
+    }
+    // 渲染目标（画面口径）= W×H；读回/回写区 = 输出 world ∩ 画面，必须在渲染目标内。
+    const A_long W = win.renderW, H = win.renderH;
+    const int rx = outWin.texX;
+    const int ry = (int)(H - (outWin.texY + outWin.height));   // 渲染目标左下原点
+    const int rwPix = outWin.width;
+    const int rhPix = outWin.height;
+    if (rwPix <= 0 || rhPix <= 0 || W <= 0 || H <= 0 ||
+        rx < 0 || ry < 0 || rx + rwPix > W || ry + rhPix > H) {
+        // 读回区不在渲染目标内：只有输入/输出两侧的 world 几何互不匹配才可能到这里
+        //（同一次请求下 AE 给两侧同样的几何）。退化为原样透传并如实落日志，不改写像素。
+        // 代际标志同时回卷：本路径没有消费它（名字缓存清零点都在后面），否则下一次
+        // 真正渲染会把旧上下文的纹理/program 名字当有效对象。
+        s_seenGlCtxGen = prevSeenGlCtxGen;
+        rfLog("rf-window-degenerate", 0);
+        copyInputToOutput(src, output);
+        return PF_Err_NONE;
+    }
+    const A_long RW = rwPix, RH = rhPix;
     const PixelDepth inDepth = detectDepth(src->rowbytes, src->width);
     perf.W = (int)W; perf.H = (int)H;
     rfLog("rf-depth", (long)inDepth);
@@ -1861,7 +1962,15 @@ PF_Err renderFrame(PF_InData* in_data, PF_OutData* out_data,
         s_texW = 0; s_texH = 0; s_texDepth = PixelDepth::Bits8;
     }
     const std::string srcForInput = glslSource ? glslSource : "";
-    const bool needInputTex = glsl::inputLayerNeeded(srcForInput);
+    // 输入纹理只供 shader 采样；主趟输出透明度收口（片元骨架 main 里乘 iChannel0.a）
+    // 在「shader 不采输入」时不为它上传整帧——那条路径由 CPU 侧按源帧 alpha 缩放读回
+    //（needCpuAlpha），单元 0 绑 1×1 不透明白使 GL 收口成为恒等。
+    const bool shaderReadsInput = glsl::inputLayerNeeded(srcForInput);
+    const bool needInputTex = shaderReadsInput;
+    // inputSolid 的覆盖范围由 SMART_PRE_RENDER 侧把关（检出范围必须覆盖整幅画面才采信），
+    // 这里只决定「是否省掉 CPU 侧 alpha 收口」。
+    const bool inputOpaque = inputSolid;
+    const bool needCpuAlpha = !needInputTex && !inputOpaque;
 
     // —— 输入像素：AE ARGB(8/16/32bit) → RGBA float 上传 ——
     // PF_Pixel 内存序 A R G B；GL 需要 R G B A。
@@ -1872,7 +1981,7 @@ PF_Err renderFrame(PF_InData* in_data, PF_OutData* out_data,
     rfLog("rf-pix-conv", (long)inDepth);
     std::vector<float>& rgba = s_frameRgba;
     if (needInputTex) {
-        convertWorldToRgba(src, rgba);
+        convertWorldToRgba(src, win, rgba);
     } else {
         // 无入口读输入：不转换、不上传（上传段同样跳过）。s_tex 保持未创建——会绑它的
         // 路径都不在此模式下路过：结算的状态纹理分配失败改为明确报错早退（见
@@ -2159,20 +2268,20 @@ PF_Err renderFrame(PF_InData* in_data, PF_OutData* out_data,
     // 故从任何位置早退都安全（未改动过的状态按原值重设）。
     auto emitErrorFrame = [&](const std::string& textUtf8) {
         // 光栅化缓存：失败帧每帧渲染，GDI 对象创建 + DrawText 不能进热路径。
-        // 单条目 (W,H,text)——常态下同时渲染的失败 shader 只有一个
+        // 单条目 (RW,RH,text)——常态下同时渲染的失败 shader 只有一个
         //（多个交替渲染时未命中方每帧重光栅化，失败路径可接受）。
         static A_long s_efW = 0, s_efH = 0;
         static std::string s_efText;
         static std::vector<float> s_efPix;
-        if (s_efW != W || s_efH != H || s_efText != textUtf8) {
+        if (s_efW != RW || s_efH != RH || s_efText != textUtf8) {
             rfLog("rf-ef-raster", 0);   // 阶段名供崩溃取证（GDI 光栅化是可疑崩溃点之一）
-            s_efPix = rasterizeErrorFrame(W, H, textUtf8);
-            s_efW = W;
-            s_efH = H;
+            s_efPix = rasterizeErrorFrame(RW, RH, textUtf8);
+            s_efW = RW;
+            s_efH = RH;
             s_efText = textUtf8;
         }
         std::vector<float>& back = s_frameBack;
-        back.resize((size_t)W * H * 4);
+        back.resize((size_t)RW * RH * 4);
         if (s_efPix.size() == back.size()) {
             std::memcpy(back.data(), s_efPix.data(), s_efPix.size() * sizeof(float));
         } else {
@@ -2185,7 +2294,8 @@ PF_Err renderFrame(PF_InData* in_data, PF_OutData* out_data,
             }
         }
         rfLog("rf-ef-write", 0);
-        writeOutputWorld(output, back.data(), W, H);
+        passThroughMargins();   // 画面之外的余量保持输入原样
+        writeOutputWorld(output, back.data(), RW, RH, outWin.offsetX, outWin.offsetY);
         glBindFramebuffer(GL_FRAMEBUFFER, (GLuint)prevFbo);  // 还原进入时 FBO 绑定（勿硬编码 0 改写 AE 自身绑定）
         glViewport(prevViewport[0], prevViewport[1], prevViewport[2], prevViewport[3]);
         glPixelStorei(GL_UNPACK_ALIGNMENT, prevUnpackAlign);
@@ -2214,9 +2324,8 @@ PF_Err renderFrame(PF_InData* in_data, PF_OutData* out_data,
     }
 
     // —— 上传纹理（32bit 输入用 RGBA32F，其余 RGBA16F 保留精度）——
-    // needInputTex=false（无入口读输入图层）时整段跳过：不建纹理也不上传——1080p
-    // 16bit 下这一跳省的是 31.6MB 的上行 + 上一段的整帧转换。glActiveTexture(单元 0)
-    // 也随之跳过，故不能依赖本段清残留绑定：单元 0 的绑定由函数尾部的状态还原收口。
+    // 只服务 shader 采样：不采输入时整段跳过（1080p/16bit 下省 ~31.6MB 上行 + 整帧
+    // 转换）。跳过后单元 0 由下方的兜底白纹占用，函数尾部的状态还原照旧收口。
     if (needInputTex) {
     rfLog("rf-tex", 0);
     // 显式切到纹理单元 0：iChannel0 的 glUniform1i 指向单元 0，绑定必须与其一致。
@@ -2242,6 +2351,11 @@ PF_Err renderFrame(PF_InData* in_data, PF_OutData* out_data,
     //（s_texW/s_texH 声明已上移到句柄处：代际回收判据在清零点用它们做身份验证；
     //  代际清零同步在那里完成，此处不再重复）
     const GLenum texInternalFmt = (inDepth == PixelDepth::Bits32) ? GL_RGBA32F : GL_RGBA16F;
+    // 清屏缓存（见下方「窗口未覆盖整幅画面」段）：记住上次清屏覆盖的窗口。声明在重分配
+    // 之前——重分配会把存储换成未初始化内容，必须让缓存失效。
+    static GLuint s_texClearTex = 0;
+    static A_long s_texClearRenderW = 0, s_texClearRenderH = 0;
+    static int s_texClearX = 0, s_texClearY = 0, s_texClearW = 0, s_texClearH = 0;
     if (s_texW != W || s_texH != H || s_texDepth != inDepth) {
         rfLog("rf-tex-image2d", 0);
         if (!glTexStorage2dOk(texInternalFmt, W, H)) {
@@ -2257,9 +2371,41 @@ PF_Err renderFrame(PF_InData* in_data, PF_OutData* out_data,
         }
         rfLog("rf-tex-image2d-ok", 0);
         s_texW = W; s_texH = H; s_texDepth = inDepth;
+        s_texClearTex = 0;   // 存储换新（未初始化）：清屏缓存作废
     }
     rfLog("rf-tex-subimage", 0);
-    glTexSubImage2D(GL_TEXTURE_2D, 0, 0, 0, W, H, GL_RGBA, GL_FLOAT, rgba.data());
+    // 窗口未覆盖整幅画面（AE 只给了画面的一块）：先把渲染目标清成透明黑，再把窗口放到
+    // 它在画面里的位置。不清的话窗口外是未分配存储的内容或上一帧的残影，采样到即是花屏。
+    // 清屏是整幅 float 上传（1080p 约 33MB/帧、4K 约 133MB），而同一窗口常连续多帧不变
+    //（查看器 ROI / 播放中的局部重绘）——与上次清屏覆盖的窗口一致就跳过：那张纹理的这个
+    // 窗口之外仍是上次清好的零值，期间只有窗口区域被写过。
+    const bool windowCoversTarget = (win.width == W && win.height == H &&
+                                     win.texX == 0 && win.texY == 0);
+    if (!windowCoversTarget) {
+        const bool clearedSameWindow = (s_texClearTex == s_tex &&
+                                        s_texClearRenderW == W && s_texClearRenderH == H &&
+                                        s_texClearX == win.texX && s_texClearY == win.texY &&
+                                        s_texClearW == win.width && s_texClearH == win.height);
+        if (!clearedSameWindow) {
+            static std::vector<float> s_zeroFrame;
+            const size_t zeroCount = (size_t)W * H * 4;
+            if (s_zeroFrame.size() != zeroCount) s_zeroFrame.assign(zeroCount, 0.0f);
+            glTexSubImage2D(GL_TEXTURE_2D, 0, 0, 0, W, H, GL_RGBA, GL_FLOAT,
+                            s_zeroFrame.data());
+            rfLog("rf-tex-clear-partial", 0);
+            s_texClearTex = s_tex;
+            s_texClearRenderW = W; s_texClearRenderH = H;
+            s_texClearX = win.texX; s_texClearY = win.texY;
+            s_texClearW = win.width; s_texClearH = win.height;
+        }
+    } else {
+        // 整幅覆盖：整张纹理都被本次上传改写，清屏缓存作废（下次局部窗口要重清）
+        s_texClearTex = 0;
+    }
+    // 纹理行序：rgba 第 0 行 = 窗口底行，故窗口在纹理里的行偏移取「画面底边到窗口底边」
+    const GLint texOffY = (GLint)(H - (win.texY + win.height));
+    glTexSubImage2D(GL_TEXTURE_2D, 0, win.texX, texOffY,
+                    win.width, win.height, GL_RGBA, GL_FLOAT, rgba.data());
     rfLog("rf-tex-subimage-ok", 0);
     }   // if (needInputTex)
     perf.markUp();
@@ -2275,9 +2421,14 @@ PF_Err renderFrame(PF_InData* in_data, PF_OutData* out_data,
         GLuint tex = 0;
         A_long w = 0, h = 0;
         PixelDepth depth = PixelDepth::Bits8;
+        // 清屏缓存（仅输入历史用）：上次「整张清成透明黑」时窗口落在这里；窗口不变即
+        // 可跳过重清（理由同 iChannel0 的清屏缓存）。
+        bool clearValid = false;
+        int clearX = 0, clearY = 0, clearW = 0, clearH = 0;
     } s_mapTex[host::kIdxMapChannels];
     static MapTexState s_histTex[glsl::kMaxHistory];   // I2a 输入历史（单元 5..8）
     static GLuint s_blackTex = 0;          // 共享 1×1 黑透明兜底纹理
+    static GLuint s_whiteTex = 0;          // 共享 1×1 不透明白（alpha = 1）兜底纹理
     // 兜底黑纹按需创建：不能只在**映射图层**的"声明了但无数据"
     // 分支里创建，而输入历史分支也依赖它（无数据 / 检出失败时绑黑）——那里写的是"黑纹已存在
     // 才绑"的条件分支。于是本进程若从未有过"声明了映射图层但用户选 <none>"的帧，s_blackTex
@@ -2303,21 +2454,33 @@ PF_Err renderFrame(PF_InData* in_data, PF_OutData* out_data,
         if (glCtxCacheReclaimOk(prevSeenGlCtxGen, glTextureIdentityOk(s_blackTex, 1, 1)))
             glDeleteTextures(1, &s_blackTex);
         s_blackTex = 0;
+        if (glCtxCacheReclaimOk(prevSeenGlCtxGen, glTextureIdentityOk(s_whiteTex, 1, 1)))
+            glDeleteTextures(1, &s_whiteTex);
+        s_whiteTex = 0;
     }
-    auto ensureBlackTex = [&]() {
-        if (!s_blackTex) {
-            glGenTextures(1, &s_blackTex);
-            glBindTexture(GL_TEXTURE_2D, s_blackTex);
-            const float black[4] = {0.0f, 0.0f, 0.0f, 0.0f};
-            glTexImage2D(GL_TEXTURE_2D, 0, GL_RGBA, 1, 1, 0, GL_RGBA, GL_FLOAT, black);
+    // 1×1 单色兜底纹理（黑透明 / 不透明白共用一份创建逻辑，别再各写一份）
+    auto ensure1x1Tex = [&](GLuint& tex, float r, float g, float b, float a) {
+        if (!tex) {
+            glGenTextures(1, &tex);
+            glBindTexture(GL_TEXTURE_2D, tex);
+            const float px[4] = {r, g, b, a};
+            glTexImage2D(GL_TEXTURE_2D, 0, GL_RGBA, 1, 1, 0, GL_RGBA, GL_FLOAT, px);
             glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MIN_FILTER, GL_NEAREST);
             glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MAG_FILTER, GL_NEAREST);
             glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_WRAP_S, GL_CLAMP_TO_EDGE);
             glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_WRAP_T, GL_CLAMP_TO_EDGE);
         } else {
-            glBindTexture(GL_TEXTURE_2D, s_blackTex);
+            glBindTexture(GL_TEXTURE_2D, tex);
         }
     };
+    auto ensureBlackTex = [&]() { ensure1x1Tex(s_blackTex, 0.0f, 0.0f, 0.0f, 0.0f); };
+    auto ensureWhiteTex = [&]() { ensure1x1Tex(s_whiteTex, 1.0f, 1.0f, 1.0f, 1.0f); };
+    // 输入纹理没上传（shader 不采输入）：单元 0 绑不透明白，GL 侧收口乘 1，
+    // 需要按源帧 alpha 缩放时由 needCpuAlpha 段在 CPU 侧完成。
+    if (!needInputTex) {
+        glActiveTexture(GL_TEXTURE0);
+        ensureWhiteTex();
+    }
     // 像素转换暂存复用 rgba（= s_frameRgba）：iChannel0 像素在上方已上传 GL（needInputTex 时），
     // 不另留 CPU 副本——避免大尺寸 map 层（8K ≈268MB）额外一份峰值内存
     //（renderFrame 内大额分配可能 bad_alloc）。各 channel 顺序
@@ -2381,15 +2544,43 @@ PF_Err renderFrame(PF_InData* in_data, PF_OutData* out_data,
                 glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_WRAP_T, GL_CLAMP_TO_EDGE);
             }
             glBindTexture(GL_TEXTURE_2D, hst.tex);
-            convertWorldToRgba(hld, rgba);
+            // 输入历史与 iChannel0 同源（同一请求的邻帧）：同样按「画面口径 + 窗口位置」
+            // 上传，否则扩边/局部请求帧上历史纹理与主输入纹理的 uv 基准不一致（采样错位）
+            const host::FrameWindow hwin = makeWindow(hld);
+            convertWorldToRgba(hld, hwin, rgba);
             const PixelDepth hdepth = detectDepth(hld->rowbytes, hld->width);
             const GLenum hfmt = (hdepth == PixelDepth::Bits32) ? GL_RGBA32F : GL_RGBA16F;
-            if (hst.w != hld->width || hst.h != hld->height || hst.depth != hdepth) {
-                glTexImage2D(GL_TEXTURE_2D, 0, hfmt, hld->width, hld->height, 0,
+            if (hst.w != hwin.renderW || hst.h != hwin.renderH || hst.depth != hdepth) {
+                glTexImage2D(GL_TEXTURE_2D, 0, hfmt, hwin.renderW, hwin.renderH, 0,
                              GL_RGBA, GL_FLOAT, nullptr);
-                hst.w = hld->width; hst.h = hld->height; hst.depth = hdepth;
+                hst.w = hwin.renderW; hst.h = hwin.renderH; hst.depth = hdepth;
+                hst.clearValid = false;   // 存储换新（未初始化）：清屏缓存作废
             }
-            glTexSubImage2D(GL_TEXTURE_2D, 0, 0, 0, hld->width, hld->height,
+            // 窗口未覆盖整幅画面时先把整张清成透明黑（与 iChannel0 同款纪律）；
+            // 与上次清屏的窗口一致则跳过（清屏是一次整幅 float 上传）
+            const bool histCoversTarget = (hwin.texX == 0 && hwin.texY == 0 &&
+                                           hwin.width == hwin.renderW &&
+                                           hwin.height == hwin.renderH);
+            if (!histCoversTarget) {
+                const bool sameWindow = hst.clearValid &&
+                                        hst.clearX == hwin.texX && hst.clearY == hwin.texY &&
+                                        hst.clearW == hwin.width && hst.clearH == hwin.height;
+                if (!sameWindow) {
+                    static std::vector<float> s_zeroHist;
+                    const size_t zeroCount = (size_t)hwin.renderW * hwin.renderH * 4;
+                    if (s_zeroHist.size() != zeroCount) s_zeroHist.assign(zeroCount, 0.0f);
+                    glTexSubImage2D(GL_TEXTURE_2D, 0, 0, 0, hwin.renderW, hwin.renderH,
+                                    GL_RGBA, GL_FLOAT, s_zeroHist.data());
+                    hst.clearValid = true;
+                    hst.clearX = hwin.texX; hst.clearY = hwin.texY;
+                    hst.clearW = hwin.width; hst.clearH = hwin.height;
+                }
+            } else {
+                hst.clearValid = false;
+            }
+            glTexSubImage2D(GL_TEXTURE_2D, 0, hwin.texX,
+                            (GLint)(hwin.renderH - (hwin.texY + hwin.height)),
+                            hwin.width, hwin.height,
                             GL_RGBA, GL_FLOAT, rgba.data());
         } else {
             rfLog("rf-hist-black", hi);
@@ -2498,8 +2689,9 @@ PF_Err renderFrame(PF_InData* in_data, PF_OutData* out_data,
             rfLog("rf-u-uRes", (long)L.uResolution);
             glUniform2f(L.uResolution, (float)W, (float)H);
         }
-        // 全分辨率尺寸：取自 in_data（源图层的完整分辨率），**不是** W/H（W/H = src->width
-        // 是下采样后的尺寸）。这是本 uniform 的全部意义——提供与预览分辨率无关的尺寸基准。
+        // 全分辨率尺寸：取自 in_data（源图层的完整分辨率），**不是** W/H（W/H 是渲染窗口
+        // ——画面在当前采样档位的像素尺寸，预览降采样档位下小于全分辨率）。这是本 uniform
+        // 的全部意义——提供与预览分辨率无关的尺寸基准。
         // in_data 为 null 时（极端兜底）退化为 0，shader 侧应据此走 fallback 分支。
         if (L.uLayerSize >= 0) {
             const float lw = in_data ? (float)in_data->width : 0.0f;
@@ -2795,7 +2987,7 @@ PF_Err renderFrame(PF_InData* in_data, PF_OutData* out_data,
         // 身份不可得（AEGP 缺席/时变/查询失败）记 kChannelUnknown，不用 effect_ref
         // 顶替——那会破坏克隆接力（图层身份作钥匙，克隆共享谱系）。
         ChannelInputId chanIds[1 + host::kIdxMapChannels];
-        chanIds[0].kind = needInputTex ? kChannelInputLayer : kChannelUnused;
+        chanIds[0].kind = shaderReadsInput ? kChannelInputLayer : kChannelUnused;
         chanIds[0].layer = layerKey;   // 输入图层身份 = 宿主图层身份（见上）
         for (int ci = 0; ci < host::kIdxMapChannels; ++ci) {
             ChannelInputId& c = chanIds[1 + ci];
@@ -3105,15 +3297,19 @@ PF_Err renderFrame(PF_InData* in_data, PF_OutData* out_data,
         liveDisplayTex = 0;
     }
 
+    // 输出 buffer 里画面之外的余量（扩边）不参与效果，保持输入原样：必须在写回之前做——
+    // 写回只覆盖 world ∩ 画面，余量留白会显示为花屏/黑边。
+    passThroughMargins();
     // —— PBO 异步读回（glGetBufferSubData 内部隐式同步，无需显式 glFinish）——
     // 8bit 输出可以直取：让驱动按 BGRA8 读回（传输 33MB→8.3MB、CPU 零转换），
     // 其余位深保持浮点读回（逐位不变）。判据取自 output 的实际位深。
+    // 读回区 = 输出 world ∩ 画面（RW×RH），在渲染目标内的左下原点为 (rx,ry)。
     const PixelDepth outDepth = detectDepth(output->rowbytes, output->width);
-    const bool fast8 = (outDepth == PixelDepth::Bits8) &&
+    const bool fast8 = (outDepth == PixelDepth::Bits8) && !needCpuAlpha &&
                        (std::getenv("AS_EFFECT_HOST_NO_U8") == nullptr);   // 逃生门：置位即回浮点路径
     rfLog("rf-pbo", 0);
-    const size_t kPboSize8    = (size_t)W * H * 4;                  // BGRA8：8bit 直取
-    const size_t kPboSizeFull = (size_t)W * H * 4 * sizeof(float);  // RGBA32F：浮点读回
+    const size_t kPboSize8    = (size_t)RW * RH * 4;                  // BGRA8：8bit 直取
+    const size_t kPboSizeFull = (size_t)RW * RH * 4 * sizeof(float);  // RGBA32F：浮点读回
     if (!s_pbo) {
         rfLog("rf-pbo-gen", 0);
         glGenBuffers(1, &s_pbo);
@@ -3147,17 +3343,18 @@ PF_Err renderFrame(PF_InData* in_data, PF_OutData* out_data,
     if (fast8) {
         std::vector<unsigned char>& rb8 = s_frameBytes8;   // 直取读回缓冲（复用，避免每帧分配）
         while (glGetError() != GL_NO_ERROR) {}
-        glReadPixels(0, 0, W, H, GL_BGRA, GL_UNSIGNED_INT_8_8_8_8, nullptr);
+        glReadPixels(rx, ry, RW, RH, GL_BGRA, GL_UNSIGNED_INT_8_8_8_8, nullptr);
         if (glGetError() == GL_NO_ERROR) {
-            rb8.resize((size_t)W * H * 4);
+            rb8.resize((size_t)RW * RH * 4);
             glGetBufferSubData(GL_PIXEL_PACK_BUFFER, 0, kPboSize8, rb8.data());
             if (glGetError() == GL_NO_ERROR) {
                 copyBgra8ToWorld8(output->data, (int32_t)output->rowbytes,
                                   (int32_t)output->width, (int32_t)output->height,
-                                  rb8.data(), (int32_t)W, (int32_t)H);
+                                  rb8.data(), (int32_t)RW, (int32_t)RH,
+                                  outWin.offsetX, outWin.offsetY);
                 rfLog("rf-u8-direct", 0);
                 {
-                    const A_long cx = W / 2, cy = H / 2;
+                    const A_long cx = outWin.offsetX + RW / 2, cy = outWin.offsetY + RH / 2;
                     const unsigned char* px = reinterpret_cast<const unsigned char*>(output->data) +
                         (size_t)cy * output->rowbytes + (size_t)cx * 4;
                     rfLog("rf-wb8", ((long)px[1]) * 65536 + ((long)px[2]) * 256 + (long)px[3]);
@@ -3174,7 +3371,7 @@ PF_Err renderFrame(PF_InData* in_data, PF_OutData* out_data,
         // （ensurePboCapacity 只增不减，天生存不下"比读回小"的状态）。
         ensurePboCapacity(kPboSizeFull);
         rfLog("rf-pbo-readpix", 0);
-        glReadPixels(0, 0, W, H, GL_RGBA, GL_FLOAT, nullptr);
+        glReadPixels(rx, ry, RW, RH, GL_RGBA, GL_FLOAT, nullptr);
         rfLog("rf-pbo-readpix-ok", 0);
         // 拷回普通内存再逐像素转换：**不要** map 之后直接读。
         // glMapBufferRange 交回的是驱动映射区，在那里逐 float 标量读是未命中缓存的窄事务
@@ -3184,36 +3381,58 @@ PF_Err renderFrame(PF_InData* in_data, PF_OutData* out_data,
         // 它同样是同步点（等 GPU 传输完成），与 map 的同步语义一致，不引入额外等待。
         rfLog("rf-pbo-getsub", 0);
         std::vector<float>& readback = s_frameBack;
-        readback.resize((size_t)W * H * 4);
+        readback.resize((size_t)RW * RH * 4);
         while (glGetError() != GL_NO_ERROR) {}   // 清掉进入前残留的错误标志（否则下面的判断会误报）
         glGetBufferSubData(GL_PIXEL_PACK_BUFFER, 0, kPboSizeFull, readback.data());
         // 失败兜底（旧 map 失败分支的等价物）：glGetBufferSubData 无返回值，只能查 GL 错误；
         // 出错时缓冲内容未定义 → 直接同步读回，避免把未初始化数据写进输出（花屏）。
         if (glGetError() != GL_NO_ERROR) {
             rfLog("rf-pbo-getsub-fallback", 0);
-            glReadPixels(0, 0, W, H, GL_RGBA, GL_FLOAT, readback.data());
+            // PBO 绑定期间 glReadPixels 的指针被驱动当成缓冲内偏移量，读回不落进
+            // readback：兜底先解绑（尾部按进入时快照还原，这里不再绑回）。
+            glBindBuffer(GL_PIXEL_PACK_BUFFER, 0);
+            glReadPixels(rx, ry, RW, RH, GL_RGBA, GL_FLOAT, readback.data());
         }
         rfLog("rf-pbo-getsub-done", 0);
+        if (needCpuAlpha) {
+            // shader 不采输入：只为收口取源帧 alpha（不上传整帧）。读回与 alpha 同为
+            // 底行起始，行序一致，可逐像素直接乘。两者的像素区必须重合（输入与输出的
+            // world 几何一致时成立；不一致时跳过收口——按 1 缩放，不破坏画面）。
+            const bool alphaAligned =
+                win.width == RW && win.height == RH &&
+                win.offsetX == outWin.offsetX && win.offsetY == outWin.offsetY;
+            if (alphaAligned) {
+                s_frameAlpha.resize((size_t)RW * RH);
+                host::convertWorldAlphaToFloat(src->data, (int32_t)src->rowbytes,
+                                               (int32_t)RW, (int32_t)RH, inDepth,
+                                               s_frameAlpha.data(), win.offsetX, win.offsetY);
+                host::scaleRgbaByAlpha(readback.data(), s_frameAlpha.data(),
+                                       (int32_t)((size_t)RW * RH));
+                rfLog("rf-cpu-alpha", 0);
+            } else {
+                rfLog("rf-cpu-alpha-skip", 0);
+            }
+        }
         {
             const float* fb = readback.data();
             rfLog("rf-pbo-write", 0);
             // 诊断：多点采样（中心/左上/右下）RGBA，每通道 ×32768 编码（1.0=32768，与 16bit 输出一致）
             {
                 const float* fv = fb;
-                int pts[3][2] = { { (int)W / 2, (int)H / 2 }, { 0, (int)H - 1 }, { (int)W - 1, 0 } };
+                int pts[3][2] = { { (int)RW / 2, (int)RH / 2 }, { 0, (int)RH - 1 }, { (int)RW - 1, 0 } };
                 for (int pi = 0; pi < 3; ++pi) {
                     int px = pts[pi][0], py = pts[pi][1];
-                    const float* pv = fv + ((size_t)py * W + px) * 4;
+                    const float* pv = fv + ((size_t)py * RW + px) * 4;
                     rfLog(pi == 0 ? "rf-smp-c" : (pi == 1 ? "rf-smp-tl" : "rf-smp-br"),
                           (long)(pv[0] * 32768.0f) * 65536 + (long)(pv[1] * 32768.0f));
                     rfLog(pi == 0 ? "rf-smp-c2" : (pi == 1 ? "rf-smp-tl2" : "rf-smp-br2"),
                           (long)(pv[2] * 32768.0f));
                 }
             }
-            writeOutputWorld(output, fb, W, H);
-            // 诊断：写回后读取 output center 像素（区分深度）
+            writeOutputWorld(output, fb, RW, RH, outWin.offsetX, outWin.offsetY);
+            // 诊断：写回后读取 output center 像素（区分深度；取写回区的中心）
             {
-                const A_long cx = W / 2, cy = H / 2;
+                const A_long cx = outWin.offsetX + RW / 2, cy = outWin.offsetY + RH / 2;
                 const PixelDepth od = detectDepth(output->rowbytes, output->width);
                 if (od == PixelDepth::Bits8) {
                     const unsigned char* p = reinterpret_cast<const unsigned char*>(output->data)

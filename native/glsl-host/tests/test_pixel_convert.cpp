@@ -452,6 +452,169 @@ void checkSolverHzSchedule() {
 
 } // namespace
 
+// ── 窗口偏移（扩边缓冲：画面不在 world 原点）────────────────────────────────
+namespace {
+
+// 从大 world 里切出窗口的小图（同为顶行起始，纯拷贝，不翻转）
+std::vector<unsigned char> sliceWorld(const unsigned char* buf, int32_t rowbytes,
+                                      int32_t w, int32_t h, int32_t offX, int32_t offY,
+                                      PixelDepth d) {
+    const int32_t pb = bpp(d);
+    std::vector<unsigned char> out(static_cast<size_t>(w) * h * pb);
+    for (int32_t y = 0; y < h; ++y) {
+        std::memcpy(out.data() + static_cast<size_t>(y) * w * pb,
+                    buf + static_cast<size_t>(offY + y) * rowbytes +
+                        static_cast<size_t>(offX) * pb,
+                    static_cast<size_t>(w) * pb);
+    }
+    return out;
+}
+
+// 上传：窗口偏移路径必须等价于「先切出窗口小图、再按整图转换」
+void checkWindowConvert(PixelDepth d) {
+    const int32_t w = 7, h = 5, offX = 3, offY = 2;
+    const int32_t bufW = w + offX + 2, bufH = h + offY + 1;
+    const int32_t rb = bufW * bpp(d);
+    const std::vector<unsigned char> in = makeInput(bufW, bufH, rb, d);
+    std::vector<float> got(static_cast<size_t>(w) * h * 4, 0.0f);
+    host::convertWorldToRgba(in.data(), rb, w, h, d, got.data(), offX, offY);
+    const std::vector<unsigned char> slice = sliceWorld(in.data(), rb, w, h, offX, offY, d);
+    std::vector<float> want;
+    ref::convert(slice.data(), w * bpp(d), w, h, d, want);
+    assert(got.size() == want.size());
+    for (size_t i = 0; i < want.size(); ++i) {
+        if (memcmp(&got[i], &want[i], sizeof(float)) != 0) {
+            printf("  FAIL window convert depth=%d idx=%zu got=%.9g want=%.9g\n",
+                   static_cast<int>(d), i, got[i], want[i]);
+            assert(false);
+        }
+    }
+    // 负偏移不写（调用方保证合法，这里钉住防御行为）
+    std::vector<float> untouched(static_cast<size_t>(w) * h * 4, -7.0f);
+    host::convertWorldToRgba(in.data(), rb, w, h, d, untouched.data(), -1, 0);
+    for (float v : untouched) assert(v == -7.0f);
+}
+
+// 回写：窗口偏移路径必须等价于「参考实现写进窗口小图、再贴到 (offX,offY)」
+void checkWindowWrite(PixelDepth d) {
+    const int32_t w = 7, h = 5, offX = 3, offY = 2;
+    const int32_t outW = w + offX + 2, outH = h + offY + 1;
+    const int32_t rb = outW * bpp(d);
+    const std::vector<float> back = makeBack(w, h);
+    std::vector<unsigned char> got(static_cast<size_t>(rb) * outH, 0xEE);
+    host::writeOutputWorld(got.data(), rb, outW, outH, back.data(), w, h, d, offX, offY);
+    std::vector<unsigned char> small(static_cast<size_t>(w * bpp(d)) * h, 0);
+    ref::writeOut(small.data(), w * bpp(d), w, h, back.data(), w, h, d);
+    std::vector<unsigned char> want(static_cast<size_t>(rb) * outH, 0xEE);
+    for (int32_t y = 0; y < h; ++y) {
+        std::memcpy(want.data() + static_cast<size_t>(offY + y) * rb +
+                        static_cast<size_t>(offX) * bpp(d),
+                    small.data() + static_cast<size_t>(y) * w * bpp(d),
+                    static_cast<size_t>(w) * bpp(d));
+    }
+    if (memcmp(got.data(), want.data(), want.size()) != 0) {
+        printf("  FAIL window write depth=%d\n", static_cast<int>(d));
+        assert(false);
+    }
+    // 偏移后超出 world 的行列不写（world 比窗口小）：扫满整行（含行距填充区）
+    std::vector<unsigned char> tight(static_cast<size_t>(rb) * outH, 0);
+    host::writeOutputWorld(tight.data(), rb, w, h, back.data(), w, h, d, offX, offY);
+    const int32_t keepCols = (w - offX) < w ? (w - offX) : w;
+    const int32_t keepRows = (h - offY) < h ? (h - offY) : h;
+    for (int32_t y = 0; y < outH; ++y) {
+        for (int32_t x = 0; x < rb; ++x) {
+            const bool inRow = (y >= offY && y < offY + keepRows);
+            // 逐字节比较：写入列区间是 [offX*bpp, (offX+keepCols)*bpp)
+            const bool inCols = (x >= offX * bpp(d) && x < (offX + keepCols) * bpp(d));
+            if (inRow && inCols) continue;
+            assert(tight[static_cast<size_t>(y) * rb + x] == 0);
+        }
+    }
+}
+
+// 8bit 直取拷贝的窗口偏移：窗口内逐字节等于行倒序源，窗口外保持哨兵值
+void checkWindowBgra8() {
+    const int32_t w = 9, h = 4, offX = 2, offY = 3;
+    const int32_t outW = w + offX + 1, outH = h + offY + 1;
+    std::vector<unsigned char> src(static_cast<size_t>(w) * h * 4);
+    for (size_t i = 0; i < src.size(); ++i) {
+        src[i] = static_cast<unsigned char>((i * 7 + 3) & 0xFF);
+    }
+    std::vector<unsigned char> dst(static_cast<size_t>(outW) * 4 * outH, 0xEE);
+    host::copyBgra8ToWorld8(dst.data(), outW * 4, outW, outH, src.data(), w, h, offX, offY);
+    for (int32_t y = 0; y < outH; ++y) {
+        for (int32_t x = 0; x < outW; ++x) {
+            const unsigned char* p = dst.data() + (static_cast<size_t>(y) * outW + x) * 4;
+            const bool inWindow = (x >= offX && x < offX + w && y >= offY && y < offY + h);
+            if (!inWindow) {
+                assert(p[0] == 0xEE && p[1] == 0xEE && p[2] == 0xEE && p[3] == 0xEE);
+                continue;
+            }
+            const unsigned char* q = src.data() +
+                ((static_cast<size_t>(h - 1 - (y - offY)) * w) + (x - offX)) * 4;
+            assert(memcmp(p, q, 4) == 0);
+        }
+    }
+}
+
+} // namespace
+
+// ── CPU 侧 alpha 收口（shader 不采输入时只取 alpha，不上传整帧）────────────────
+namespace {
+
+// 通道提取：只取 A，结果必须与「先切窗口、再按整图转换后取 A」逐位一致
+void checkAlphaExtract(PixelDepth d) {
+    const int32_t w = 6, h = 4, offX = 2, offY = 3;
+    const int32_t bufW = w + offX + 1, bufH = h + offY + 2;
+    const int32_t rb = bufW * bpp(d);
+    const std::vector<unsigned char> in = makeInput(bufW, bufH, rb, d);
+    std::vector<float> got(static_cast<size_t>(w) * h, -1.0f);
+    host::convertWorldAlphaToFloat(in.data(), rb, w, h, d, got.data(), offX, offY);
+    const std::vector<unsigned char> slice = sliceWorld(in.data(), rb, w, h, offX, offY, d);
+    std::vector<float> rgba;
+    ref::convert(slice.data(), w * bpp(d), w, h, d, rgba);
+    for (int32_t i = 0; i < w * h; ++i) {
+        if (memcmp(&got[i], &rgba[static_cast<size_t>(i) * 4 + 3], sizeof(float)) != 0) {
+            printf("  FAIL alpha extract depth=%d idx=%d got=%.9g want=%.9g\n",
+                   static_cast<int>(d), i, got[i], rgba[static_cast<size_t>(i) * 4 + 3]);
+            assert(false);
+        }
+    }
+    // 负偏移不写
+    std::vector<float> untouched(static_cast<size_t>(w) * h, -3.0f);
+    host::convertWorldAlphaToFloat(in.data(), rb, w, h, d, untouched.data(), 0, -1);
+    for (float v : untouched) assert(v == -3.0f);
+}
+
+// 就地缩放：逐位等于标量乘（同时验证 0 / 1 / 分数 alpha 与空指针不崩）
+void checkScaleByAlpha() {
+    const int32_t n = 9;
+    std::vector<float> rgba, alpha;
+    for (int32_t i = 0; i < n; ++i) {
+        rgba.push_back(0.25f * (i + 1));
+        rgba.push_back(0.5f);
+        rgba.push_back(1.5f);
+        rgba.push_back(0.75f);
+        alpha.push_back(static_cast<float>(i) / static_cast<float>(n));
+    }
+    std::vector<float> want = rgba;
+    for (int32_t i = 0; i < n; ++i) {
+        for (int32_t c = 0; c < 4; ++c) {
+            want[static_cast<size_t>(i) * 4 + c] *= alpha[static_cast<size_t>(i)];
+        }
+    }
+    host::scaleRgbaByAlpha(rgba.data(), alpha.data(), n);
+    for (size_t i = 0; i < want.size(); ++i) {
+        assert(memcmp(&rgba[i], &want[i], sizeof(float)) == 0);
+    }
+    host::scaleRgbaByAlpha(nullptr, alpha.data(), n);
+    host::scaleRgbaByAlpha(rgba.data(), nullptr, n);
+    host::scaleRgbaByAlpha(rgba.data(), alpha.data(), 0);
+    printf("  PASS: CPU 侧 alpha 收口（通道提取与整图取 A 逐位一致、就地缩放逐位等于标量乘）\n");
+}
+
+} // namespace
+
 void runPixelConvertTests() {
     printf("[pixelConvert] 向量路径 vs 标量参照\n");
     checkFlip();
@@ -473,6 +636,16 @@ void runPixelConvertTests() {
     }
     printf("  PASS: 三档位深 × 12 种宽度（含尾段）× 3 高度 × 3 行距填充 —— 上传/回写全部逐位一致\n");
     checkClamp();
+    for (PixelDepth d : {PixelDepth::Bits8, PixelDepth::Bits16, PixelDepth::Bits32}) {
+        checkWindowConvert(d);
+        checkWindowWrite(d);
+    }
+    checkWindowBgra8();
+    printf("  PASS: 窗口偏移（画面不在 world 原点）三档位深上传/回写等价、8bit 直取拷贝、界外不写\n");
+    for (PixelDepth d : {PixelDepth::Bits8, PixelDepth::Bits16, PixelDepth::Bits32}) {
+        checkAlphaExtract(d);
+    }
+    checkScaleByAlpha();
     checkSolverBudget();
     checkSolverStepTargets();
     checkSolverLruVictim();

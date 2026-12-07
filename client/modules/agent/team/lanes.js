@@ -125,6 +125,9 @@
 
     function assetGenToolFilter(entry) {
         if (directorBaseFilter(entry) !== true) return false;
+        // analyzeImage：只读像素分析（filePath 模式只读图片，抓帧模式只写数据目录临时帧），
+        // 美术 lane 用它做量化自检；仍要求只读标记，避免同名写工具借例外放行。
+        if (entry.name === 'analyzeImage' && entry.source === 'ae-tools' && entry.readOnly === true) return true;
         // AE 工具整类拒（含只读查询）：全局 scope 的 AE 工具同样拦下。
         if (entry.source === 'ae-tools') return false;
         if (GOAL_TOOL_NAMES[entry.name] === true) return false;
@@ -168,6 +171,9 @@
     var DIRECTOR_GOAL_CREATE = '目标：接到任务后、动手前先用 create_goal 建本会话目标，写清交付物与验收判据；';
     var DIRECTOR_GOAL_RESUME = '任务中断后目标会停用续轮，用户说继续时用 update_goal action=resume 恢复。';
     var DIRECTOR_GOAL_LINE = DIRECTOR_GOAL_CREATE + DIRECTOR_GOAL_RESUME;
+    // 导演核对画面走抓帧，不把「落盘定帧」当验收手段：落盘产物只服务最终出片。
+    var DIRECTOR_PREVIEW_LINE = '核对画面：用 getPreviewFrame 直接抓合成帧（可指定时刻或多时间点），'
+        + '不要求执行方落盘定帧；落盘只用于最终出片。';
     // AE 执行：出片句点名 renderComp。
     var AE_EXEC_RENDER_LINE = '出片：全部阶段落地完成后先把工程交给导演验收，等导演确认通过再调 renderComp 出片；未通过不渲染。';
 
@@ -195,6 +201,7 @@
         // 出片前先交付工程给导演验收，通过才渲染（未通过的渲染不出片）。
         // 验收是两阶段全部落地后的终验（定帧确认是中间闸，不是出片验收）。
         '验收：全部阶段落地后交你验收，你核对工程与预览帧后给出通过或需改项；通过后才渲染出片。',
+        DIRECTOR_PREVIEW_LINE,
         // 开工先设目标：任务中断（面板重载/切会话/停止）后靠目标续上。
         // 团队档用户默认就在跟导演说话（当前 lane 默认 = 导演）⇒ 建目标落在 user 轮，权限天然成立。
         DIRECTOR_GOAL_LINE,
@@ -393,6 +400,11 @@
     // 导演目标句的两个片段可独立裁剪：create_goal（建目标）与 update_goal（恢复目标）。
     var PROMPT_TOOL_DEPS = {
         director: [{
+            line: DIRECTOR_PREVIEW_LINE,
+            build: function (isVisible) {
+                return isVisible('getPreviewFrame') !== false ? DIRECTOR_PREVIEW_LINE : null;
+            }
+        }, {
             line: DIRECTOR_GOAL_LINE,
             build: function (isVisible) {
                 var canCreate = isVisible('create_goal') !== false;

@@ -108,14 +108,20 @@ void writeTail32(const float* rowIn, unsigned char* rowOut, int32_t x0, int32_t 
 } // namespace
 
 void convertWorldToRgba(const void* src, int32_t rowbytes, int32_t w, int32_t h,
-                        PixelDepth depth, float* dst) {
-    if (!src || !dst || w <= 0 || h <= 0) return;
+                        PixelDepth depth, float* dst, int32_t offX, int32_t offY) {
+    if (!src || !dst || w <= 0 || h <= 0 || offX < 0 || offY < 0) return;
     const unsigned char* inPix = static_cast<const unsigned char*>(src);
     const __m128i zero = _mm_setzero_si128();
+    // 窗口左上角在 world 内的字节偏移：窗口按行/列平移后，下方循环与标量尾
+    // 只用窗口局部坐标（x/y 从 0 起），故平移量在这里一次性并入行指针。
+    const size_t pixelBytes = (depth == PixelDepth::Bits32) ? 16u
+                            : (depth == PixelDepth::Bits16) ? 8u : 4u;
+    const size_t xOffsetBytes = static_cast<size_t>(offX) * pixelBytes;
 
     for (int32_t y = 0; y < h; ++y) {
         const unsigned char* row = inPix +
-            static_cast<size_t>(h - 1 - y) * static_cast<size_t>(rowbytes);   // 上下翻转
+            static_cast<size_t>(offY + h - 1 - y) * static_cast<size_t>(rowbytes) +   // 上下翻转
+            xOffsetBytes;
         float* d = dst + static_cast<size_t>(y) * w * 4;
         int32_t x = 0;
 
@@ -178,20 +184,25 @@ void convertWorldToRgba(const void* src, int32_t rowbytes, int32_t w, int32_t h,
 }
 
 void writeOutputWorld(void* dst, int32_t dstRowbytes, int32_t outW, int32_t outH,
-                      const float* back, int32_t w, int32_t h, PixelDepth depth) {
-    if (!dst || !back) return;
-    // 安全限制：行数/列数取读回缓冲与输出 world 的最小值，防止越界
-    const int32_t rows = outH < h ? outH : h;
-    const int32_t cols = outW < w ? outW : w;
+                      const float* back, int32_t w, int32_t h, PixelDepth depth,
+                      int32_t offX, int32_t offY) {
+    if (!dst || !back || offX < 0 || offY < 0) return;
+    // 安全限制：行数/列数取读回缓冲、输出 world 尺寸与偏移后剩余范围的最小值，防止越界
+    int32_t rows = outH - offY; if (rows > h) rows = h;
+    int32_t cols = outW - offX; if (cols > w) cols = w;
     if (rows <= 0 || cols <= 0) return;
-    unsigned char* outPix = static_cast<unsigned char*>(dst);
+    unsigned char* outPix = static_cast<unsigned char*>(dst) +
+                            static_cast<size_t>(offY) * static_cast<size_t>(dstRowbytes);
+    const size_t pixelBytes = (depth == PixelDepth::Bits32) ? 16u
+                            : (depth == PixelDepth::Bits16) ? 8u : 4u;
+    const size_t outXBytes = static_cast<size_t>(offX) * pixelBytes;
     const __m128 kHalf = _mm_set1_ps(0.5f);
     const __m128 kZeroF = _mm_setzero_ps();
     const __m128 kOneF = _mm_set1_ps(1.0f);
 
     for (int32_t y = 0; y < rows; ++y) {
         const float* rowIn = back + static_cast<size_t>(h - 1 - y) * w * 4;   // 上下翻转
-        unsigned char* rowOut = outPix + static_cast<size_t>(y) * dstRowbytes;
+        unsigned char* rowOut = outPix + static_cast<size_t>(y) * dstRowbytes + outXBytes;
         int32_t x = 0;
 
         if (depth == PixelDepth::Bits32) {
@@ -247,18 +258,55 @@ void writeOutputWorld(void* dst, int32_t dstRowbytes, int32_t outW, int32_t outH
 }
 
 void copyBgra8ToWorld8(void* dst, int32_t dstRowbytes, int32_t outW, int32_t outH,
-                       const uint8_t* src, int32_t w, int32_t h) {
-    if (!dst || !src) return;
-    const int32_t rows = (outH < h) ? outH : h;
-    const int32_t cols = (outW < w) ? outW : w;
+                       const uint8_t* src, int32_t w, int32_t h,
+                       int32_t offX, int32_t offY) {
+    if (!dst || !src || offX < 0 || offY < 0) return;
+    int32_t rows = outH - offY; if (rows > h) rows = h;
+    int32_t cols = outW - offX; if (cols > w) cols = w;
     if (rows <= 0 || cols <= 0) return;
-    unsigned char* out = static_cast<unsigned char*>(dst);
+    unsigned char* out = static_cast<unsigned char*>(dst) +
+                         static_cast<size_t>(offY) * static_cast<size_t>(dstRowbytes) +
+                         static_cast<size_t>(offX) * 4u;
     const size_t rowBytes = static_cast<size_t>(cols) * 4;
     for (int32_t y = 0; y < rows; ++y) {
-        // 源第 0 行 = 画面底行 → 目的末行；纯 memcpy，无逐像素代码路径
+        // 源第 0 行 = 窗口底行 → 目的末行；纯 memcpy，无逐像素代码路径
         std::memcpy(out + static_cast<size_t>(y) * dstRowbytes,
                     src + static_cast<size_t>(h - 1 - y) * static_cast<size_t>(w) * 4,
                     rowBytes);
+    }
+}
+
+void convertWorldAlphaToFloat(const void* src, int32_t rowbytes, int32_t w, int32_t h,
+                              PixelDepth depth, float* dst, int32_t offX, int32_t offY) {
+    if (!src || !dst || w <= 0 || h <= 0 || offX < 0 || offY < 0) return;
+    const unsigned char* inPix = static_cast<const unsigned char*>(src);
+    const size_t pixelBytes = (depth == PixelDepth::Bits32) ? 16u
+                            : (depth == PixelDepth::Bits16) ? 8u : 4u;
+    const size_t xOffsetBytes = static_cast<size_t>(offX) * pixelBytes;
+    for (int32_t y = 0; y < h; ++y) {
+        const unsigned char* row = inPix +
+            static_cast<size_t>(offY + h - 1 - y) * static_cast<size_t>(rowbytes) +   // 上下翻转
+            xOffsetBytes;
+        float* d = dst + static_cast<size_t>(y) * w;
+        if (depth == PixelDepth::Bits32) {
+            const float* p = reinterpret_cast<const float*>(row);
+            for (int32_t x = 0; x < w; ++x) d[x] = p[x * 4];
+        } else if (depth == PixelDepth::Bits16) {
+            const unsigned short* p = reinterpret_cast<const unsigned short*>(row);
+            for (int32_t x = 0; x < w; ++x) d[x] = p[x * 4] / 32768.0f;
+        } else {
+            for (int32_t x = 0; x < w; ++x) d[x] = row[x * 4] / 255.0f;
+        }
+    }
+}
+
+void scaleRgbaByAlpha(float* rgba, const float* alpha, int32_t count) {
+    if (!rgba || !alpha || count <= 0) return;
+    for (int32_t i = 0; i < count; ++i) {
+        const float a = alpha[i];
+        float* p = rgba + static_cast<size_t>(i) * 4;
+        const __m128 s = _mm_set1_ps(a);
+        _mm_storeu_ps(p, _mm_mul_ps(_mm_loadu_ps(p), s));
     }
 }
 

@@ -615,6 +615,8 @@
         base.confirmBeforeExecute = !!base.confirmBeforeExecute;
         base.agentScriptReview = !!base.agentScriptReview;
         base.shaderJsReview = !!base.shaderJsReview;
+        // Script 提交审查：缺省/非法值一律视为开启（只有显式 false 才跳过 LLM 审查）
+        base.scriptSubmitReview = base.scriptSubmitReview !== false;
         base.allowCloudModels = !!base.allowCloudModels;
         base.webSearchEnabled = !!base.webSearchEnabled;
         // 待发送消息派发时机：false = 下一轮 LLM 请求前注入（默认，现状）；
@@ -771,6 +773,7 @@
                     userPersona: resolved.userPersona || '',
                     agentScriptReview: !!resolved.agentScriptReview,
                     shaderJsReview: !!resolved.shaderJsReview,
+                    scriptSubmitReview: resolved.scriptSubmitReview !== false,
                     webSearchEnabled: resolved.webSearchEnabled !== false,
                     deferInjectUntilReply: !!resolved.deferInjectUntilReply,
                     maxLlmStubTools: _normMaxLlmStubTools(resolved.maxLlmStubTools),
@@ -856,6 +859,7 @@
                 userPersona: normalized.userPersona || '',
                 agentScriptReview: !!normalized.agentScriptReview,
                 shaderJsReview: !!normalized.shaderJsReview,
+                scriptSubmitReview: normalized.scriptSubmitReview !== false,
                 allowCloudModels: !!normalized.allowCloudModels,
                 maxLlmStubTools: _normMaxLlmStubTools(normalized.maxLlmStubTools),
                 // 目标默认轮数上限（显式字段表：漏掉它，用户改的值只活在内存、重载面板后丢）
@@ -962,6 +966,9 @@
 
         var shaderJsReviewEl = document.getElementById('shaderJsReview');
         if (shaderJsReviewEl) shaderJsReviewEl.checked = !!s.shaderJsReview;
+
+        var scriptSubmitReviewEl = document.getElementById('scriptSubmitReview');
+        if (scriptSubmitReviewEl) scriptSubmitReviewEl.checked = s.scriptSubmitReview !== false;
 
         var confirmExternalLinkEl = document.getElementById('confirmExternalLink');
         if (confirmExternalLinkEl) confirmExternalLinkEl.checked = s.confirmExternalLink !== false;
@@ -1318,6 +1325,7 @@ function buildLlmSettingsHtml(settings) {
     // 「脚本权限」开关已收割（对齐落定 3——直接删除无迁移）：能力域
     // 语义统一收敛到「AST 门能力配置」弹窗（ast-gate/config.js）
     h += toggle('agentScriptReview', AEI18n.t('工具代码审查'), AEI18n.t('执行自定义 ExtendScript 前先过 LLM 安全审查（每次多一次模型调用）'), s.agentScriptReview);
+    h += toggle('scriptSubmitReview', AEI18n.t('脚本提交审查'), AEI18n.t('script 模式提交脚本前先经 LLM 安全审查（每次多一次模型调用；AST 门预检不受影响）'), s.scriptSubmitReview !== false);
     h += toggle('shaderJsReview', AEI18n.t('Shader JS 审查'), AEI18n.t('shader 模式生成的 JS 效果代码先经 LLM 安全审查再执行（默认开启）'), s.shaderJsReview);
     h += toggle('allowCloudModels', AEI18n.t('云端模型'), AEI18n.t('允许 LLM 使用 ComfyUI 云端模型（消耗账户积分）'), s.allowCloudModels);
     h += toggle('webSearchEnabled', AEI18n.t('联网搜索'), AEI18n.t('允许 Agent / Script / Shader 模式经 search_web 工具联网搜索实时信息'), s.webSearchEnabled);
@@ -1342,10 +1350,8 @@ function buildLlmSettingsHtml(settings) {
     // **不设温度项、不做温度提示**（默认平台的思考模式不接受
     // temperature，发了不报错也不生效）；「导演发散 / 执行收敛」由提示词身份段与工具收窄承担。
     // 团队开关本身不在设置页（唯一入口在聊天区顶部顶栏，见 app/teamUI.js）——两处开关必然漂移。
-    // **默认折叠**：这一段有 4 条 lane × 3 个字段 + 子 Agent 闸共 14 个控件，
-    // 展开会把整页撑得很长；用原生 `<details>`（无 JS、键盘可达），缺省不带 open ⇒ 折叠。
-    // 折叠只影响**显示**：字段仍在 DOM 里，getCurrentSettingsFromUI 照旧读到值。
-    h += AEI18n.html('<details class="st-section st-collapsible"><summary class="st-section-title">团队模式（四条常驻 Agent）</summary>');
+    // 本段常驻展开：字段始终在 DOM 里，getCurrentSettingsFromUI 照旧读到值。
+    h += AEI18n.html('<div class="st-section"><div class="st-section-title">团队模式（四条常驻 Agent）</div>');
     var laneDefs = teamLaneDefs();
     if (!laneDefs.length) {
         h += AEI18n.html('<div class="st-field-hint">团队装配面未加载（team/lanes.js 缺席），暂时无法配置 Agent 参数。</div>');
@@ -1392,15 +1398,15 @@ function buildLlmSettingsHtml(settings) {
             + '<input type="number" id="teamSubagentKeepAliveMin" min="0" max="' + TEAM_KEEPALIVE_MAX_MIN + '" step="1" value="' + keepAliveMsToMinutes(teamSub.keepAliveMs) + '"></div>';
         h += '</div>';
     }
-    h += '</details>';
+    h += '</div>';
 
     // ===== 分组：工具可见性 =====
-    // 与「团队模式」同级、同样默认折叠（原生 details，无 JS、键盘可达）。
+    // 与「团队模式」同级、常驻展开。
     // 按钮打开子配置面（app/toolVisibilityPanel.js）；装配面缺席时按钮禁用 + 段内 hint 说明。
     // 子面板里的改动只是**草稿**，写进隐藏输入 #toolVisibilityInput；点「保存模块设置」才经
     // main.js 的 getCurrentSettingsFromUI(true) 采集落盘（隐藏输入只是草稿载体，
     // 运行中的工具面只认已保存设置；其余即时保存/草稿防抖路径不采集该键）。
-    // 不新增样式面：复用 .st-section/.st-collapsible/.st-persona-row/.st-field-hint（ui-styling 规则）。
+    // 不新增样式面：复用 .st-section/.tv-entry/.st-field-hint（ui-styling 规则）。
     var tvNorm = _normToolVisibility(s.toolVisibility);
     if (!tvNorm || typeof tvNorm !== 'object' || !tvNorm.views || typeof tvNorm.views !== 'object') {
         tvNorm = { version: 1, views: {} };
@@ -1422,7 +1428,7 @@ function buildLlmSettingsHtml(settings) {
     var tvCustomText = AEI18n.t('已自定义 {n} 处', { n: tvCustomCount });
     var tvJson = '';
     try { tvJson = JSON.stringify(tvNorm); } catch (_) { tvJson = '{"version":1,"views":{}}'; }
-    h += AEI18n.html('<details class="st-section st-collapsible"><summary class="st-section-title">工具可见性</summary>');
+    h += AEI18n.html('<div class="st-section"><div class="st-section-title">工具可见性</div>');
     // 入口卡：左侧「标签 + 状态 chip + 两行说明」，右侧「打开配置」。
     // 原布局把统计塞进 label 下方、说明堆成一段长句，读起来像未排版的表单行；
     // 这里复用 .st-section 骨架 + 入口卡自有类（样式见 agent.css 的 .tv-entry 段），
@@ -1442,8 +1448,9 @@ function buildLlmSettingsHtml(settings) {
     // 面板装配性提示：disabled 按钮的 title 在 CEF 不可靠，改用段内常驻
     // .st-field-hint 说明——openSettingsModal 在 AE_LLM.ToolVisibilityPanel 缺席时显示本行。
     h += '<div class="st-field-hint" id="toolVisibilityAssemblyHint" hidden>'
-        + AEI18n.html('工具可见性配置面板未装配（app/toolVisibilityPanel.js 缺席），本版本无法配置。</div>');
-    h += '</details>';
+        + AEI18n.html('工具可见性配置面板未装配（app/toolVisibilityPanel.js 缺席），本版本无法配置。')
+        + '</div>';
+    h += '</div>';
 
     // 按钮行
     h += AEI18n.html('<div class="btn-row"><button class="btn" id="llmSaveSettingsBtn">保存模块设置</button>');

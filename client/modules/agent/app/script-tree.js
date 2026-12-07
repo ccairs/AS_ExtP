@@ -807,6 +807,8 @@ window.ScriptTree = (function () {
                 }
             } catch (_) {}
             var svc = window.AEAgentApp && window.AEAgentApp.llmService;
+            // 产物 pane 存的是上次运行的执行体：预览区换成另一个文件后不再对应，标过期
+            if (svc && typeof svc.markProductPaneStale === 'function') svc.markProductPaneStale();
             if (svc && typeof svc.highlightCode === 'function') svc.highlightCode(true);
             showStatus(AEI18n.t('已加载脚本: ') + fileName, 'success');
             addRecent(filePath, fileName);

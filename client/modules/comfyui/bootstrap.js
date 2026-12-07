@@ -1459,6 +1459,33 @@
             return { ok: false, error: 'MISSING_TOOL_REGISTRY' };
         }
 
+        // 数组参数容错：LLM 有时把数组写成 JSON 文本。接受数组、JSON 数组文本、单个非空字符串；
+        // 其它形态点名参数与收到的类型（不静默当空数组，否则会误报「必填」）。
+        function _coerceStringList(value, name) {
+            if (value === undefined || value === null) return { list: [] };
+            if (Array.isArray(value)) {
+                var out = [];
+                for (var i = 0; i < value.length; i++) {
+                    if (typeof value[i] !== 'string' || !value[i].trim()) {
+                        return { error: name + ' 第 ' + (i + 1) + ' 项不是非空字符串（收到 '
+                            + (value[i] === null ? 'null' : typeof value[i]) + '）' };
+                    }
+                    out.push(value[i].trim());
+                }
+                return { list: out };
+            }
+            if (typeof value === 'string') {
+                var text = value.trim();
+                if (!text) return { list: [] };
+                try {
+                    var parsed = JSON.parse(text);
+                    if (Array.isArray(parsed)) return _coerceStringList(parsed, name);
+                } catch (_) {}
+                return { list: [text] };
+            }
+            return { error: name + ' 需要字符串数组（收到 ' + typeof value + '）' };
+        }
+
         _generateSchema = {
             type: 'object',
             properties: {
@@ -1571,7 +1598,8 @@
                     if (args.seed !== undefined && args.seed !== null) values.seed = args.seed;
                     else values.seed = -1;
 
-                    // 合并 extra_params（只接受模板中已知的 key，忽略未知 key 避免污染工作流）
+                    // 合并 extra_params（只接受模板已知 key 与本地模型选型 key；其余进 ignored_params 回执）
+                    var ignoredParams = [];
                     if (args.extra_params && typeof args.extra_params === 'object') {
                         var _knownKeys = {};
                         if (template.parameters && template.parameters.length > 0) {
@@ -1583,11 +1611,15 @@
                         _knownKeys.prompt = 1;
                         _knownKeys.negative_prompt = 1;
                         _knownKeys.seed = 1;
+                        // 本地文生图/图生图的底模选型走 extra_params.model（不经模板参数表，
+                        // 由 unetModels 按模型族改写 CheckpointLoader/UNETLoader）
+                        if (modelId === 'txt2img' || modelId === 'img2img') _knownKeys.model = 1;
                         var epKeys = Object.keys(args.extra_params);
                         for (var ei = 0; ei < epKeys.length; ei++) {
                             if (_knownKeys[epKeys[ei]]) {
                                 values[epKeys[ei]] = args.extra_params[epKeys[ei]];
                             } else {
+                                ignoredParams.push(epKeys[ei]);
                                 console.warn('[ComfyuiBootstrap] 忽略未知参数 key: ' + epKeys[ei] + '（模型 ' + modelId + ' 不支持此参数）');
                             }
                         }
@@ -1622,6 +1654,28 @@
 
                     // 7. 清理孤儿 LoadImage/LoadVideo 节点
                     _cleanupOrphanLoaders(workflow);
+
+                    // 空模型/文件名参数预检：ComfyUI 只在节点上报 value_not_in_list
+                    //（模型名、枚举错都指向节点 ID），提交前点名到具体输入，避免模型逐个试。
+                    var _emptyModelInputs = [];
+                    var _wfNodeIds = Object.keys(workflow || {});
+                    for (var _wn = 0; _wn < _wfNodeIds.length; _wn++) {
+                        var _node = workflow[_wfNodeIds[_wn]];
+                        var _inputs = (_node && _node.inputs) || {};
+                        var _inKeys = Object.keys(_inputs);
+                        for (var _wk = 0; _wk < _inKeys.length; _wk++) {
+                            var _k = _inKeys[_wk];
+                            if (_inputs[_k] === '' && /ckpt|checkpoint|unet|model|vae|clip|lora|filename/i.test(_k)) {
+                                _emptyModelInputs.push('节点 ' + _wfNodeIds[_wn] + '（' + (_node.class_type || '?') + '）.' + _k);
+                            }
+                        }
+                    }
+                    if (_emptyModelInputs.length) {
+                        return { success: false, isError: true, content: [{ type: 'text', text:
+                            '模型/文件名参数为空，未提交：' + _emptyModelInputs.join('；')
+                            + '。先用 comfyui_list_checkpoints（supported_only=true, modality=image）查可用模型，'
+                            + '本地文生图/图生图用 extra_params.model 指定。' }] };
+                    }
 
                     // 8. 提交工作流
                     var result = await service.submitPrompt(workflow, settings.apiKey);
@@ -1661,15 +1715,20 @@
                     var _sessionId = (global.AEEngine && global.AEEngine.bridge && typeof global.AEEngine.bridge.getSessionId === 'function')
                         ? global.AEEngine.bridge.getSessionId() : null;
                     _backgroundPoll(service, promptId, modelId, outputType, _sessionId, _isExternalCaller(execCtx), _laneIdOfCtx(execCtx));
+                    var _baseMsg = _isExternalCaller(execCtx)
+                        ? '已提交生成任务，后台轮询中。完成结果不会主动送达，用 comfyui_check_status 查询。'
+                        : '已提交生成任务，后台自动轮询中。生成完成后结果会自动发送到对话，无需手动查询。';
+                    if (ignoredParams.length) {
+                        _baseMsg += ' 已忽略本模型不支持的参数：' + ignoredParams.join('、') + '。';
+                    }
                     var responseText = JSON.stringify({
                         success: true,
                         status: 'generating',
                         prompt_id: promptId,
                         model_id: modelId,
                         output_type: outputType,
-                        message: _isExternalCaller(execCtx)
-                            ? '已提交生成任务，后台轮询中。完成结果不会主动送达，用 comfyui_check_status 查询。'
-                            : '已提交生成任务，后台自动轮询中。生成完成后结果会自动发送到对话，无需手动查询。'
+                        ignored_params: ignoredParams,
+                        message: _baseMsg
                     });
 
                     return {
@@ -2577,6 +2636,17 @@
                     return { success: false, isError: true, content: [{ type: 'text', text: text }] };
                 }
                 try {
+                    // validate_only 兼容 LLM 常见的字符串写法；其它形态明确报错，
+                    // 不静默按 false 处理（那会把「只想校验」变成真提交）。
+                    // 归一放在任何上传/注入之前：非法取值不产生副作用。
+                    var _validateRaw = args.validate_only;
+                    var validateOnly = (_validateRaw === true || _validateRaw === 'true');
+                    var _validateCoerced = (_validateRaw === 'true');
+                    if (_validateRaw !== undefined && _validateRaw !== null
+                        && _validateRaw !== false && _validateRaw !== 'false' && !validateOnly) {
+                        return fail('validate_only 需要布尔值 true / false（收到 '
+                            + typeof _validateRaw + ': ' + JSON.stringify(_validateRaw) + '）');
+                    }
                     var pathArg = String(args.workflow_path || '').trim();
                     var rawJson = null;
                     var sourceLabel = '';
@@ -2769,10 +2839,12 @@
                     var outputType = _detectOutputType(promptData);
                     var nodeCount = Object.keys(promptData).length;
 
-                    if (args.validate_only === true) {
+                    if (validateOnly) {
                         var report = {
                             success: true,
                             status: 'validated',
+                            validate_only: true,
+                            validate_only_coerced: _validateCoerced,
                             workflow_source: sourceLabel,
                             workflow_format: converted ? 'ui' : 'api',
                             node_count: nodeCount,
@@ -3222,6 +3294,13 @@
                     if (action !== 'list' && action !== 'save' && action !== 'restore') {
                         return fail('action 必填：list / save / restore');
                     }
+                    var pathsArg = _coerceStringList(args.paths, 'paths');
+                    if (pathsArg.error) return fail(pathsArg.error);
+                    var namesArg = _coerceStringList(args.names, 'names');
+                    if (namesArg.error) return fail(namesArg.error);
+                    if (args.folder !== undefined && args.folder !== null && typeof args.folder !== 'string') {
+                        return fail('folder 需要字符串（收到 ' + typeof args.folder + '）');
+                    }
                     var ctrl = await _ensureController(config);
                     if (typeof ctrl.saveProjectAssets !== 'function'
                         || typeof ctrl.listProjectAssets !== 'function'
@@ -3242,6 +3321,7 @@
                             project_dir: listed.projectDir,
                             asset_root: listed.assetRoot,
                             folder: listed.dir,
+                            folder_rel: listed.folderRel || '',
                             exists: listed.exists,
                             total: listed.total,
                             returned: listed.files ? listed.files.length : listed.total,
@@ -3253,8 +3333,12 @@
                         });
                     }
                     if (action === 'save') {
+                        if (namesArg.list.length && namesArg.list.length !== pathsArg.list.length) {
+                            return fail('save 的 names 与 paths 必须一一对应（收到 names '
+                                + namesArg.list.length + ' 个、paths ' + pathsArg.list.length + ' 个）');
+                        }
                         var savedRes = await ctrl.saveProjectAssets({
-                            paths: args.paths, folder: args.folder, names: args.names
+                            paths: pathsArg.list, folder: args.folder, names: namesArg.list
                         });
                         var status = savedRes.failed.length
                             ? (savedRes.saved.length ? 'partial' : 'failed')
@@ -3265,6 +3349,7 @@
                             project_dir: savedRes.projectDir,
                             asset_root: savedRes.assetRoot,
                             folder: savedRes.folder,
+                            folder_rel: savedRes.folderRel || '',
                             saved: savedRes.saved,
                             failed: savedRes.failed,
                             message: '已转存 ' + savedRes.saved.length + ' 个文件到本项目资产库'
@@ -3272,7 +3357,7 @@
                             hint: '生成产物仍在 temp（会话里旧路径照常可用）；回报时给 saved[].path。'
                         });
                     }
-                    var movedRes = await ctrl.restoreProjectAssets({ paths: args.paths });
+                    var movedRes = await ctrl.restoreProjectAssets({ paths: pathsArg.list });
                     var status2 = movedRes.failed.length
                         ? (movedRes.moved.length ? 'partial' : 'failed')
                         : 'done';

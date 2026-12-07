@@ -3470,13 +3470,16 @@
             if (!e || (e.key !== 'Escape' && e.key !== 'Esc')) return;
             closePlanDetail();
         }, true);
-        // 滚动/尺寸变化后锚点坐标失效：直接关闭，避免浮层与行脱开；
-        // 浮层**内部**的滚动（长正文超出 max-height）不算。
+        // 滚动/尺寸变化后锚点坐标失效：关闭浮层，避免它与行脱开。
+        // 只有**锚点行自己或它的滚动祖先**滚动才会移动锚点（`.script-tree` 内容、整页）；
+        // 浮层内部滚动与聊天区/思考框/代码块等兄弟区域的滚动都不动锚点（流式输出期间会持续
+        // 自动滚动）⇒ 这些滚动不关闭浮层。
         d.addEventListener('scroll', function (e) {
             if (!_planDetail) return;
             var t = e && e.target;
-            if (_planDetail.contains && _planDetail.contains(t)) return;
-            closePlanDetail();
+            if (!t) return;
+            if (t === d || t === global || t === d.documentElement || t === d.body) { closePlanDetail(); return; }
+            if (_planDetailAnchor && t.contains && t.contains(_planDetailAnchor)) closePlanDetail();
         }, true);
         if (!_planDetailResizeBound && typeof global.addEventListener === 'function') {
             _planDetailResizeBound = true;

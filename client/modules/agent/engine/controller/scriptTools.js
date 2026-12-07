@@ -287,9 +287,20 @@
                 // `'ext:' + clientId`）；面板路径 callerId 为空 ⇒ 照旧强制审查（缺模型时 fail-closed）。
                 var _isExtCall = !!(execCtx && typeof execCtx.callerId === 'string'
                     && execCtx.callerId.indexOf('ext:') === 0);
+                var _ssSettings = typeof opts.getSettings === 'function' ? (opts.getSettings() || {}) : {};
+                // 模块设置「脚本提交审查」（默认开）只关这一层 LLM 审查；
+                // AST 门预检与快照守卫不随该开关变化。
+                var _reviewOffBySetting = !_isExtCall && _ssSettings.scriptSubmitReview === false;
+                // 审查开启时，门缺席由 validator.validate 的 fail-closed 兜住；审查被关掉后
+                // 该兜底不再运行，提交侧就只剩门预检这一道能力面防线——故这里显式拒绝。
+                if (_reviewOffBySetting && !(global.AE_LLM && typeof global.AE_LLM._runSandboxedScript === 'function')) {
+                    return { success: false, result: JSON.stringify({ status: 'error', code: 'AST_GATE_UNAVAILABLE', message: 'AST 编译门未就绪（ast-gate 模块加载失败），拒绝提交以保安全。请刷新面板。' }) };
+                }
                 var validateResult = { valid: true, warnings: [] };
                 if (_isExtCall) {
                     console.warn('[submit_script] 外接通道：跳过面板 LLM 审查（外接自带模型；AST 门与快照守卫仍生效）');
+                } else if (_reviewOffBySetting) {
+                    console.warn('[submit_script] 模块设置已关闭脚本提交审查：跳过面板 LLM 审查（AST 门与快照守卫仍生效）');
                 } else {
                     // 校验：从上下文提取最近 user 消息作为 userMessage。
                     // 上下文 cm 取**执行者**当前档位的 cm（同类 last-wins 收口）
@@ -306,7 +317,6 @@
                     for (var i = ctxMsgs.length - 1; i >= 0; i--) {
                         if (ctxMsgs[i].role === 'user') { lastUserMsg = ctxMsgs[i].content || ''; break; }
                     }
-                    var _ssSettings = typeof opts.getSettings === 'function' ? (opts.getSettings() || {}) : {};
                     validateResult = await opts.validator.validate(finalScript, {
                         userMessage: lastUserMsg,
                         contextMessages: ctxMsgs,
@@ -347,9 +357,15 @@
                     var coordNote = (editResults && editResults.length > 1)
                         ? '（多段编辑：edits[].anchorLine 为各步锚点命中行，非最终坐标；要最终坐标请用 get_current_script 重读）'
                         : '';
+                    // 跳过审查必须写进回执：否则模型会把「没有反对意见」当成「审查通过」。
+                    var reviewNote = _reviewOffBySetting
+                        ? '（模块设置已关闭「脚本提交审查」，本次未做 LLM 审查）'
+                        : '';
+                    var passLead = _reviewOffBySetting ? 'AST 门预检通过' : '脚本校验通过';
+                    var editLead = _reviewOffBySetting ? '合并后 AST 门预检通过' : '合并后校验通过';
                     var passMsg = isEdit
-                        ? ('已按内容锚定替换 ' + editResults.length + ' 处' + editDetail + '，合并后校验通过，已写入预览区（共 ' + totalLines + ' 行）。' + coordNote + docCleanNote + warningText)
-                        : ('脚本校验通过，已写入预览区（共 ' + totalLines + ' 行）。' + warningText);
+                        ? ('已按内容锚定替换 ' + editResults.length + ' 处' + editDetail + '，' + editLead + '，已写入预览区（共 ' + totalLines + ' 行）。' + reviewNote + coordNote + docCleanNote + warningText)
+                        : (passLead + '，已写入预览区（共 ' + totalLines + ' 行）。' + reviewNote + warningText);
                     var passPayload = { status: 'passed', message: passMsg, totalLines: totalLines };
                     if (isEdit) passPayload.edits = editResults;
                     return {

@@ -2114,19 +2114,19 @@
   // listFiles 的 cep.fs → ExtendScript 回退链（Result 版；Bridge 不可用或通道失败时）
   // _listDirsResultFallback 不走 cep.fs（readdir
   // 无类型信息，区分不了文件/目录）——两条回退链的差异是既有契约，保持。
-  function _listFilesResultFallback(dirPath) {
+  function _listFilesResultFallback(dirPath, quiet) {
     return new Promise(function (resolve) {
       if (_canReaddir()) {
         try {
           var r = window.cep.fs.readdir(_toWin(dirPath));
           if (r && r.err === 0 && Array.isArray(r.data)) {
-            console.warn('[AEFS] listFiles (cep.fs): ' + r.data.length + ' 项');
+            if (!quiet) console.warn('[AEFS] listFiles (cep.fs): ' + r.data.length + ' 项');
             return resolve(_resultOk(r.data));
           }
         } catch (_) {}
       }
       // cep.fs 不可用/失败（含目录不存在 err≠0）→ ES 权威探测（NOT_FOUND 判定归 ES）
-      _listViaExtendScriptResult(dirPath, resolve, false);
+      _listViaExtendScriptResult(dirPath, resolve, false, quiet);
     });
   }
 
@@ -2135,10 +2135,12 @@
   // 三态：ok(names)=读得（含空目录 ok([])）；NOT_FOUND=ES 探测确认目录不存在
   //（真没有）；CHANNEL_FAILURE=全链不可用/异常（拿不到）；REJECTED=路径校验/
   // 敏感路径入口拒（通道未触碰）/Bridge 4xx 真拒绝（channel='bridge'）。
-  function listFilesResult(dirPath) {
+  // opts.quiet=true 静默逐目录回退日志（成功/失败都静默；错误由调用方按 Result 计数）
+  function listFilesResult(dirPath, opts) {
+    var quiet = !!(opts && opts.quiet);
     if (!_checkPath(dirPath)) return Promise.resolve(_resultErr(RESULT_CODES.REJECTED, 'listFiles 路径校验拒绝: ' + dirPath, null));
     // 敏感路径入口即拒（与 readFile 同口径）：Bridge 403 后曾仍走 cep.fs/ExtendScript 回退列敏感目录
-    if (_isSensitivePath(dirPath)) { _lastError = '安全拒绝: 敏感路径 — ' + dirPath; console.warn('[AEFS] ' + _lastError); return Promise.resolve(_resultErr(RESULT_CODES.REJECTED, _lastError, null)); }
+    if (_isSensitivePath(dirPath)) { _lastError = '安全拒绝: 敏感路径 — ' + dirPath; if (!quiet) console.warn('[AEFS] ' + _lastError); return Promise.resolve(_resultErr(RESULT_CODES.REJECTED, _lastError, null)); }
     if (_bridgeOk() && typeof Bridge.listFilesAsync === 'function') {
       // 对齐同步版 listFilesSync 二分——直接透传 Bridge.listFilesAsync 时，
       // 403 symlink 逃逸等 4xx 真拒绝被折叠成空列表（表现为空而非错误，调用方无从感知
@@ -2152,14 +2154,14 @@
         if (res.names && res.names.length) return _resultOk(res.names);
         if (res.rejected) {
           _lastError = 'listFiles Bridge 拒绝 (HTTP ' + res.rejected + '): ' + dirPath;
-          console.warn('[AEFS] ' + _lastError);
+          if (!quiet) console.warn('[AEFS] ' + _lastError);
           return _resultErr(RESULT_CODES.REJECTED, _lastError, 'bridge');
         }
-        if (res.names === null) return _listFilesResultFallback(dirPath);
+        if (res.names === null) return _listFilesResultFallback(dirPath, quiet);
         return _resultOk([]);
       });
     }
-    return _listFilesResultFallback(dirPath);
+    return _listFilesResultFallback(dirPath, quiet);
   }
 
   // listFiles 薄适配层：内部调 Result 版，折叠回数组——旧调用方零改动。
@@ -2214,11 +2216,11 @@
   // 'EvalScript error.' 等）= CHANNEL_FAILURE。旧协议 '' 与「目录存在但为空」
   // 同为空串，两者折叠不可分——这正是「遍历失败→空源→迁移假成功」在
   // ES 层的折叠点；且名单会把 'EvalScript error.' 当文件名混进来。
-  function _listViaExtendScriptResult(dirPath, resolve, filterFolders) {
+  function _listViaExtendScriptResult(dirPath, resolve, filterFolders, quiet) {
     var tag = filterFolders ? 'listDirs' : 'listFiles';
     if (!_hasCS()) {
       _lastError = tag + ' ExtendScript 不可用 (CSInterface 未定义): ' + dirPath;
-      console.warn('[AEFS] ' + _lastError);
+      if (!quiet) console.warn('[AEFS] ' + _lastError);
       return resolve(_resultErr(RESULT_CODES.CHANNEL_FAILURE, _lastError, 'extendscript'));
     }
     var sd = _toFwd(dirPath);
@@ -2238,7 +2240,7 @@
       '"__AEFS_LIST__"+names.join("\\n");}';
     var timeout = setTimeout(function () {
       _lastError = tag + ' ExtendScript 超时 (5s): ' + dirPath;
-      console.warn('[AEFS] ' + _lastError);
+      if (!quiet) console.warn('[AEFS] ' + _lastError);
       resolve(_resultErr(RESULT_CODES.CHANNEL_FAILURE, _lastError, 'extendscript'));
     }, 5000);
     try {
@@ -2250,17 +2252,17 @@
         }
         if (typeof result === 'string' && result.indexOf('__AEFS_LIST__') === 0) {
           var names = result.slice('__AEFS_LIST__'.length).split('\n').filter(function (n) { return !!n; });
-          console.warn('[AEFS] ' + tag + ' (ExtendScript): ' + names.length + ' 项');
+          if (!quiet) console.warn('[AEFS] ' + tag + ' (ExtendScript): ' + names.length + ' 项');
           return resolve(_resultOk(names));
         }
         // undefined / 'EvalScript error.' 等 = 通道故障（拿不到，非「目录为空/不存在」）
         _lastError = tag + ' ExtendScript 异常返回 (' + String(result) + '): ' + dirPath;
-        console.warn('[AEFS] ' + _lastError);
+        if (!quiet) console.warn('[AEFS] ' + _lastError);
         resolve(_resultErr(RESULT_CODES.CHANNEL_FAILURE, _lastError, 'extendscript'));
       });
     } catch (e) {
       clearTimeout(timeout);
-      console.warn('[AEFS] ' + tag + ' ExtendScript 异常: ' + dirPath + ' ' + e);
+      if (!quiet) console.warn('[AEFS] ' + tag + ' ExtendScript 异常: ' + dirPath + ' ' + e);
       resolve(_resultErr(RESULT_CODES.CHANNEL_FAILURE, tag + ' ExtendScript 异常: ' + dirPath + ' ' + e, 'extendscript'));
     }
   }
@@ -2268,18 +2270,20 @@
   // listDirs 的 ExtendScript 回退链（Result 版；Bridge 不可用或通道失败时；
   // cep.fs.readdir 无类型信息，不做中转——与既有行为一致）。_hasCS 守卫由
 
-  function _listDirsResultFallback(dirPath) {
+  function _listDirsResultFallback(dirPath, quiet) {
     return new Promise(function (resolve) {
-      _listViaExtendScriptResult(dirPath, resolve, true);
+      _listViaExtendScriptResult(dirPath, resolve, true, quiet);
     });
   }
 
   // listDirs 的 Result 版（与 listFiles 孪生对，共享回退基础设施——
   // 三态语义同 listFilesResult，见其块注释）
-  function listDirsResult(dirPath) {
+  // opts.quiet=true 静默逐目录回退日志（成功/失败都静默；错误由调用方按 Result 计数）
+  function listDirsResult(dirPath, opts) {
+    var quiet = !!(opts && opts.quiet);
     if (!_checkPath(dirPath)) return Promise.resolve(_resultErr(RESULT_CODES.REJECTED, 'listDirs 路径校验拒绝: ' + dirPath, null));
     // 敏感路径入口即拒（与 listFiles 同口径）
-    if (_isSensitivePath(dirPath)) { _lastError = '安全拒绝: 敏感路径 — ' + dirPath; console.warn('[AEFS] ' + _lastError); return Promise.resolve(_resultErr(RESULT_CODES.REJECTED, _lastError, null)); }
+    if (_isSensitivePath(dirPath)) { _lastError = '安全拒绝: 敏感路径 — ' + dirPath; if (!quiet) console.warn('[AEFS] ' + _lastError); return Promise.resolve(_resultErr(RESULT_CODES.REJECTED, _lastError, null)); }
     if (_bridgeOk() && typeof Bridge.listDirsAsync === 'function') {
       // 对齐同步版 listDirsSync 二分（与 listFiles 同款）——直接透传
       // Bridge.listDirsAsync，403 真拒绝被折叠成空列表；真拒绝时记 _lastError，
@@ -2290,14 +2294,14 @@
         if (res.names && res.names.length) return _resultOk(res.names);
         if (res.rejected) {
           _lastError = 'listDirs Bridge 拒绝 (HTTP ' + res.rejected + '): ' + dirPath;
-          console.warn('[AEFS] ' + _lastError);
+          if (!quiet) console.warn('[AEFS] ' + _lastError);
           return _resultErr(RESULT_CODES.REJECTED, _lastError, 'bridge');
         }
-        if (res.names === null) return _listDirsResultFallback(dirPath);
+        if (res.names === null) return _listDirsResultFallback(dirPath, quiet);
         return _resultOk([]);
       });
     }
-    return _listDirsResultFallback(dirPath);
+    return _listDirsResultFallback(dirPath, quiet);
   }
 
   // listDirs 薄适配层：内部调 Result 版，折叠回数组——旧调用方零改动。

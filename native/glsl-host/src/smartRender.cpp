@@ -11,6 +11,7 @@
 #include <cstdio>
 #include <algorithm>
 #include <cstdlib>
+#include <new>
 
 namespace host {
 
@@ -42,6 +43,34 @@ static void srLog(const char* stage, long val) {
 }
 
 namespace {
+// SMART_PRE_RENDER → SMART_RENDER 的私有载荷（SDK 只给 pre_render_data 一条信道）：
+// 输入 checkout 是否整块不透明。渲染侧据此省掉 CPU 侧的 alpha 收口——输入不透明时
+// 乘 1 是恒等。
+struct PreRenderInfo {
+    bool inputSolid = false;
+};
+
+void deletePreRenderInfo(void* p) { delete static_cast<PreRenderInfo*>(p); }
+
+// 带明细的诊断行（矩形取证：AE 请求 / 检出 / 本插件声明）。与 srLog 共用写盘路径，
+// 但按线程只在内容变化时落一行——几何变化正是要看的，逐帧重复没有信息量。
+static void srLogRectLine(const char* stage, const char* detail) {
+    if (!stage || !detail) return;
+    static thread_local std::string s_last;
+    if (s_last == detail) return;
+    s_last = detail;
+    const std::string path = host::diagLogFilePath("as_effect_host.log");
+    if (path.empty()) return;
+    host::maybeRotateDiagLog();
+    host::lockDiagAppend();
+    {
+        char body[420];
+        std::snprintf(body, sizeof(body), "%s %s", stage, detail);
+        host::appendDiagLogLine(body);
+    }
+    host::unlockDiagAppend();
+}
+
 // 解析本实例当前选中的 shader 快照。SmartFX 的 SMART_PRE_RENDER / SMART_RENDER
 // 都不传 params 数组：文件名与索引参数和其他非图层参数一样经 PF_CHECKOUT_PARAM
 // 检出（SDK SmartFX「When To Access Layer Parameters」允许在任意阶段检出非图层
@@ -122,14 +151,20 @@ PF_Err smartPreRender(PF_InData* in_data, PF_OutData* out_data,
     if (!pre || !pre->cb) { srLog("smart-pre-no-extra", 0); return PF_Err_INTERNAL_STRUCT_DAMAGED; }
     if (!pre->input || !pre->output) { srLog("smart-pre-null-io", 0); return PF_Err_INTERNAL_STRUCT_DAMAGED; }
 
-    // 检出输入层 0（SMART_RENDER 中用 checkout_layer_pixels 获取像素）
+    // 检出输入层 0（SMART_RENDER 中用 checkout_layer_pixels 获取像素）。
+    // 请求范围 = AE 原始请求，不放大：AE 只交付它愿意交付的那块——真机实测即使请求整幅
+    // 画面，局部渲染（查看器 ROI / 分块）下也只给画面的一块。渲染侧恒按「画面口径」渲染
+    // 并按窗口取放（见 frameWindow.h），故这里如实转述检出结果，不冒充能产出更多像素。
+    const PF_LRect askedRect = pre->input->output_request.rect;
+    const A_long frameW = in_data ? in_data->width : 0;
+    const A_long frameH = in_data ? in_data->height : 0;
     PF_CheckoutResult result;
     std::memset(&result, 0, sizeof(result));
     PF_Err err = pre->cb->checkout_layer(
         in_data->effect_ref,
         0,                              // layer_index
         0,                              // checkout_idL
-        &pre->input->output_request,    // 请求与输出一致
+        &pre->input->output_request,    // 按 AE 的请求检出
         in_data->current_time,
         in_data->time_step,
         in_data->time_scale,
@@ -154,7 +189,7 @@ PF_Err smartPreRender(PF_InData* in_data, PF_OutData* out_data,
             in_data->effect_ref,
             0,                                          // layer_index（本效果输入）
             host::kHistoryCheckoutIdBase + hi,          // checkout_id（iHistoryN）
-            &pre->input->output_request,                // 请求与当前输入一致
+            &pre->input->output_request,                // 与当前输入同一次请求
             histTime,
             in_data->time_step,
             in_data->time_scale,
@@ -162,10 +197,66 @@ PF_Err smartPreRender(PF_InData* in_data, PF_OutData* out_data,
         srLog("smart-pre-hist", hi * 100 + ((herr == PF_Err_NONE) ? 1 : 0));
     }
 
-    // 输出范围 = 输入范围（像素效果不改变尺寸）
-    pre->output->result_rect = result.result_rect;
-    pre->output->max_result_rect = result.max_result_rect;
-    pre->output->flags = 0;
+    // 输出范围 = 检出实际交付的范围（像素效果不改变画面尺寸，故它就是能产出的区域），
+    // 与 SDK 示例同款：只报检出结果，不声明比请求更多的像素（超出请求的声明需要
+    // PF_RenderOutputFlag_RETURNS_EXTRA_PIXELS，而 AE 不会因请求放大而多给输入）。
+    // max_result_rect = 「AE 要它算全部时可能的最大范围」：像素效果恒为整幅画面，与本次
+    // 请求大小无关（SDK 明文要求该字段不随请求变化），再并上可用区域保证覆盖 result_rect
+    //——否则 AE 报「返回了无效的 max_result_rect」并弹出模态错误。
+    const PF_LRect& reqRect = pre->input->output_request.rect;
+    const PF_LRect& gotRect = result.result_rect;
+    pre->output->result_rect = gotRect;
+    PF_LRect outMax = result.max_result_rect;
+    if (frameW > 0 && frameH > 0) {
+        outMax.left   = (std::min)(outMax.left, (A_long)0);
+        outMax.top    = (std::min)(outMax.top, (A_long)0);
+        outMax.right  = (std::max)(outMax.right, frameW);
+        outMax.bottom = (std::max)(outMax.bottom, frameH);
+    }
+    outMax.left   = (std::min)(outMax.left, gotRect.left);
+    outMax.top    = (std::min)(outMax.top, gotRect.top);
+    outMax.right  = (std::max)(outMax.right, gotRect.right);
+    outMax.bottom = (std::max)(outMax.bottom, gotRect.bottom);
+    pre->output->max_result_rect = outMax;
+    pre->output->flags = 0;   // 不声明「返回额外像素」：result_rect 不超出检出交付范围
+    // 载荷字段先无条件置空：分配失败时不能留下 AE 侧可能复用的旧指针
+    pre->output->pre_render_data = nullptr;
+    pre->output->delete_pre_render_data_func = nullptr;
+    // 输入是否整块不透明：渲染侧用它决定「GL 侧收口能不能省掉」（主趟乘 iChannel0.a，
+    // 不透明时乘 1 恒等 → 生成类 shader 不必上传整帧）。solid 只保证 result_rect 内全
+    // alpha，而渲染侧恒按整幅画面着色，故仅在检出既覆盖请求又覆盖整幅画面时采信。
+    // SmartFX 两个回调之间只有 pre_render_data 这条官方信道；分配失败按「不确定」
+    //（nullptr）处理，渲染侧保守收口。
+    const bool coversRequest = gotRect.left <= reqRect.left && gotRect.top <= reqRect.top &&
+                               gotRect.right >= reqRect.right &&
+                               gotRect.bottom >= reqRect.bottom;
+    const bool coversFrame = frameW > 0 && frameH > 0 &&
+                             gotRect.left <= 0 && gotRect.top <= 0 &&
+                             gotRect.right >= frameW && gotRect.bottom >= frameH;
+    PreRenderInfo* info = new (std::nothrow) PreRenderInfo();
+    if (info) {
+        info->inputSolid = (result.solid != 0) && coversRequest && coversFrame;
+        pre->output->pre_render_data = info;
+        pre->output->delete_pre_render_data_func = &deletePreRenderInfo;
+    }
+    {
+        char d[360];
+        std::snprintf(d, sizeof(d),
+                      "req=[%ld,%ld,%ld,%ld] got=[%ld,%ld,%ld,%ld] "
+                      "max=[%ld,%ld,%ld,%ld] out=[%ld,%ld,%ld,%ld] layer=%ldx%ld solid=%d",
+                      (long)askedRect.left, (long)askedRect.top,
+                      (long)askedRect.right, (long)askedRect.bottom,
+                      (long)gotRect.left, (long)gotRect.top,
+                      (long)gotRect.right, (long)gotRect.bottom,
+                      (long)outMax.left, (long)outMax.top,
+                      (long)outMax.right, (long)outMax.bottom,
+                      (long)pre->output->result_rect.left, (long)pre->output->result_rect.top,
+                      (long)pre->output->result_rect.right, (long)pre->output->result_rect.bottom,
+                      (long)frameW, (long)frameH, result.solid ? 1 : 0);
+        srLogRectLine("smart-pre-rects", d);
+    }
+    srLog("smart-pre-solid", info ? (info->inputSolid ? 1 : 0)
+                                  : (coversRequest ? -2 : -1));
     srLog("smart-pre-done", 0);
     return PF_Err_NONE;
 }
@@ -365,6 +456,12 @@ PF_Err smartRender(PF_InData* in_data, PF_OutData* out_data,
     // 本回调里 in_data->sequence_data 可能为 NULL → InstanceInstanceId 内部退到
     // PF_EffectSequenceDataSuite 取只读句柄。取不到返回 0 = 旧行为（所有实例共享谱系）。
     const uint64_t instanceId = host::InstanceInstanceId(in_data);
+    // 「输入是否整块不透明」由 PRE_RENDER 经 pre_render_data 带来。缺失（无该信道 /
+    // 分配失败 / 旧调用方）按「不确定」处理 → 渲染侧保守上传输入并按输入 alpha 收口。
+    bool inputSolid = false;
+    if (sre->input && sre->input->pre_render_data) {
+        inputSolid = static_cast<const PreRenderInfo*>(sre->input->pre_render_data)->inputSolid;
+    }
     err = renderFrame(in_data, out_data, src, out,
                       effectSourceCopy.c_str(), &uniformsCopy,
                       errBuf, sizeof(errBuf),
@@ -372,7 +469,7 @@ PF_Err smartRender(PF_InData* in_data, PF_OutData* out_data,
                       mapCheckout.mapLayers(), camEnabled ? &cam : nullptr,
                       lightEnabled ? &lights : nullptr,
                       historyCount > 0 ? histLayers : nullptr, historyCount,
-                      solveGen, instanceId);
+                      solveGen, instanceId, inputSolid);
     srLog("smart-render-frame", (long)err);
     // 诊断：首 3 槽检出值（uSpeed / uScale / uColor.r，×10000 取整）
     if (userValues.size() >= 9) {

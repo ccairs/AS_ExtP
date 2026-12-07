@@ -293,6 +293,19 @@ inline int slotUiRows(const glsl::Param& p) {
     }
 }
 
+// 槽位的**实际分量数**（Float 1 / Vec2 2 / Vec3 3 / Vec4 4）——与视觉行数
+// （slotUiRows）是两回事：色块单行画 1 行，但 vec3/vec4 仍是 3/4 个隐藏参数。
+// 按分量遍历的路径（关键帧打键/删键/键状态聚合、分量名与映射落盘）必须用本函数；
+// 用 slotUiRows 会把"行数"当"分量数"，单行色块于是只处理到分量 0。
+inline int slotCompCount(const glsl::Param& p) {
+    switch (p.type) {
+    case glsl::ParamType::Vec2: return 2;
+    case glsl::ParamType::Vec3: return 3;
+    case glsl::ParamType::Vec4: return 4;
+    default: return 1;
+    }
+}
+
 // 多行控件的第 row 行纵向范围（[top, bottom] 内按 rows 等分）。
 // **用乘除而非逐行累加**：等分点不累积舍入误差，相邻行边界严格相接
 // （累加会让"第 2 行上界"与"第 1 行下界"差 1px，表现为行间空隙或压线）。

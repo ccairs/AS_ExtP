@@ -368,7 +368,7 @@
       "category": "utility",
       "extendScript": "result = queryEnvironment(__args);",
       "stub": true,
-      "description": "查询 AE 环境。availableEffects 返回效果列表（数据来自面板效果缓存）：未生成、已跳过或生成中不报错，返回 status=unavailable 与 reason、howToGenerate、alternatives（如改用 queryAeApi 查 matchName），生成中另带 progress；就绪时回执 effects/count/totalCount/hasMore。diagnostics 返回丢失素材与表达式错误（missingFootage/expressionErrors 及各自数量）。",
+      "description": "查询 AE 环境。availableEffects 返回效果列表（数据来自面板效果缓存）：未生成、已跳过或生成中不报错，返回 status=unavailable 与 reason、howToGenerate、alternatives（如改用 queryAeApi 查 matchName），生成中另带 progress；就绪时回执 effects/count/totalCount/hasMore。diagnostics 返回丢失素材与表达式错误（missingFootage/expressionErrors 及各自数量），并列出路径仍在数据目录 temp 下的素材（footageInTemp/footageInTempCount）：这些文件当前可用，但会被 temp 清理，交付前应转存到工程目录；missingFootage[].pathIsTemp 标记丢失路径是否在 temp；tempScanAvailable=false 表示数据目录不可用、未做 temp 判定。",
       "input_schema": {
         "type": "object",
         "properties": {

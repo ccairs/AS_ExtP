@@ -23,6 +23,8 @@ void runCrashForensicsTests();
 void runParamMapTests();
 void runAcpNameTests();
 void runI18nTests();
+void runFrameWindowTests();
+void runParamKeyframePolicyTests();
 
 int main() {
     runGlslLoaderTests();
@@ -48,6 +50,8 @@ int main() {
     runParamMapTests();
     runAcpNameTests();
     runI18nTests();
+    runFrameWindowTests();
+    runParamKeyframePolicyTests();
     std::cout << "ALL TESTS PASSED\n";
     return 0;
 }

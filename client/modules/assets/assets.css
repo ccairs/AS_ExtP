@@ -142,7 +142,13 @@
     flex: 0 0 auto;
     border-bottom: 1px solid var(--border);
     background: var(--surface-2);
+    /* 窄面板放不下全部按钮时横向滚动，不把按钮压成两行再被卡片裁掉 */
+    overflow-x: auto;
+    overflow-y: hidden;
 }
+.assets-toolbar::-webkit-scrollbar { height: 3px; }
+.assets-toolbar::-webkit-scrollbar-thumb { background: var(--border); border-radius: 2px; }
+.assets-toolbar::-webkit-scrollbar-track { background: transparent; }
 .assets-toolbar::after {
     content: '';
     position: absolute;
@@ -161,6 +167,8 @@
     display: inline-flex;
     align-items: center;
     justify-content: center;
+    white-space: nowrap;
+    flex: 0 0 auto;
     cursor: pointer;
     user-select: none;
     transition: border-color .12s ease, background .06s ease;

@@ -46,6 +46,11 @@ namespace host {
 //   同款同参实例 → id 不同 → 各走各的谱系（残差修掉）；同一实例的渲染克隆由 AE
 //   随渲染工程拷贝复制序列数据 → 同 id → 接力不失效。取不到（数据缺失/套件不可用）
 //   传 0 → 退化为「所有实例共享」的旧行为。
+// inputSolid：AE 的 `PF_CheckoutResult.solid` 提示——本次输入 world 是否**整块不透明**。
+//   主趟片元骨架用输入 alpha 收口输出透明度（效果只能减少覆盖），故输入纹理有两个用途：
+//   shader 采样与 alpha 收口。只有 solid 为真时才能省掉上传（乘 1 恒等）；取不到或不
+//   确定时传 false（保守：上传并按输入 alpha 收口）。SmartFX 路径由
+//   PF_Cmd_SMART_PRE_RENDER 的 checkout 结果经 pre_render_data 带来。
 // 返回错误信息；成功返回空串
 PF_Err renderFrame(PF_InData* in_data, PF_OutData* out_data,
                    PF_LayerDef* src, PF_LayerDef* output,
@@ -59,7 +64,8 @@ PF_Err renderFrame(PF_InData* in_data, PF_OutData* out_data,
                    const PF_LayerDef* const* historyLayers = nullptr,
                    int historyCount = 0,
                    double solveGeneration = 0.0,
-                   uint64_t instanceInstanceId = 0);
+                   uint64_t instanceInstanceId = 0,
+                   bool inputSolid = false);
 
 // —— 映射图层 checkout 守卫 ——
 // checkout() 仅检出 channelsUsed 声明的 channel（PF_CHECKOUT_PARAM → 该图层

@@ -96,6 +96,10 @@
         var _editingId = null;
         var _inlineNew = null;
         var _collapsedSet = {};
+        // 搜索态独立折叠集：搜索只渲染命中子树，普通视图的折叠记忆不得把命中项藏起来；
+        // 查询词变化时清空，新一批结果默认展开，之后可逐文件夹手动折叠。
+        var _searchCollapsedSet = {};
+        var _searchCollapsedQuery = '';
         var _onLeftClick = null;
         var _onLeftContextmenu = null;
         var _handlers = {
@@ -139,7 +143,10 @@
             // 平时要出图而不是图标，而图得由能解码的一侧产出（Bridge ffmpeg 抽帧），
             // 故这里只问一句「封面在哪」，产出与缓存全在视图侧（见 refView.videoCover）。
             // 不提供则视频格子保持图标态（预设/工程素材库无视频，不接这条线）。
-            videoCover: opts.videoCover || null
+            videoCover: opts.videoCover || null,
+            // 滚动停止（停止后 150ms）的通知：视图侧据此恢复被暂停的缩略图生成队列
+            // （滚动中暂停，让滚动帧优先；见 _markScrolling 与 previewStore.shouldPause）
+            onScrollIdle: opts.onScrollIdle || null
         };
 
         // ── 视图模式（列表树 / 大图标网格）──
@@ -444,12 +451,45 @@
         // 树内容区（搜索栏和 footer 外，独立重建）
         var _treeContent = document.createElement('div');
         _treeContent.className = 'assets-tree-content';
+        // 滚动状态：滚动中视图侧暂停缩略图生成队列（previewStore.shouldPause），让滚动帧优先；
+        // 停止 150ms 后经 onScrollIdle 恢复。抽帧与图片缩图会吃满 CPU，滚动期间继续排新任务
+        // 就是掉帧与"等待期很卡"的直接来源。
+        //
+        // 滚动中进入视口的格子也不立刻发起（_pendingVisible）：停止后重新交给观察器判定，
+        // 只有那时仍在视口内的才执行。否则快速滚动时每个经过的格子都排进队列，停下后要
+        // 等一长串已离屏的任务跑完，滚到的位置反而长时间停在图标态。
+        var _scrolling = false;
+        var _scrollTimer = null;
+        var _pendingVisible = [];
+        function _flushPendingVisible() {
+            var list = _pendingVisible;
+            _pendingVisible = [];
+            for (var i = 0; i < list.length; i++) {
+                var el = list[i].el;
+                var fn = list[i].fn;
+                if (!el || typeof fn !== 'function') continue;
+                if (el.isConnected === false) continue;   // 已重建移除
+                _whenVisible(el, fn);
+            }
+        }
+        function _markScrolling() {
+            _scrolling = true;
+            if (_scrollTimer) { try { clearTimeout(_scrollTimer); } catch (_) {} }
+            _scrollTimer = setTimeout(function () {
+                _scrollTimer = null;
+                _scrolling = false;
+                _flushPendingVisible();
+                if (_handlers.onScrollIdle) { try { _handlers.onScrollIdle(); } catch (_) {} }
+            }, 150);
+        }
+        function isScrolling() { return _scrolling; }
         // 轻量分页：滚动接近底部时触发生成下一批（见 _renderNextChunk）
         // rAF 里校验渲染代数：重建（_renderLeftOnly 开头 _renderSeq++）会让重建前排队的
         // 这一批作废——否则它会拿**重建后的新 plan** 再追加 400 行，scrollHeight 一帧内
         // 二次增长，CEF 88 的滚动锚定把视口推走（深滚动折叠时实测 +396～+4825px，
         // 同步看似正确、一帧后才跳）。
         _treeContent.addEventListener('scroll', function () {
+            _markScrolling();
             if (!_plan) return;
             var c = _treeContent;
             if (c.clientHeight > 0 && c.scrollTop + c.clientHeight >= c.scrollHeight - 200) {
@@ -556,6 +596,11 @@
         }
 
         function _applySearch() {
+            // 查询词变化即重置搜索折叠集：命中子树默认展开，不继承普通视图的折叠记忆
+            if (_searchQuery !== _searchCollapsedQuery) {
+                _searchCollapsedSet = {};
+                _searchCollapsedQuery = _searchQuery;
+            }
             // 搜索时收敛选中：被过滤隐藏的选中项（素材/文件夹）自动取消选中，
             // 保证选中集合始终 ⊆ 可见列表——避免"看不见但会被批量执行"的误伤
             if (_searchQuery) {
@@ -731,13 +776,20 @@
             return row;
         }
 
+        // 当前生效的折叠集：搜索态用搜索折叠集，其余用普通视图折叠集。
+        // 折叠/展开、批量箭头、后代展开收起、plan 与网格渲染全部读这一处，
+        // 避免搜索态与普通态的折叠状态互相污染。
+        function _collapseState() { return _searchQuery ? _searchCollapsedSet : _collapsedSet; }
+        function _isCollapsed(path) { return !!_collapseState()[path]; }
+
         function _toggleFolder(path, recursive) {
-            if (_collapsedSet[path]) {
-                delete _collapsedSet[path];
+            var state = _collapseState();
+            if (state[path]) {
+                delete state[path];
                 // shift：展开时同时展开所有后代子文件夹
                 if (recursive) _expandDescendants(path);
             } else {
-                _collapsedSet[path] = true;
+                state[path] = true;
                 // shift：收起时同时收起所有后代子文件夹（与展开对称）
                 if (recursive) _collapseDescendants(path);
             }
@@ -752,10 +804,11 @@
 
         // 展开 path 下所有被折叠的后代文件夹
         function _expandDescendants(path) {
+            var state = _collapseState();
             var prefix = path ? path + '/' : null;
-            var keys = Object.keys(_collapsedSet);
+            var keys = Object.keys(state);
             for (var i = 0; i < keys.length; i++) {
-                if (prefix && keys[i].indexOf(prefix) === 0) delete _collapsedSet[keys[i]];
+                if (prefix && keys[i].indexOf(prefix) === 0) delete state[keys[i]];
             }
         }
 
@@ -776,7 +829,7 @@
                 for (var k = 0; k < n.folders.length; k++) {
                     var child = n.folders[k];
                     var childPath = prefix + '/' + child.name;
-                    _collapsedSet[childPath] = true;
+                    _collapseState()[childPath] = true;
                     walk(child, childPath);
                 }
             })(node, path);
@@ -789,7 +842,7 @@
             head.setAttribute('data-folder', f.path || '');
             head.setAttribute('data-is-folder', '1');
             head.setAttribute('draggable', 'true');
-            var isCollapsed = !_searchQuery && !!_collapsedSet[f.path];
+            var isCollapsed = _isCollapsed(f.path);
             var childCount = _countFolderChildren(f);
 
             // 折叠箭头
@@ -840,13 +893,14 @@
                 var selFolders = Object.keys(_selectedFolderSet);
                 if (selFolders.length > 1 && selFolders.indexOf(f.path) !== -1) {
                     // 被点击文件夹当前折叠 → 展开操作；已展开 → 折叠操作
-                    var isExpand = !!_collapsedSet[f.path];
+                    var state = _collapseState();
+                    var isExpand = !!state[f.path];
                     for (var i = 0; i < selFolders.length; i++) {
                         if (isExpand) {
-                            delete _collapsedSet[selFolders[i]];
+                            delete state[selFolders[i]];
                             if (e.shiftKey) _expandDescendants(selFolders[i]);
                         } else {
-                            _collapsedSet[selFolders[i]] = true;
+                            state[selFolders[i]] = true;
                             if (e.shiftKey) _collapseDescendants(selFolders[i]);
                         }
                     }
@@ -932,8 +986,8 @@
         function _planNode(node, depth, plan) {
             node.folders.forEach(function (f) {
                 plan.push({ type: 'folder', folder: f, depth: depth });
-                // 搜索态强制展开；折叠态不纳入子节点
-                if (_searchQuery || !_collapsedSet[f.path]) {
+                // 折叠态不纳入子节点；搜索态读搜索折叠集（见 _collapseState）
+                if (!_isCollapsed(f.path)) {
                     _planNode(f, depth + 1, plan);
                 }
             });
@@ -954,7 +1008,7 @@
                 if (e.type === 'folder') {
                     var head = _buildFolderHead(e.folder, e.depth);
                     parentBlock.appendChild(head);
-                    var collapsed = !_searchQuery && !!_collapsedSet[e.folder.path];
+                    var collapsed = _isCollapsed(e.folder.path);
                     if (!collapsed) {
                         var block = document.createElement('div');
                         block.className = 'tree-indent';
@@ -1018,7 +1072,7 @@
                 (upper.box || upper.group).appendChild(group);
                 // 折叠态：组头照出、格子区为空（_planNode 已跳过其子节点），故不入栈——
                 // 后续条目落到上层容器
-                var collapsed = !_searchQuery && !!_collapsedSet[e.folder.path];
+                var collapsed = _isCollapsed(e.folder.path);
                 if (!collapsed) {
                     // 子层容器在组头之下（缩进线因此从组头下方起画）：文件夹头不缩进，
                     // 它的子分组与自己的格子共用一个缩进块
@@ -1122,6 +1176,11 @@
         // 网格缩略图懒加载：img.loading='lazy' 在 CEF 88 实测不生效（视口外图片仍全部
         // 加载并解码，滚动经过序列帧首帧等大图时掉帧），改用 IntersectionObserver 手动
         // 控 src——格子进入视口（含 300px 预加载边距）才设图源；观察器不可用时回退立即加载。
+        //
+        // 同一个观察器还负责「异步产物只在视口内发起」：格子进视口才执行挂在元素上的
+        // _onVisible 回调（视频封面抽帧、大图降采样）。渲染一批就把整批格子排进生成队列时，
+        // 滚到的地方要等前面已离屏的格子跑完（抽帧与读图并发都只有 2），等待期间 CPU 被
+        // 占满——表现为先出图标、一会儿才补图，补图期间卡顿。
         var _thumbIO = null;
         function _thumbObserver() {
             if (_thumbIO !== null) return _thumbIO;
@@ -1130,12 +1189,25 @@
                 for (var i = 0; i < entries.length; i++) {
                     var en = entries[i];
                     if (!en || !en.isIntersecting) continue;
-                    var img = en.target;
-                    _thumbIO.unobserve(img);
-                    var src = img.dataset ? img.dataset.thumbSrc : '';
+                    var el = en.target;
+                    _thumbIO.unobserve(el);
                     // isConnected 明确为 false（元素已被重建移除）才跳过；
                     // 旧 DOM shim 无该属性时按仍连接处理
-                    if (src && img.isConnected !== false) img.src = src;
+                    var live = (el.isConnected !== false);
+                    var src = el.dataset ? el.dataset.thumbSrc : '';
+                    if (src) {
+                        if (live) el.src = src;
+                        continue;
+                    }
+                    var fn = el._onVisible;
+                    if (typeof fn === 'function') {
+                        el._onVisible = null;
+                        if (live) {
+                            // 滚动中先记账，停止后重新判定是否仍在视口（见 _flushPendingVisible）
+                            if (_scrolling) _pendingVisible.push({ el: el, fn: fn });
+                            else { try { fn(); } catch (_) {} }
+                        }
+                    }
                 }
             }, { root: _treeContent, rootMargin: '300px 0px' });
             return _thumbIO;
@@ -1147,11 +1219,22 @@
             if (img.dataset) img.dataset.thumbSrc = url;
             io.observe(img);
         }
+        // 格子进入视口才执行一次 fn（异步缩略图/封面的发起时机）；观察器不可用时立即执行，
+        // 与 _lazyThumbSrc 的回退同口径。
+        function _whenVisible(el, fn) {
+            if (!el || typeof fn !== 'function') return;
+            var io = _thumbObserver();
+            if (!io) { fn(); return; }
+            el._onVisible = fn;
+            io.observe(el);
+        }
 
         // 网格视频格子的静态封面（视图侧提供 videoCover 通道时启用）。封面由视图按需产出
         // ——本层不管解码与落盘（refs 库走 Bridge ffmpeg 抽第一帧，缓存到预览根，见
         // previewStore.ensureVideoCover），只负责「拿到了就换成图、拿不到就保持图标态」，
         // 与缩略图加载失败的回落同一口径（摘掉 has-thumb 即露出图标）。
+        // 抽帧请求只在格子进视口时发起：ffmpeg 并发 2，整批格子无条件排队会让滚到的位置
+        // 长时间停在图标态（见 _whenVisible 注释）。
         // 未提供通道（预设/工程素材库无视频）时整段不接线，格子保持原样。
         function _attachGridCover(cell, it, thumb) {
             if (!_handlers.videoCover) return;
@@ -1164,15 +1247,18 @@
             });
             cell.insertBefore(img, cell.firstChild);
             var gen = _renderSeq;
-            var p;
-            try { p = _handlers.videoCover(it, thumb); } catch (_) { p = null; }
-            if (!p || typeof p.then !== 'function') return;
-            p.then(function (url) {
-                // 已重渲染/已销毁（代数变了）或没封面 → 保持图标态，不往旧节点挂图
-                if (!url || gen !== _renderSeq) return;
-                _lazyThumbSrc(img, url);
-                if (cell.classList) cell.classList.add('has-thumb');
-            }, function () {});
+            _whenVisible(cell, function () {
+                if (gen !== _renderSeq) return;
+                var p;
+                try { p = _handlers.videoCover(it, thumb); } catch (_) { p = null; }
+                if (!p || typeof p.then !== 'function') return;
+                p.then(function (url) {
+                    // 已重渲染/已销毁（代数变了）或没封面 → 保持图标态，不往旧节点挂图
+                    if (!url || gen !== _renderSeq) return;
+                    _lazyThumbSrc(img, url);
+                    if (cell.classList) cell.classList.add('has-thumb');
+                }, function () {});
+            });
         }
 
         function _renderCell(it, depth) {
@@ -1187,7 +1273,6 @@
                 _attachGridVideoHover(cell, it, thumb);
                 _attachGridCover(cell, it, thumb);
             } else if (thumb && thumb.url) {
-                if (cell.classList) cell.classList.add('has-thumb');
                 var img = document.createElement('img');
                 img.className = 'assets-grid-thumb';
                 img.alt = '';
@@ -1196,19 +1281,26 @@
                     if (cell.classList) cell.classList.remove('has-thumb');
                 });
                 cell.insertBefore(img, cell.firstChild);
-                var asyncThumb = thumb.asyncThumbUrl;
-                if (asyncThumb && typeof asyncThumb.then === 'function') {
-                    // 大图缩略图异步产出（序列帧首帧降采样）：生成期间不加载原图，
-                    // 成功后按视口懒加载小图；失败回退原图
-                    var gen = _renderSeq;
-                    asyncThumb.then(function (u) {
-                        if (gen !== _renderSeq || !img.parentNode) return;
-                        _lazyThumbSrc(img, u || thumb.url);
-                    }, function () {
-                        if (gen !== _renderSeq || !img.parentNode) return;
-                        _lazyThumbSrc(img, thumb.url);
+                var asyncThumb = thumb.asyncThumb;
+                if (typeof asyncThumb === 'function') {
+                    // 大图缩略图惰性产出（序列帧首帧降采样）：渲染时不发起，格子进视口才调用。
+                    // 产出前保持图标态（不提前挂 has-thumb，避免空白格），成功后按视口懒加载
+                    // 小图，失败回退原图。
+                    var visGen = _renderSeq;
+                    _whenVisible(cell, function () {
+                        if (visGen !== _renderSeq) return;
+                        var p;
+                        try { p = asyncThumb(); } catch (_) { p = null; }
+                        var settle = function (u) {
+                            if (visGen !== _renderSeq) return;
+                            _lazyThumbSrc(img, u || thumb.url);
+                            if (cell.classList) cell.classList.add('has-thumb');
+                        };
+                        if (p && typeof p.then === 'function') p.then(settle, function () { settle(null); });
+                        else settle(null);
                     });
                 } else {
+                    if (cell.classList) cell.classList.add('has-thumb');
                     _lazyThumbSrc(img, thumb.url);
                 }
             }
@@ -1374,8 +1466,10 @@
             // 重建前保存滚动位置（renderList 路径传入 keepScroll），重建后补渲染覆盖并恢复
             var prevScrollTop = keepScroll ? _treeContent.scrollTop : 0;
             _treeContent.innerHTML = '';
-            // 旧格子已从 DOM 移除：断开缩略图观察（观察器复用，新格子渲染时重新 observe）
+            // 旧格子已从 DOM 移除：断开缩略图观察（观察器复用，新格子渲染时重新 observe）；
+            // 滚动中记账待重试的旧元素同样作废
             if (_thumbIO && _thumbIO !== false) _thumbIO.disconnect();
+            _pendingVisible = [];
             // 清空内容后必须把 scrollTop 显式归零：CEF 88 里 innerHTML='' 之后如果没有同步
             // 布局，scrollTop 仍读得到旧值（如 30000），随后首次 _renderNextChunk 的
             // "scrollTop + clientHeight >= scrollHeight - 120" 判据会被误判成立，把一批 400 行
@@ -1608,8 +1702,8 @@
             if (_inlineNew) _cancelNewItem();
             // 如果目标文件夹是折叠状态，先展开再插入行内输入框
             // （保持滚动位置：新建时视口要能看见刚插入的输入行，不能拉回顶部）
-            if (parentPath && _collapsedSet[parentPath]) {
-                delete _collapsedSet[parentPath];
+            if (parentPath && _isCollapsed(parentPath)) {
+                delete _collapseState()[parentPath];
                 _renderLeftOnly(true);
             }
             var row = document.createElement('div');
@@ -1715,6 +1809,9 @@
                 document.body.style.userSelect = '';
             }
             if (_thumbIO && _thumbIO !== false) { try { _thumbIO.disconnect(); } catch (_) {} _thumbIO = null; }
+            if (_scrollTimer) { try { clearTimeout(_scrollTimer); } catch (_) {} _scrollTimer = null; }
+            _pendingVisible = [];
+            _scrolling = false;
             container.innerHTML = ''; _items = []; _editingId = null; _inlineNew = null;
             _plan = null; _planStack = null; _renderedCount = 0; _renderSeq++;
             _invalidateTreeCache();
@@ -1857,6 +1954,8 @@
             setViewMode: setViewMode,
             getViewMode: getViewMode,
             getGridCellSize: getGridCellSize,
+            // 滚动中（停止 150ms 后转 false，并触发 onScrollIdle）：视图侧据此暂停缩略图生成
+            isScrolling: isScrolling,
             isEditing: function () { return !!_editingId || !!_inlineNew; }
         };
     }

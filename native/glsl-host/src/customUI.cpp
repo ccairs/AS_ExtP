@@ -12,6 +12,7 @@
 #include "renderer.h"    // 结算器状态（重算按钮走「重算代数」参数，见 params.h）
 #include "effectState.h"
 #include "uniformParser.h"
+#include "paramKeyframes.h"   // 自绘秒表：隐藏槽位参数的关键帧读写（AEGP 关键帧套件）
 #include "errorLog.h"
 #include "glslLoader.h"
 #include "i18n.h"              // 用户可见文案（取色器标题/文件计数/解算进度/按钮）
@@ -54,6 +55,10 @@ constexpr int kValueBoxGap = 6;    // 框左缘与轨道右端的净空（滑块
 // 也能拖动滑条"（用户实测：pt=(250,435) 距可见轨道上缘 5px 仍被判为拖拽）。
 // 拖拽带与数值框带是两种东西——前者贴视觉轨道，后者等于绘制的框矩形。
 constexpr int kTrackBandH  = 10;
+// 行首的关键帧槽宽：自绘秒表占的横向预算（行名与控件整体右移这么多）。
+// 槽位参数是 PF_PUI_NO_ECW_UI 的隐藏存储参数，ECW 里没有原生行、也就没有原生秒表，
+// 这一格是画布自己的秒表位（点击语义按 AE 原生：无键→当帧打键，有键→删光）。
+constexpr int kKfGutterW   = 14;
 
 // —— 数值工具 ——
 float clampf(float v, float lo, float hi) { return (std::max)(lo, (std::min)(hi, v)); }
@@ -735,6 +740,25 @@ void formatValue(char* buf, size_t n, float v) { std::snprintf(buf, n, "%.2f", v
 void formatValueEdit(char* buf, size_t n, float v) { std::snprintf(buf, n, "%.5f", v); }
 
 // —— 各控件绘制 ——
+// 自绘秒表图标（12×12）：表盘 + 顶部按钮 + 两根指针。三态由 host::kfIconState 决定——
+// 无关键帧＝暗盘暗针，有关键帧＝亮盘暗针，当前帧正好在键上＝橙盘（亮色与 AE 的
+// 秒表点亮观感一致）。位置由 keyframeToggleRect 给出（行首 gutter 居中）。
+void drawKeyframeToggle(DRAWBOT_Suites* dbs, DRAWBOT_SurfaceRef surface,
+                        DRAWBOT_SupplierRef supplier, int cx, int cy, host::KfIconState st) {
+    const DRAWBOT_ColorRGBA* dial =
+        (st == host::KfIconState::Off) ? &col::Track
+      : (st == host::KfIconState::OnCurrentKey) ? &col::Warn
+                                               : &col::Text;
+    const DRAWBOT_ColorRGBA* hand =
+        (st == host::KfIconState::Off) ? &col::TextDim
+      : (st == host::KfIconState::OnCurrentKey) ? &col::WarnBg
+                                               : &col::Track;
+    fillCirclePx(dbs, surface, supplier, cx, cy + 1, 5.0f, dial);              // 表盘
+    fillRectPx(dbs, surface, supplier, cx - 1, cy - 6, cx + 2, cy - 4, dial);  // 顶部按钮
+    fillRectPx(dbs, surface, supplier, cx, cy - 2, cx + 1, cy + 2, hand);      // 竖直指针
+    fillRectPx(dbs, surface, supplier, cx, cy + 1, cx + 3, cy + 2, hand);      // 水平指针
+}
+
 // 胶囊轨道 + 填充 + 圆形滑块（Slider 与 vec4 alpha 滑条共用）
 void drawTrack(DRAWBOT_Suites* dbs, DRAWBOT_SurfaceRef surface, DRAWBOT_SupplierRef supplier,
                int trackL, int trackW, int cy, float t) {
@@ -2204,6 +2228,87 @@ void writeSlot4(PF_ParamDef* params[], int slot, const float v[kFloatsPerSlot]) 
     for (int c = 0; c < kFloatsPerSlot; ++c) writeSlotComp(params, slot, c, v[c]);
 }
 
+// ═══════════════════════════════════════════════════════════════════
+// 自绘秒表的键状态缓存与写值分叉
+// ═══════════════════════════════════════════════════════════════════
+// DRAW 对可见行查一次 AEGP 键状态（图标三态要用），写值路径先查这份缓存：
+// 未打键的参数占绝大多数，不能让一次滑条拖拽的每个事件都构造一个 AEGP 会话
+//（会话构造要取四套件 + 效果句柄）。缓存按 (effect_ref, slot) 键控，实例销毁时清除。
+struct KfCacheEntry {
+    void* ref = nullptr;
+    int slot = -1;
+    int comp = -1;
+    host::KfState st;
+};
+std::vector<KfCacheEntry> s_kfStates;
+
+void kfStateStore(void* ref, int slot, int comp, const host::KfState& st) {
+    if (!ref || slot < 0 || comp < 0) return;
+    for (KfCacheEntry& e : s_kfStates) {
+        if (e.ref == ref && e.slot == slot && e.comp == comp) { e.st = st; return; }
+    }
+    KfCacheEntry e;
+    e.ref = ref;
+    e.slot = slot;
+    e.comp = comp;
+    e.st = st;
+    s_kfStates.push_back(e);
+}
+
+bool kfStateLookup(void* ref, int slot, int comp, host::KfState* out) {
+    if (!ref || !out) return false;
+    for (const KfCacheEntry& e : s_kfStates) {
+        if (e.ref == ref && e.slot == slot && e.comp == comp) { *out = e.st; return true; }
+    }
+    return false;
+}
+
+// 槽级聚合（画布一行 = 一个 uniform，可能是 vec2/3/4）：AE 的秒表是按属性而不是按
+// 分量亮灭，这里同样把该行所有分量聚合成一个态（任一分量有键即有键）。
+host::KfState kfSlotAggregate(void* ref, int slot, int comps) {
+    host::KfState agg;
+    for (int c = 0; c < comps; ++c) {
+        host::KfState st;
+        if (!kfStateLookup(ref, slot, c, &st) || !st.valid) continue;
+        agg.valid = true;
+        agg.keyCount += st.keyCount;
+        if (st.hasKeys) agg.hasKeys = true;
+        if (st.onKeyAtCurrentTime) agg.onKeyAtCurrentTime = true;
+    }
+    return agg;
+}
+
+void kfStateForgetRef(void* ref) {
+    if (!ref) return;
+    for (size_t i = 0; i < s_kfStates.size();) {
+        if (s_kfStates[i].ref == ref) {
+            s_kfStates.erase(s_kfStates.begin() + static_cast<std::ptrdiff_t>(i));
+        } else {
+            ++i;
+        }
+    }
+}
+
+// 写单分量：该分量已有关键帧时写的是**当帧的键**（AE 原生语义——秒表开着改数值＝当帧
+// 打帧；当帧没键就补一个），无关键帧参数照旧走参数通道。
+// 返回 true = 已按关键帧写好（params[] 也同步改了，两条通道说同一个值）；
+// false = 该分量没有键（或写键失败），调用方按原通道写。
+bool writeSlotCompKf(PF_InData* in_data, PF_ParamDef* params[], int slot, int comp, float val) {
+    host::KfState st;
+    if (!in_data || !kfStateLookup(in_data->effect_ref, slot, comp, &st) || !st.hasKeys) return false;
+    const int pi = slotCompIndex(slot, comp);
+    if (pi < 0) return false;
+    host::KeyframeSession kfs(in_data);
+    if (!kfs.ok()) return false;
+    if (!kfs.WriteValue(pi, val, st.hasKeys, st.onKeyAtCurrentTime)) return false;
+    // 两条通道同值：AEGP 写了键，params[] 也同步成新值——否则同一事件里「键值」与
+    // 「参数值」各说一份，AE 取哪一个由内部决定（取错就是拖完回弹）
+    writeSlotComp(params, slot, comp, val);
+    st.onKeyAtCurrentTime = true;
+    kfStateStore(in_data->effect_ref, slot, comp, st);
+    return true;
+}
+
 // 置变更标志让 AE 持久化（仅 PF_Cmd_EVENT 的 DO_CLICK/DRAG 等有效事件里生效）。
 // 4 个分量参数都要置位才能完整持久化整槽。
 void markSlotChanged(PF_ParamDef* params[], int slot) {
@@ -2234,6 +2339,22 @@ void resetSlotsToFileDefaults(PF_InData* in_data, PF_ParamDef* params[], int fil
     const std::string nm = InstanceShaderName(in_data, params);
     const ShaderSnapshot snap = getShaderByIdentity(nm, fileIdx, /*checkReload=*/true,
                                                     /*forRender=*/false, nullptr);
+    // 先删掉有键槽位的全部关键帧，再写新文件默认值：有键参数写静态值时 AE 怎么处置
+    // 不由本插件决定（要么被旧动画覆盖、要么在当帧插一个默认值键），两种都不是
+    // 「切完即新文件默认值」。文件切换是低频事件，全量扫 32×4 个流可接受。
+    {
+        host::KeyframeSession kfs(in_data);
+        if (kfs.ok()) {
+            for (int slot = 0; slot < host::kMaxParams; ++slot) {
+                for (int c = 0; c < kFloatsPerSlot; ++c) {
+                    const int pi = slotCompIndex(slot, c);
+                    host::KfState st;
+                    if (pi >= 0 && kfs.State(pi, &st) && st.hasKeys) kfs.DeleteAllKeys(pi);
+                }
+            }
+            kfStateForgetRef(in_data->effect_ref);   // 键已清：缓存里的「有键」全部作废
+        }
+    }
     for (size_t i = 0; i < snap.uniforms.size() && i < (size_t)kMaxParams; ++i) {
         float dv[kFloatsPerSlot];
         ecwDefault4(snap.uniforms[i], dv);
@@ -2448,8 +2569,11 @@ static void flushPendingCommit(PF_InData* in_data, PF_OutData* out_data, PF_Para
         rangeFor(p, st->edit.comp, &lo, &hi);
         val = clampf(val, lo, hi);
     }
-    // 写原生参数（该槽位对应分量的 FLOAT_SLIDER），AE 自行处理存储
-    writeSlotComp(params, st->edit.slot, st->edit.comp, val);
+    // 2026-09-10 方案③：写原生参数（该槽位对应分量的 FLOAT_SLIDER），AE 自行处理存储；
+    // 该参数已有关键帧时改写当帧的键（见 writeSlotCompKf）
+    if (!writeSlotCompKf(in_data, params, st->edit.slot, st->edit.comp, val)) {
+        writeSlotComp(params, st->edit.slot, st->edit.comp, val);
+    }
     st->edit.pendingCommit = false;
     // 有效事件（DO_CLICK/DRAG）才设 change_flags 持久化；DRAW/IDLE/ACTIVATE 中
     // 设置无效（AE_Effect.h:2250），保留 pendingPersist 交给合成 DO_CLICK 补。
@@ -2694,12 +2818,23 @@ int canvasSlotAtY(PF_InData* in_data, PF_ParamDef* params[], const PF_Rect& f, i
 // 面板窄到放不下名字列 + 控件时把控件区钳成 1px：不向 Drawbot 传反向矩形。
 PF_Rect canvasControlRect(const PF_Rect& f, int bandTop, int bandBottom) {
     PF_Rect c;
-    c.left = f.left + canvasNameWidth(f);
+    // 名字列右侧再让出秒表槽：槽在名字左边（行首），所以控件整体右移一个 gutter
+    c.left = f.left + canvasNameWidth(f) + kKfGutterW;
     c.right = f.right - kInset;
     if (c.right <= c.left) c.right = c.left + 1;
     c.top = bandTop;
     c.bottom = bandBottom;
     return c;
+}
+
+// 行首秒表的外接矩形（点击命中与图标绘制共用）：宽 kKfGutterW，纵向铺满整条 band
+// （Point 控件的 band 有三行高，秒表仍只有一个——按参数而非按分量）。
+void keyframeToggleRect(const PF_Rect& f, int bandTop, int bandBottom, int* L, int* R) {
+    const int l = f.left + kInset;
+    if (L) *L = l;
+    if (R) *R = l + kKfGutterW - 2;
+    (void)bandTop;
+    (void)bandBottom;
 }
 
 // 画布 rect 内的背景（AE 面板底色）：PF_PUI_DONT_ERASE_CONTROL 要求插件自绘每个像素。
@@ -2820,9 +2955,12 @@ void clickSlotControl(PF_InData* in_data, PF_OutData* out_data, PF_ParamDef* par
             s_pickerOpen = false;
             if (perr == PF_Err_NONE) {
                 // 模态返回后现场索引写回（不跨模态持指针，见上）：与滑块拖拽同路径。
-                writeSlotComp(params, slot, 0, result.red);
-                writeSlotComp(params, slot, 1, result.green);
-                writeSlotComp(params, slot, 2, result.blue);
+                // 分量各写一次；有关键帧时都落到当帧的键上（writeSlotCompKf）
+                for (int c = 0; c < 3; ++c) {
+                    const float cv = (c == 0) ? result.red : (c == 1) ? result.green : result.blue;
+                    if (!writeSlotCompKf(in_data, params, slot, c, cv))
+                        writeSlotComp(params, slot, c, cv);
+                }
                 changed = true;
             }
         }
@@ -2843,7 +2981,8 @@ void clickSlotControl(PF_InData* in_data, PF_OutData* out_data, PF_ParamDef* par
             t = static_cast<float>(px - tL) / static_cast<float>(dw);
         }
         const float nv = clampf(lo + t * (hi - lo), lo, hi);
-        writeSlotComp(params, slot, hit.comp, nv);
+        if (!writeSlotCompKf(in_data, params, slot, hit.comp, nv))
+            writeSlotComp(params, slot, hit.comp, nv);
         changed = true;
         // 打包拖拽状态，请求 DRAG 事件
         DragState ds;
@@ -2879,13 +3018,19 @@ void dragSlotControl(PF_InData* in_data, PF_OutData* out_data, PF_ParamDef* para
     const float delta = static_cast<float>(px - ds.startPx) * (hi - lo) / static_cast<float>(dw);
     const float nv = clampf(ds.startVal + delta, lo, hi);
     if (nv == v[ds.comp]) return;   // 值未实际变化（像素微移/精度不足）→ 跳过刷新，减少无效渲染
-    writeSlotComp(params, ds.slot, ds.comp, nv);
+    // 已打关键帧的参数：写当帧的键（AE 原生「秒表开着拖数值＝当帧打帧」）
+    if (!writeSlotCompKf(in_data, params, ds.slot, ds.comp, nv))
+        writeSlotComp(params, ds.slot, ds.comp, nv);
     // 拖拽路径节流 UPDATE_NOW：invalidate 照旧（滑块跟手），渲染 ~30Hz（见 finishChange）
     finishChange(in_data, out_data, extra, params, slotCompIndex(ds.slot, 0),
                  /*throttleUpdateNow=*/true);
 }
 
 // —— 画布事件入口 ——
+
+// 行首秒表的点击处理（定义在 handleCanvasClick 之后：它要用后面的事件上下文辅助）
+void toggleSlotKeyframes(PF_InData* in_data, PF_OutData* out_data, PF_ParamDef* params[],
+                         PF_EventExtra* extra, int slot);
 
 // 点击：先把鼠标 y 映射到 uniform 行，再把该行的控件子框交给 clickSlotControl。
 // 画布空白处/名字列/无 uniform：只认领事件、不写参数、不发 PF_UpdateParamUI。
@@ -2919,9 +3064,79 @@ void handleCanvasClick(PF_InData* in_data, PF_OutData* out_data, PF_ParamDef* pa
     int top = 0, bottom = 0;
     const int slot = canvasSlotAtY(in_data, params, f, py, &top, &bottom);
     if (slot < 0) return;                                  // 画布空白
+    // 行首秒表：按 AE 原生语义切换关键帧（无键→当帧打键；有键→删光该参数全部键）
+    int kfL = 0, kfR = 0;
+    keyframeToggleRect(f, top, bottom, &kfL, &kfR);
+    if (px >= kfL && px <= kfR && py >= top && py < bottom) {
+        toggleSlotKeyframes(in_data, out_data, params, extra, slot);
+        return;
+    }
     const PF_Rect ctrl = canvasControlRect(f, top, bottom);
     if (px < ctrl.left || px > ctrl.right) return;         // 点在名字列：不做控件动作
     clickSlotControl(in_data, out_data, params, extra, slot, ctrl);
+}
+
+// 秒表点击：无关键帧 → 当帧插键（值 = 当前参数值）；有关键帧 → 删掉该参数全部键。
+// 不弹确认框——AE 原生关闭秒表就是直接删（可撤销），弹框的是 PPro。
+// 写成功后置 FORCE_RERENDER（关键帧改变影响渲染结果）并重绘画布。
+void toggleSlotKeyframes(PF_InData* in_data, PF_OutData* out_data, PF_ParamDef* params[],
+                         PF_EventExtra* extra, int slot) {
+    if (slot < 0) return;
+    const int pi = slotCompIndex(slot, 0);
+    if (pi < 0) return;
+    host::KeyframeSession kfs(in_data);
+    if (!kfs.ok()) return;
+    glsl::Param p;
+    // 分量数用 slotCompCount（不是行数）：色块单行画 1 行，但 vec3/vec4 仍是 3/4 个参数
+    const int comps = uniformAt(in_data, params, slot, &p) ? host::slotCompCount(p) : 1;
+    // 槽级聚合态可能与缓存不同（脚本/时间线在别的分量上打过键）：以现场查询为准
+    host::KfState st;
+    bool anyValid = false;
+    for (int c = 0; c < comps; ++c) {
+        host::KfState one;
+        const int pi = slotCompIndex(slot, c);
+        if (pi < 0 || !kfs.State(pi, &one)) continue;
+        anyValid = true;
+        kfStateStore(in_data->effect_ref, slot, c, one);
+        st.valid = true;
+        st.keyCount += one.keyCount;
+        if (one.hasKeys) st.hasKeys = true;
+        if (one.onKeyAtCurrentTime) st.onKeyAtCurrentTime = true;
+    }
+    if (!anyValid) return;
+    const bool deleting = (host::kfClickAction(st.hasKeys) == host::KfClickAction::DeleteAll);
+    float v[kFloatsPerSlot] = {0.0f, 0.0f, 0.0f, 0.0f};
+    if (!deleting && !readSlot4(params, slot, v)) return;
+    bool anyOk = false;
+    for (int c = 0; c < comps; ++c) {
+        const int pi = slotCompIndex(slot, c);
+        if (pi < 0) continue;
+        bool ok = false;
+        if (deleting) {
+            ok = kfs.DeleteAllKeys(pi);
+            if (ok) {
+                host::KfState clear;
+                clear.valid = true;
+                kfStateStore(in_data->effect_ref, slot, c, clear);
+            }
+        } else {
+            ok = kfs.InsertKeyAtCurrentTime(pi, static_cast<double>(v[c]), false, false);
+            if (ok) {
+                host::KfState nk;
+                nk.valid = true;
+                nk.hasKeys = true;
+                nk.onKeyAtCurrentTime = true;
+                nk.keyCount = 1;
+                kfStateStore(in_data->effect_ref, slot, c, nk);
+            }
+        }
+        anyOk = anyOk || ok;
+    }
+    if (!anyOk) return;
+    if (out_data) out_data->out_flags |= PF_OutFlag_FORCE_RERENDER;
+    ensureSuites(in_data, out_data);
+    if (uiSuites().app) uiSuites().app->PF_InvalidateRect(extra->contextH,
+                                                         &extra->effect_win.current_frame);
 }
 
 // 拖拽：按 DragState.slot 取该 uniform 的控件子框（continue_refcon 跨事件传递）。
@@ -2967,6 +3182,16 @@ void handleCanvasCursor(PF_InData* in_data, PF_OutData* out_data, PF_ParamDef* p
     if (!uniformAt(in_data, params, slot, &p)) return;
     int top = 0, bottom = 0;
     if (!canvasBandAt(in_data, params, f, slot, &top, &bottom)) return;
+    // 行首秒表：手形（与点击命中同一矩形）
+    {
+        int kfL = 0, kfR = 0;
+        keyframeToggleRect(f, top, bottom, &kfL, &kfR);
+        if (px >= kfL && px <= kfR && py >= top && py < bottom) {
+            extra->u.adjust_cursor.set_cursor = PF_Cursor_FINGER_POINTER;
+            extra->evt_out_flags |= PF_EO_HANDLED_EVENT;
+            return;
+        }
+    }
     const PF_Rect ctrl = canvasControlRect(f, top, bottom);
     const ControlKind kind = kindFor(p);
     // 只有真正可交互的区域显示手形：轨道带 / 色块 / alpha 带（hitTest），
@@ -3071,6 +3296,8 @@ void drawCanvas(PF_InData* in_data, PF_OutData* out_data, PF_ParamDef* params[],
         return;
     }
 
+    // 秒表态来源：本次 DRAW 共用一个会话（AEGP 套件与效果句柄各取一次）
+    host::KeyframeSession kfSession(in_data);
     int y = canvasContentTop(f);
     for (int i = 0; i < host::kMaxParams; ++i) {
         glsl::Param p;
@@ -3081,13 +3308,40 @@ void drawCanvas(PF_InData* in_data, PF_OutData* out_data, PF_ParamDef* params[],
         y = bottom;
         if (bottom <= f.top) continue;   // 已滚出视口上方：跳过但仍占内容高度
         if (top >= f.bottom) break;      // 已滚出视口下方：后面的行都不画
-        // 行名（左列，超宽按 EndEllipsis 截断）
-        const int nameL = f.left + kInset;
-        const int nameR = (std::max)(nameL + 1, f.left + canvasNameWidth(f) - kInset);
+        // 行名（左列，超宽按 EndEllipsis 截断）——行首让出秒表槽；右界贴到控件左缘
+        // 前 kInset（gutter 只让行名左移，不该把名字列右界也留空——那会多出一条
+        // 既不响应点击、也不画名字的 14px 死区）
+        const int nameL = f.left + kInset + kKfGutterW;
+        const int nameR = (std::max)(nameL + 1,
+                                     f.left + canvasNameWidth(f) + kKfGutterW - kInset);
         drawText(dbs, surface, supplier, nameL, top + (bandH + 12) / 2 - 1, p.name.c_str(),
                  &kCanvasText, kDRAWBOT_TextAlignment_Left,
                  kDRAWBOT_TextTruncation_EndEllipsis, static_cast<float>(nameR - nameL));
 
+        // 行首秒表：三态来自 AEGP 键状态（每次 DRAW 每行每分量查一次，顺带刷新写值路径
+        // 的缓存）。一个画布行 = 一个 uniform，秒表按行聚合（任一分量有键即亮）。
+        if (kfSession.ok()) {
+            int kfL = 0, kfR = 0;
+            keyframeToggleRect(f, top, bottom, &kfL, &kfR);
+            host::KfState agg;
+            // 分量数按类型算（slotCompCount）：色块行只有 1 行视觉高，但 vec3/vec4
+            // 仍是 3/4 个隐藏参数——用行数会让单行色块只统计到分量 0
+            const int comps = host::slotCompCount(p);
+            for (int c = 0; c < comps; ++c) {
+                const int pi = slotCompIndex(i, c);
+                host::KfState one;
+                if (pi < 0 || !kfSession.State(pi, &one)) continue;
+                kfStateStore(in_data->effect_ref, i, c, one);
+                agg.valid = true;
+                agg.keyCount += one.keyCount;
+                if (one.hasKeys) agg.hasKeys = true;
+                if (one.onKeyAtCurrentTime) agg.onKeyAtCurrentTime = true;
+            }
+            if (agg.valid) {
+                drawKeyframeToggle(dbs, surface, supplier, (kfL + kfR) / 2,
+                                   top + bandH / 2, agg.icon());
+            }
+        }
         float v[kFloatsPerSlot];
         bool haveV = false;
         if (s_pickerOpen && s_pickerSlot == i) {
@@ -4197,6 +4451,9 @@ PF_Err ShutdownInstanceUI(PF_InData* in_data) {
     releaseSlotReset(ref);
     // 选择器展开态内存真相源（实例身份 id 键控）同款清除
     s_selExpanded.erase(InstanceInstanceId(in_data));
+    // 自绘秒表的键状态缓存按 effect_ref 键控，同款清除：地址复用后新实例不能读到
+    // 旧实例的「是否有关键帧」，否则首个拖拽会误走关键帧写值分支
+    kfStateForgetRef(ref);
     // 选择器高度自修计数条目同款清除（键 = 实例身份 id）
     s_selHeightRepair.erase(InstanceInstanceId(in_data));
     // 画布高度追踪/自修条目同款清除（applied 按 ref、自修按实例身份 id）：

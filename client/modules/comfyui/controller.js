@@ -1887,41 +1887,80 @@
             var tempDir = _tempOutputDirPath();
             if (!tempDir) throw new Error(AEI18n.t('数据目录不可用，无法定位生成产物'));
             var subRel = _normRelDir(opts.folder);
-            var targetDir = await _ensureAbsDir(subRel ? (ar.root + '\\' + subRel) : ar.root);
+            var targetAbs = subRel ? (ar.root + '\\' + subRel) : ar.root;
+            // 目标目录可用性探测（只读，不创建）：通道故障在逐文件校验之前按
+            // 「路径探测失败」如实上报，不混进逐文件 failed。
+            await _exists3(targetAbs);
             var saved = [];
             var failed = [];
+            // 先校验全部源文件，再按需建目标目录：至少一个文件通过校验才建，
+            // 全部失败时不留下空目录树；目录创建/通道故障仍向上抛（不是单文件失败）。
+            var pending = [];
+            function _inputError(msg) {
+                var err = new Error(msg);
+                err.inputError = true;
+                return err;
+            }
             for (var i = 0; i < paths.length; i++) {
                 try {
                     var abs = _resolveInputPath(paths[i]);
                     if (!_withinDir(abs, tempDir)) {
-                        throw new Error(AEI18n.t('只能转存 temp\\comfyui-output 下的生成产物（收到: ') + paths[i] + AEI18n.punct('）', ')'));
+                        throw _inputError(AEI18n.t('只能转存 temp\\comfyui-output 下的生成产物（收到: ') + paths[i] + AEI18n.punct('）', ')'));
                     }
                     var st = await _statFile(abs, { strict: true });
-                    if (!st || !st.isFile) throw new Error(AEI18n.t('源文件不存在: ') + abs);
-                    var wanted = (names[i] != null) ? _normFileName(names[i]) : '';
+                    if (!st) throw _inputError(AEI18n.t('源文件不存在: ') + abs);
+                    if (!st.isFile) throw _inputError(AEI18n.t('源路径不是文件: ') + abs);
+                    var wanted = '';
+                    if (names[i] != null) {
+                        try { wanted = _normFileName(names[i]); }
+                        catch (eName) {
+                            throw _inputError((eName && eName.message) ? eName.message : String(eName));
+                        }
+                    }
                     var baseName = wanted || _baseNameOf(abs);
                     // 显式改名但没给扩展名 ⇒ 沿用源扩展名（资产文件靠扩展名判定类型）
                     if (wanted && !/\.[^.]{1,12}$/.test(wanted)) {
                         var extMatch = /\.[^.\\\/]+$/.exec(_baseNameOf(abs));
                         baseName = wanted + (extMatch ? extMatch[0] : '');
                     }
-                    var dstName = _dedupeFileName(targetDir, baseName);
-                    // 成功判据由宿主脚本给（copy 返回 true + 新建 File 复核 exists）：
-                    // 不再用折叠版 AEFS.existsSync 二次复核——通道故障会把已成功复制误报成失败，
-                    // 模型重试又会产生 _1 重复资产。
-                    await _hostCopyFile(abs, targetDir + '\\' + dstName);
-                    saved.push({
-                        path: targetDir + '\\' + dstName,
-                        name: dstName,
-                        source: abs,
-                        size: st.size || 0,
-                        folder: subRel.replace(/\\/g, '/')
-                    });
+                    pending.push({ input: paths[i], abs: abs, st: st, baseName: baseName });
                 } catch (e) {
+                    // 通道故障/权限等基础设施错误向上抛；只有明确的输入问题记 failed
+                    if (!(e && e.inputError)) throw e;
                     failed.push({ input: paths[i], error: (e && e.message) ? e.message : String(e) });
                 }
             }
-            return { projectDir: ar.projectDir, assetRoot: ar.root, folder: targetDir, saved: saved, failed: failed };
+            var targetAbs = subRel ? (ar.root + '\\' + subRel) : ar.root;
+            if (pending.length) {
+                var targetDir = await _ensureAbsDir(targetAbs);
+                for (var pi = 0; pi < pending.length; pi++) {
+                    var job = pending[pi];
+                    try {
+                        var dstName = _dedupeFileName(targetDir, job.baseName);
+                        // 成功判据由宿主脚本给（copy 返回 true + 新建 File 复核 exists）：
+                        // 不再用折叠版 AEFS.existsSync 二次复核——通道故障会把已成功复制误报成失败，
+                        // 模型重试又会产生 _1 重复资产。
+                        await _hostCopyFile(job.abs, targetDir + '\\' + dstName);
+                        saved.push({
+                            path: targetDir + '\\' + dstName,
+                            name: dstName,
+                            source: job.abs,
+                            size: job.st.size || 0,
+                            folder: subRel.replace(/\\/g, '/')
+                        });
+                    } catch (e2) {
+                        failed.push({ input: job.input, error: (e2 && e2.message) ? e2.message : String(e2) });
+                    }
+                }
+            }
+            return {
+                projectDir: ar.projectDir,
+                assetRoot: ar.root,
+                folder: targetAbs,
+                folderRel: subRel.replace(/\\/g, '/'),
+                saved: saved,
+                failed: failed
+            };
         }
 
         /**
@@ -1995,6 +2034,7 @@
                 projectDir: ar.projectDir,
                 assetRoot: ar.root,
                 dir: startDir,
+                folderRel: subRel.replace(/\\/g, '/'),
                 exists: exists,
                 // total = 本次返回的条数（截断时等于 limit，不是库内总数）；truncated 表示还有未返回项
                 total: files.length,

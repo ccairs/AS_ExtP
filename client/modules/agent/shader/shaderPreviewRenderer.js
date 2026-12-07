@@ -106,6 +106,8 @@
     var _uniformValues = {};
     var _pendingUniforms = null; // pending 期缓存的 uniform 写入：换装时原子落值（见 setUniformValue）
     var _placeholderTex = null;
+    var _placeholderTexMode = null; // 当前占位纹理对应的输入图模式（见 setInputTextureMode）
+    var _inputTexMode = 'default';  // 'default' = 彩色棋盘渐变；'alpha' = 带 alpha 分区的检查图
     var _mapStubTex = null; // 映射图层兜底（iChannel1/2/3）：1×1 全透明黑，与宿主 <none> 同构
     var _maxTexUnits = 16;  // 片段纹理单元上限（WebGL1 只保证 8；见 _ensureContext 的查询）
     var _stubSamplerNames = [];  // 源码里自造的 sampler 名（非内置）：预览绑透明黑兜底，别静默采输入图
@@ -370,35 +372,61 @@
       gl.vertexAttribPointer(loc, 2, gl.FLOAT, false, 0, 0);
     }
 
+    // iChannel0 输入图内容。两种模式：
+    //   default = UV 彩色渐变 + 棋盘格（采样偏移/平铺可见）；
+    //   alpha   = 8 段色条 + 棋盘亮度，alpha 左 1/3 全 0、中段 0→255 线性、右段 255，
+    //             右段中部挖一个全透明圆孔（依赖 src.a 的写法可据此判断是否生效）。
+    // 与宿主一致：源纹理上下翻转上传（t=0 = 底部行），生成按图像坐标（y=0 为顶行）。
+    function _inputTextureData(S, mode) {
+      var data = new Uint8Array(S * S * 4);
+      var BANDS = [
+        [255, 48, 48], [255, 160, 32], [240, 230, 64], [64, 220, 96],
+        [48, 220, 220], [64, 128, 255], [200, 72, 255], [255, 255, 255]
+      ];
+      var holeX = S * 0.78, holeY = S * 0.5, holeR = S * 0.13;
+      for (var y = 0; y < S; y++) {
+        var gy = S - 1 - y;
+        for (var x = 0; x < S; x++) {
+          var i = (y * S + x) * 4;
+          if (mode === 'alpha') {
+            var band = BANDS[Math.min(BANDS.length - 1, Math.floor(x / S * BANDS.length))];
+            var cell = (((x >> 5) ^ (gy >> 5)) & 1) ? 1 : 0.65;
+            data[i]     = Math.round(band[0] * cell);
+            data[i + 1] = Math.round(band[1] * cell);
+            data[i + 2] = Math.round(band[2] * cell);
+            var a;
+            if (x < S / 3) a = 0;
+            else if (x < (2 * S) / 3) a = (x - S / 3) / (S / 3);
+            else a = 1;
+            var dx = x - holeX, dy = y - holeY;
+            if (dx * dx + dy * dy < holeR * holeR) a = 0;
+            data[i + 3] = Math.round(a * 255);
+          } else {
+            var cell2 = (((x >> 5) ^ (gy >> 5)) & 1) ? 255 : 200;
+            data[i]     = Math.round(x / S * 255 * 0.7 + cell2 * 0.3);
+            data[i + 1] = Math.round(gy / S * 255 * 0.7 + cell2 * 0.3);
+            data[i + 2] = cell2;
+            data[i + 3] = 255;
+          }
+        }
+      }
+      return data;
+    }
+
     function _ensurePlaceholderTexture() {
-      if (_placeholderTex || !_gl) return;
+      if (!_gl) return;
+      if (_placeholderTex && _placeholderTexMode === _inputTexMode) return;
       var gl = _gl;
+      if (_placeholderTex) { gl.deleteTexture(_placeholderTex); _placeholderTex = null; }
       _placeholderTex = gl.createTexture();
       gl.bindTexture(gl.TEXTURE_2D, _placeholderTex);
       gl.pixelStorei(gl.UNPACK_ALIGNMENT, 1);
-      // 占位纹理：UV 彩色渐变 + 棋盘格，让采样类 shader 的处理效果可见
-      // （纯灰色占位会导致 texture(iChannel0,...) 全灰，无法预览采样/变换效果）
-      var S = 256, data = new Uint8Array(S * S * 4);
-      for (var y = 0; y < S; y++) {
-        for (var x = 0; x < S; x++) {
-          // 与宿主一致：源纹理以上下翻转方式上传（t=0=底部行），
-          // mainImage 收到 y 向上的标准 UV，texture(iChannel0, uv) 采样即正向。
-          // 生成时按"图像坐标"计数（y=0 为图像顶行），写入时翻转到纹理行 (S-1-y)。
-          var gy = S - 1 - y;
-          var i = (y * S + x) * 4;
-          // 棋盘格（32px 格）交替明暗，让采样偏移/平铺可见
-          var cell = (((x >> 5) ^ (gy >> 5)) & 1) ? 255 : 200;
-          // UV 渐变：R=x/S, G=gy/S, B=棋盘格
-          data[i]   = Math.round(x / S * 255 * 0.7 + cell * 0.3);
-          data[i+1] = Math.round(gy / S * 255 * 0.7 + cell * 0.3);
-          data[i+2] = cell;
-          data[i+3] = 255;
-        }
-      }
+      var S = 256, data = _inputTextureData(S, _inputTexMode);
       gl.texImage2D(gl.TEXTURE_2D, 0, gl.RGBA, S, S, 0, gl.RGBA, gl.UNSIGNED_BYTE, data);
       gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_MIN_FILTER, gl.LINEAR);
       gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_WRAP_S, gl.REPEAT);
       gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_WRAP_T, gl.REPEAT);
+      _placeholderTexMode = _inputTexMode;
     }
 
     // 映射图层兜底纹理（iChannel1/2/3）：1×1 全透明黑。面板预览不接 AE 图层，声明了
@@ -1341,6 +1369,15 @@
         if (_paused) _render(0);
         return this;
       },
+      // 输入图模式（iChannel0）：'default' | 'alpha'。模式变化后下一次渲染重建纹理；
+      // 面板主预览不调用本方法，只有离屏抓帧按参数切换。
+      setInputTextureMode: function (mode) {
+        if (_destroyed) return this;
+        var m = (mode === 'alpha') ? 'alpha' : 'default';
+        if (m !== _inputTexMode) _inputTexMode = m;
+        return this;
+      },
+      getInputTextureMode: function () { return _inputTexMode; },
       // —— 多时间点渲染（getShaderPreview 的 timesInSeconds 用）——
       // 按 times（秒）逐点渲染并同步回调 onFrame(meta)，调用方在回调内截 canvas。
       // 时间点语义：无迭代趟/帧内迭代 = 直接以该 uTime 绘制（纯函数）；结算器 = 从第 0 帧
@@ -1548,7 +1585,7 @@
         _compileGen++; _pending = false; _pendingUniforms = null;  // 在途异步编译轮询经 _destroyed 守卫丢弃句柄
         this.stop();
         _cleanupProgram();
-        if (_gl && _placeholderTex) { _gl.deleteTexture(_placeholderTex); _placeholderTex = null; }
+        if (_gl && _placeholderTex) { _gl.deleteTexture(_placeholderTex); _placeholderTex = null; _placeholderTexMode = null; }
         // 映射图层兜底纹理同款回收
         if (_gl && _mapStubTex) { _gl.deleteTexture(_mapStubTex); _mapStubTex = null; }
         // 播种零状态纹理同款回收

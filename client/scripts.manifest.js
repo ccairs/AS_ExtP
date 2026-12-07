@@ -388,6 +388,7 @@
             'modules/assets/shared/folderViewMixin.js',
             'modules/assets/shared/assetPreviewShared.js',
             'modules/assets/shared/previewStore.js',
+            'modules/assets/assetRefs/refRelink.js',
             'modules/assets/assetRefs/refStore.js',
             'modules/assets/projectAssets/projectAssetStore.js',
             'modules/assets/presets/ffxMeta.js',

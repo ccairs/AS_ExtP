@@ -67,7 +67,7 @@
     var _taskDetailAnchor = null;// 当前浮层对应的行节点（再点同一行 = 关闭）
     var _taskDetailDocBound = false; // 文档级关闭监听的幂等位（点外部 / Esc / 滚动）
     // 工作区文件浮层（左抽屉要能打开计划书 / 文字分镜，点击弹窗 + markdown）。
-    // 与任务详情同一套关闭语义（再点同一行/点外部/Esc/滚动/unmount/面板隐藏）。
+    // 与任务详情同一套关闭语义（再点同一行/点外部/Esc/锚点所在容器滚动/unmount/面板隐藏）。
     var _filePopover = null;       // 文件浮层（挂 body；同一时刻最多一个）
     var _filePopoverAnchor = null; // 当前浮层对应的文件行（再点同一行 = 关闭）
     var _fileReqSeq = 0;           // 异步读取序号：关闭/换文件后在途回填作废（防串内容）
@@ -729,8 +729,8 @@
 
     // ── 团队任务行详情悬浮窗（点任务行在右侧弹窗看详情）──────
     // 行上的描述只有一行（CSS ellipsis，长描述看不全）——点击行在这里看全文 + 状态 + 清单最近更新。
-    // 浮层挂 body（fixed），不受左抽屉滚动容器裁剪；同一时刻只开一个；再点同一行/点外部/Esc/滚动/
-    // 切走页签/unmount 都关闭。description 来自模型写入的清单，一律 textContent（防注入）。
+    // 浮层挂 body（fixed），不受左抽屉滚动容器裁剪；同一时刻只开一个；再点同一行/点外部/Esc/
+    // 锚点所在容器滚动/整页滚动/切走页签/unmount 都关闭。description 来自模型写入的清单，一律 textContent（防注入）。
     var TASK_DETAIL_GAP = 8;
     function _hideTaskDetail() {
         if (_taskDetail && _taskDetail.parentNode) {
@@ -813,12 +813,14 @@
             _hideTaskDetail();
             _hideFilePopover();
         });
-        // 滚动/尺寸变化后锚点坐标失效：直接关闭，避免浮层与行脱开。
-        // 浮层**内部**的滚动（长正文超出 max-height）不算——否则用户刚想滚正文就把浮层滚没了。
+        // 滚动/尺寸变化后锚点坐标失效：关闭浮层，避免它与行脱开。
+        // 判据是 `_scrollMovesAnchor`：只有**锚点行自己或它的滚动祖先**滚动才会改锚点坐标。
+        // 浮层内部滚动、聊天区/思考框/代码块/输入框等兄弟区域的滚动都不动锚点（流式输出与
+        // 工具调用期间聊天区会持续自动滚动）⇒ 这些滚动不关闭浮层。
         d.addEventListener('scroll', function (e) {
             var t = e && e.target;
-            if (_taskDetail && !(_taskDetail.contains && _taskDetail.contains(t))) _hideTaskDetail();
-            if (_filePopover && !(_filePopover.contains && _filePopover.contains(t))) _hideFilePopover();
+            if (_scrollMovesAnchor(t, _taskDetailAnchor)) _hideTaskDetail();
+            if (_scrollMovesAnchor(t, _filePopoverAnchor)) _hideFilePopover();
         }, true);
         if (typeof global.addEventListener === 'function') {
             global.addEventListener('resize', function () {
@@ -834,6 +836,37 @@
         if (pop.contains && pop.contains(target)) return true;
         if (anchor && anchor.contains && anchor.contains(target)) return true;
         return false;
+    }
+
+    // 这次滚动会不会移动锚点行（只有会移动时才让浮层失效）。
+    //   · 锚点行自己或它的滚动容器（团队面板 #teamTaskPanel）滚动 ⇒ 行在视口里的位置变了 ⇒ 失效；
+    //   · document / window / body 滚动 ⇒ 整页位移 ⇒ 失效；
+    //   · 其它元素（聊天消息列表、思考框、代码块、输入框、浮层正文）的滚动 ⇒ 不改锚点坐标，
+    //     不算失效（流式输出与工具调用期间这些元素会持续自动滚动）。
+    function _scrollMovesAnchor(target, anchor) {
+        if (!target || !anchor) return false;
+        var d = _doc();
+        if (target === d || target === global || target === d.documentElement || target === d.body) return true;
+        return !!(target.contains && target.contains(anchor));
+    }
+
+    // 还开着的浮层按锚点重新定位：面板里的行会增删、状态提示行会显隐，锚点行可能在**没有滚动**
+    // 的情况下上下位移；浮层挂 body 不跟着走，不重定位就会脱开那一行。
+    // 锚点已不在团队面板里（行被删/重建）⇒ 收掉浮层（不留一个指向已消失行的窗）。
+    function _repositionPopovers() {
+        if (_taskDetail) {
+            if (_taskDetailAnchor && !_anchorInPanel(_taskDetailAnchor)) _hideTaskDetail();
+            else _positionTaskDetail(_taskDetail, _taskDetailAnchor);
+        }
+        if (_filePopover) {
+            if (_filePopoverAnchor && !_anchorInPanel(_filePopoverAnchor)) _hideFilePopover();
+            else _positionTaskDetail(_filePopover, _filePopoverAnchor);
+        }
+    }
+
+    function _anchorInPanel(anchor) {
+        var panel = _byId('teamTaskPanel');
+        return !!(panel && panel.contains && panel.contains(anchor));
     }
 
     function _openTaskDetail(anchor, data) {
@@ -1639,7 +1672,8 @@
         _lastSnapshot = snapshot;
 
         var host = _byId('teamBoardLanes');
-        if (!host) return 0;   // 骨架缺席（未挂载/别的页面）：不抛，静默 0 行
+        // 骨架缺席（未挂载/别的页面）：不抛，静默 0 行；开着的浮层仍按锚点对位（锚点已不在面板里即收掉）。
+        if (!host) { _repositionPopovers(); return 0; }
         _bindLaneRowsHost();   // 行即切换入口（委托监听，幂等）
         _makeRuntimeSectionCollapsible();   // 运行态段是静态骨架：每次渲染挂一次折叠绑定（幂等）
 
@@ -1668,6 +1702,9 @@
                 : (snapshot.degraded ? AEI18n.t('状态不可用：状态判据未加载') : '');
             hint.hidden = !(snapshot.unavailable || snapshot.degraded);
         }
+        // 开着的浮层跟着锚点走（放在本函数**最后**：上面几段与 hint 的显隐都会移动行，
+        // 先定位会在本帧内就脱开锚点，见 _repositionPopovers）。
+        _repositionPopovers();
         return rows.length;
     }
 
@@ -2044,6 +2081,7 @@
         }
         _filesSig = '';
         _hideFilePopover();
+        _hideTaskDetail();   // 任务详情浮层同款（挂 body；行已清掉，锚点已失效）
         // 运行态行本身由 renderBoard 按快照复用/裁剪（团队关闭时它不再渲染），这里只清未读基线，
         // 免得下次开团队时先闪一帧「有未读」（那些条数是上一次会话的）。
         _unreadMap = {};

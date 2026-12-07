@@ -59,6 +59,7 @@ const MODULE_SETTINGS_DEFAULT = {
     runtimeMode: 'script',
     agentScriptReview: false,
     shaderJsReview: true,
+    scriptSubmitReview: true,
     executionTimeoutMs: 30000,
     requestTimeoutMs: 120000,
     // 上下文兜底上限（默认 256k）：**只在服务商未上报模型窗口时生效**；
@@ -517,6 +518,7 @@ async function saveSettings(settings) {
             maxContextTokens: Math.max(2000, Math.min(1000000, Number(normalized.maxContextTokens) || 256000)),
             agentScriptReview: !!normalized.agentScriptReview,
             shaderJsReview: !!normalized.shaderJsReview,
+            scriptSubmitReview: normalized.scriptSubmitReview !== false,
             webSearchEnabled: normalized.webSearchEnabled !== false,
             deferInjectUntilReply: !!normalized.deferInjectUntilReply,
             // 0=不限制是合法值，`|| 200` 会挤掉 0；仅 NaN 回退 200
@@ -771,6 +773,7 @@ function getCurrentSettingsFromUI(includeDrafts) {
         userPersona: (val('userPersonaInput', cs.userPersona) || '').trim(),
         agentScriptReview: chk('agentScriptReview', cs.agentScriptReview),
         shaderJsReview: chk('shaderJsReview', cs.shaderJsReview),
+        scriptSubmitReview: chk('scriptSubmitReview', cs.scriptSubmitReview !== false),
         allowCloudModels: chk('allowCloudModels', cs.allowCloudModels),
         webSearchEnabled: chk('webSearchEnabled', cs.webSearchEnabled),
         maxLlmStubTools: (function () {
@@ -923,6 +926,8 @@ function applySettingsToUI(settings) {
         }
         previewEl.value = draft;
         generatedScript = draft;
+        // 产物 pane 是上次运行的执行体（跨模块重进仍留在静态 DOM 里）：草稿回填后不再对应，标过期
+        if (window.AEAgentApp && window.AEAgentApp.llmService && typeof window.AEAgentApp.llmService.markProductPaneStale === 'function') window.AEAgentApp.llmService.markProductPaneStale();
         (window.AEAgentApp && window.AEAgentApp.llmService && typeof window.AEAgentApp.llmService.highlightCode === 'function' ? window.AEAgentApp.llmService.highlightCode : function(){})(true);
     };
 
@@ -3879,7 +3884,10 @@ function getShaderUI() {
                         applyGlslHighlight();
                     } else {
                         try {
-                            (window.AEAgentApp && window.AEAgentApp.llmService && typeof window.AEAgentApp.llmService.highlightCode === 'function' ? window.AEAgentApp.llmService.highlightCode : function(){})(true);
+                            var _ls = window.AEAgentApp && window.AEAgentApp.llmService;
+                            // 产物 pane 存的是上次运行的执行体：预览区被替换后不再对应，标过期
+                            if (_ls && typeof _ls.markProductPaneStale === 'function') _ls.markProductPaneStale();
+                            (_ls && typeof _ls.highlightCode === 'function' ? _ls.highlightCode : function(){})(true);
                         } catch (_) {}
                     }
                 }

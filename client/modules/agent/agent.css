@@ -3321,48 +3321,41 @@
 #llmSettingsContainer {
     display: flex;
     flex-direction: column;
-    gap: 14px;
+    gap: 12px;
 }
-/* 分组标题：弱化小字 + 底部细线 */
-#llmSettingsContainer .st-section-title {
-    font-size: 11px;
-    font-weight: 700;
-    letter-spacing: 1.5px;
-    color: var(--text-muted);
-    padding-bottom: 5px;
-    margin-bottom: 8px;
-    border-bottom: 1px solid var(--border);
+/* 分组常驻区块：边框 + 极轻强调底，段落之间由容器 gap 分隔。
+   群组内的控件沿用各自既有样式，区块只负责边界与内边距。 */
+#llmSettingsContainer > .st-section {
+    padding: 12px 14px;
+    border: 1px solid var(--border);
+    border-radius: 8px;
+    background: rgba(var(--accent-rgb), .02);
 }
-/* 可折叠分组（团队模式设置默认折叠）。
-   用原生 <details>/<summary>：无 JS、键盘可达、缺省无 open 即折叠。
-   折叠只影响显示——字段仍在 DOM 里，getCurrentSettingsFromUI 照旧读到值。 */
-#llmSettingsContainer details.st-collapsible { display: block; }
-#llmSettingsContainer details.st-collapsible > summary.st-section-title {
+/* 分组标题：左侧强调条 + 标题下细线，标签与内容层次分开 */
+#llmSettingsContainer > .st-section > .st-section-title {
     display: flex;
     align-items: center;
-    gap: 6px;
-    cursor: pointer;
-    user-select: none;
-    list-style: none;                    /* 去掉默认的三角标记（下面用自绘箭头） */
+    gap: 8px;
+    font-size: 12px;
+    font-weight: 700;
+    letter-spacing: .8px;
+    color: var(--text-main);
+    padding-bottom: 8px;
+    margin-bottom: 10px;
+    border-bottom: 1px solid var(--border);
 }
-#llmSettingsContainer details.st-collapsible > summary.st-section-title::-webkit-details-marker { display: none; }
-#llmSettingsContainer details.st-collapsible > summary.st-section-title::after {
-    content: '▸';                        /* 折叠态：朝右 */
-    margin-left: auto;
-    font-size: 10px;
-    letter-spacing: 0;
+#llmSettingsContainer > .st-section > .st-section-title::before {
+    content: '';
+    flex: 0 0 auto;
+    width: 2px;
+    height: 12px;
+    border-radius: 1px;
+    background: var(--accent);
 }
-#llmSettingsContainer details.st-collapsible[open] > summary.st-section-title::after { content: '▾'; }
-#llmSettingsContainer details.st-collapsible > summary.st-section-title:hover { color: var(--text-main); }
-/* **必须显式隐藏**：本文件里 `#llmSettingsContainer .st-team-grid { display: grid }` 这类
-   ID 作用域规则的特异性高于 UA 的 `details:not([open]) > :not(summary) { display: none }`
-   ⇒ 光靠原生折叠，内容照样显示（本地 Chromium 实测：折叠态下栅格仍有 112px 高）。
-   故这里用同级的 ID 规则 + !important 把折叠态的内容真正收起来。 */
-#llmSettingsContainer details.st-collapsible:not([open]) > *:not(summary) { display: none !important; }
-/* 数值/下拉字段：双列网格，标签在输入框上方 */
+/* 数值/下拉字段：自适应双列（窄面板自动落回单列），标签在输入框上方 */
 #llmSettingsContainer .st-grid {
     display: grid;
-    grid-template-columns: 1fr 1fr;
+    grid-template-columns: repeat(auto-fit, minmax(190px, 1fr));
     gap: 10px 16px;
 }
 #llmSettingsContainer .st-field {
@@ -3421,10 +3414,10 @@
 #llmSettingsContainer .st-combo-wrap .cs-btn .cs-label {
     display: none;
 }
-/* 开关区：双列卡片网格，名称在左、滑块在右 */
+/* 开关区：自适应卡片网格，名称在左、滑块在右 */
 #llmSettingsContainer .st-toggle-grid {
     display: grid;
-    grid-template-columns: 1fr 1fr;
+    grid-template-columns: repeat(auto-fit, minmax(215px, 1fr));
     gap: 6px 10px;
 }
 #llmSettingsContainer .st-toggle {

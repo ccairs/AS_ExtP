@@ -515,6 +515,77 @@
             if (!found) throw new Error(AEI18n.t('条目不存在: ') + id);
         }
 
+        // 序列帧首帧路径 → 新前缀/扩展名；路径无尾部连续数字时返回 null（调用方摘掉序列标记）
+        function _seqPartsFromPath(p) {
+            var m = /^(.+?)(\d+)(\.\w+)$/.exec(baseName(p));
+            if (!m) return null;
+            return { prefix: m[1], ext: m[3] };
+        }
+
+        // 重新定位：批量改写 originalPath、清除 missing，并按新路径校正 type/name/序列前缀
+        //（size 仅在新值已知且大于 0 时更新）。
+        // 全部字段一次落盘；写盘失败回滚内存。未知 id、空路径与重复 id 计入 skipped。
+        async function relinkBatch(entries) {
+            return _serialized(function () { return _relinkBatchInner(entries); });
+        }
+        async function _relinkBatchInner(entries) {
+            var list = Array.isArray(entries) ? entries : [];
+            var applied = [];
+            var undo = [];
+            var seen = {};
+            var skipped = 0;
+            for (var i = 0; i < list.length; i++) {
+                var e = list[i] || {};
+                var id = e.id;
+                if (!id) { skipped++; continue; }
+                if (seen[id]) { skipped++; continue; }
+                var it = getById(id);
+                var path = String(e.path == null ? '' : e.path).trim();
+                if (!it || _isArch(it) || !path || path.indexOf('\u0000') !== -1) { skipped++; continue; }
+                // 面板侧预校验之外再兜一层：AEFS 探不到的路径不得写回索引
+                var checkPath = global.AEAssetsShared && global.AEAssetsShared.checkOriginalPath;
+                if (typeof checkPath === 'function' && checkPath(path)) { skipped++; continue; }
+                seen[id] = true;
+                undo.push({
+                    it: it,
+                    originalPath: it.originalPath,
+                    missing: it.missing,
+                    type: it.type,
+                    size: it.size,
+                    name: it.name,
+                    sequence: it.sequence ? { count: it.sequence.count, prefix: it.sequence.prefix, ext: it.sequence.ext } : null
+                });
+                it.originalPath = path;
+                it.missing = false;
+                var type = detectType(baseName(path));
+                if (type) it.type = type;
+                if (Number(e.size) > 0) it.size = Number(e.size);
+                // 新首帧不再符合「前缀+连续数字+扩展名」时摘掉序列标记，避免预览/导入继续按旧前缀找帧
+                if (it.sequence) {
+                    var oldPrefix = it.sequence.prefix;
+                    var seq = _seqPartsFromPath(path);
+                    it.sequence = seq ? { count: it.sequence.count, prefix: seq.prefix, ext: seq.ext } : null;
+                    if (seq && it.name === oldPrefix) it.name = seq.prefix;
+                }
+                applied.push(it);
+            }
+            if (!applied.length) return { relinked: 0, skipped: skipped };
+            try { await _save(); }
+            catch (err) {
+                for (var k = undo.length - 1; k >= 0; k--) {
+                    var u = undo[k];
+                    u.it.originalPath = u.originalPath;
+                    u.it.missing = u.missing;
+                    u.it.type = u.type;
+                    u.it.size = u.size;
+                    u.it.name = u.name;
+                    u.it.sequence = u.sequence;
+                }
+                throw err;
+            }
+            return { relinked: applied.length, skipped: skipped };
+        }
+
         function listMissing() {
             // 归档条目不参与 missing 面（其生命周期归归档清扫管，不该被 cleanMissing 二次处理）
             return _items.filter(function (x) { return !!x.missing && !_isArch(x); }).slice();
@@ -774,6 +845,7 @@
             renameFoldersBatch: renameFoldersBatch,
             removeFolder: removeFolder,
             setMissing: setMissing,
+            relinkBatch: relinkBatch,
             listMissing: listMissing,
             scanMissing: scanMissing,
             cleanMissing: cleanMissing,

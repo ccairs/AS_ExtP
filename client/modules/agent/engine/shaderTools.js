@@ -130,7 +130,8 @@
   // effects/library-index.txt（native effectState.cpp writeLibraryIndexDump），
   // 本模块读它 —— 这是 LLM 得知"库里有哪几个文件、序号各是几"的唯一通道。
   // 序号即宿主列表的 0 基下标，与 shaderPathForIndex 的钳制口径一致；写
-  // kIdxFileIndexParam 时只能用它，不能用磁盘现扫的顺序（宿主列表可能滞后于磁盘）。
+  // kIdxFileIndexParam 时用最近一次 list 的 diskOrder（宿主写索引时会先重扫，
+  // 位置以重扫后的列表为准）；hostOrder 是宿主上次导出的快照，批量保存后可能过期。
   var LIB_INDEX_FILE = 'library-index.txt';
 
   // _stricmp 等价折算：宿主用 _stricmp 排序（UTF-8 字节按 C locale 折大小写，
@@ -345,6 +346,36 @@
     return { width: n };
   }
 
+  // 输出尺寸归一：width / height / aspect 可组合，height 与 aspect 互斥。
+  // 返回 { width, height, aspect }（0 = 未指定）或 { error }。
+  function normalizeOutputSize(raw) {
+    raw = raw || {};
+    var wRes = normalizeOutputWidth(raw.width);
+    if (wRes.error) return { error: wRes.error };
+    var h = 0, a = 0;
+    if (raw.height !== undefined && raw.height !== null && raw.height !== '') {
+      h = Number(raw.height);
+      if (!isFinite(h)) {
+        return { error: 'height 需为数字（像素，' + SHADER_PREVIEW_MIN_OUTPUT + '–' + SHADER_PREVIEW_MAX_OUTPUT + '）' };
+      }
+      h = Math.round(h);
+      if (h < SHADER_PREVIEW_MIN_OUTPUT) h = SHADER_PREVIEW_MIN_OUTPUT;
+      if (h > SHADER_PREVIEW_MAX_OUTPUT) h = SHADER_PREVIEW_MAX_OUTPUT;
+    }
+    if (raw.aspect !== undefined && raw.aspect !== null && raw.aspect !== '') {
+      a = Number(raw.aspect);
+      if (!isFinite(a) || a <= 0) {
+        return { error: 'aspect 需为大于 0 的数字（宽/高），如 1.7778 对应 16:9' };
+      }
+      if (a < 0.1) a = 0.1;
+      if (a > 10) a = 10;
+    }
+    if (h > 0 && a > 0) {
+      return { error: 'height 与 aspect 只能给一个：height 指定输出高，aspect 指定宽高比' };
+    }
+    return { width: wRes.width, height: h, aspect: a };
+  }
+
   // 预览画幅比（宽/高）：取主预览 canvas；不可用（未挂载/未渲染）时按 16:9。
   function shaderPreviewAspect() {
     if (typeof document !== 'undefined') {
@@ -412,6 +443,14 @@
     var registry = deps.toolRegistry;
     var aefs = deps.aefs || global.AEFS;
     var effectsDir = deps.effectsDir;         // () => effects 目录绝对路径
+    // 效果库保存串行化：diskIndex 取自保存当刻的磁盘列表，并发保存会算出同一位置
+    //（实测两条并发 save 回报同一个序号）。写盘与序号计算按调用顺序排队。
+    var _libSaveChain = Promise.resolve();
+    function _serializeLibSave(run) {
+      var p = _libSaveChain.then(run);
+      _libSaveChain = p.then(function () {}, function () {});
+      return p;
+    }
     // buildSetParamScript 是模块级函数（拿不到 deps）：param-map 读取通道由最近
     // 一次装配注入，测试/旧装配下回落 global.AEFS（与组装前行为一致）。
     _paramMapAefs = aefs || null;
@@ -525,19 +564,19 @@
       }
     }
 
-    // 离屏抓帧：按 times 渲染并逐帧截 canvas。width > 0 = 输出宽（高按预览画幅比）；
-    // width = 0 = 沿用主预览的像素尺寸（结算网格仍按 @solveRes）。
+    // 离屏抓帧：按 times 渲染并逐帧截 canvas。dims 可给 width / height / aspect
+    // （width、height 都为 0 时沿用主预览的像素尺寸；height 与 aspect 互斥，由调用方归一）。
     // 单例互斥：同一个离屏实例不能并发 setSource/改尺寸/推进结算。忙时直接报错，
     // 不排队（排队会让后台任务越叠越多）。
     var _offscreenBusy = false;
-    function captureOffscreenFrames(times, width, shouldAbort) {
+    function captureOffscreenFrames(times, dims, shouldAbort) {
       if (_offscreenBusy) {
         return Promise.resolve({ error: '离屏抓帧忙：另一个抓帧任务进行中，请稍后重试。' });
       }
       _offscreenBusy = true;
       var inner;
       try {
-        inner = captureOffscreenFramesInner(times, width, shouldAbort);
+        inner = captureOffscreenFramesInner(times, dims, shouldAbort);
       } catch (e) {
         // 同步装配异常（工厂/画布创建）也要解锁，否则后续抓帧全被"忙"挡住
         _offscreenBusy = false;
@@ -551,7 +590,8 @@
         return { error: (e && e.message) || String(e) };
       });
     }
-    function captureOffscreenFramesInner(times, width, shouldAbort) {
+    function captureOffscreenFramesInner(times, dims, shouldAbort) {
+      dims = dims || {};
       var off = offscreenRenderer();
       if (!off) return Promise.resolve({ error: '离屏渲染器不可用（AEShaderPreview 未加载）' });
       if (typeof off.renderer.renderFrameSequenceAsync !== 'function') {
@@ -563,17 +603,27 @@
       } catch (_) { code = ''; }
       if (!code.trim()) code = String((typeof captureShaderPreviewCode === 'function') ? captureShaderPreviewCode() : '');
       if (!code.trim()) return Promise.resolve({ error: '预览区没有 GLSL 代码，无法离屏渲染' });
-      var ratio = shaderPreviewAspect();
+      var wantTex = (dims.inputTexture === 'alpha') ? 'alpha' : 'default';
+      if (typeof off.renderer.setInputTextureMode === 'function') {
+        off.renderer.setInputTextureMode(wantTex);
+      } else if (wantTex === 'alpha') {
+        return Promise.resolve({ error: 'alpha 检查图不可用：预览渲染器不支持输入图切换（面板文件未完整更新）。' });
+      }
+      var ratio = dims.aspect > 0 ? dims.aspect : shaderPreviewAspect();
       var mainCanvas = (typeof document !== 'undefined') ? document.getElementById('shaderPreviewCanvas') : null;
       var baseW = (mainCanvas && mainCanvas.width > 0) ? mainCanvas.width : 960;
-      var w = width > 0 ? width : baseW;
-      var h = Math.max(1, Math.round(w / ratio));
-      // 长边上限：竖版画幅下 width 是短边（2560 宽会算出 3000+ 高），统一把长边钳到上限
-      var longSide = Math.max(w, h);
-      if (longSide > SHADER_PREVIEW_MAX_OUTPUT) {
-        var shrink = SHADER_PREVIEW_MAX_OUTPUT / longSide;
-        w = Math.max(1, Math.round(w * shrink));
-        h = Math.max(1, Math.round(h * shrink));
+      var w = dims.width > 0 ? dims.width : (dims.height > 0 ? Math.round(dims.height * ratio) : baseW);
+      var h = dims.height > 0 ? dims.height : Math.max(1, Math.round(w / ratio));
+      var exactBoth = dims.width > 0 && dims.height > 0;
+      // 长边上限：竖版画幅下 width 是短边（2560 宽会算出 3000+ 高），统一把长边钳到上限。
+      // 显式同时给 width/height 时两值已各自钳过，保持精确尺寸。
+      if (!exactBoth) {
+        var longSide = Math.max(w, h);
+        if (longSide > SHADER_PREVIEW_MAX_OUTPUT) {
+          var shrink = SHADER_PREVIEW_MAX_OUTPUT / longSide;
+          w = Math.max(1, Math.round(w * shrink));
+          h = Math.max(1, Math.round(h * shrink));
+        }
       }
       off.canvas.width = w;
       off.canvas.height = h;
@@ -619,7 +669,9 @@
             timeClamped: !!res.timeClamped,
             frameWidth: w,
             frameHeight: h,
-            offscreen: true
+            offscreen: true,
+            sizeExplicit: (dims.width > 0 || dims.height > 0 || dims.aspect > 0),
+            inputTexture: wantTex
           };
         });
       });
@@ -1297,7 +1349,7 @@
 
         registry.register({
           name: 'shader_library',
-          description: '效果库管理：list（列出 effects/ 下全部效果文件，含 .glsl 与 .js）、get（读取 effects/<name>.<ext>）、save（写入效果库）、delete（删除）。get 不传查询参数则整份返回（原文不带行号；超过 500 行截断并标注 truncated）。GLSL（渲染产物，须在选择器选中该 .glsl 才渲染）；JS（源码归档，由 submit_js_effect 传 name 生成）仅作 LLM 读回源码迭代用，不可被宿主直接渲染——需用 get type=js 读回 JS 后经 submit_js_effect 重新执行产出新的 GLSL。list 返回 hostOrder（宿主导出的库索引 0 基序号，与效果选择器逐项一致）与 diskOrder（磁盘 .glsl 按同一排序规则的带序号表）：刚保存的文件若还不在 hostOrder 里，用 diskOrder 的序号写效果实例即可——宿主写索引时会先重扫目录，该文件即成为实例身份。save 传 source:"preview" 时取预览区当前内容落库，传 expectHash 时与内容 hash 不一致即拒绝保存；save/get 返回 hash，与 submit_shader 返回的 hash 相同即同一版本。',
+          description: '效果库管理：list（列出 effects/ 下全部效果文件，含 .glsl 与 .js）、get（读取 effects/<name>.<ext>）、save（写入效果库）、delete（删除）。get 不传查询参数则整份返回（原文不带行号；超过 500 行截断并标注 truncated）。GLSL（渲染产物，须在选择器选中该 .glsl 才渲染）；JS（源码归档，由 submit_js_effect 传 name 生成）仅作 LLM 读回源码迭代用，不可被宿主直接渲染——需用 get type=js 读回 JS 后经 submit_js_effect 重新执行产出新的 GLSL。list 返回 hostOrder（宿主导出的库索引 0 基序号，与效果选择器逐项一致）与 diskOrder（磁盘 .glsl 按同一排序规则的带序号表）：刚保存的文件若还不在 hostOrder 里，用最近一次 list 的 diskOrder 序号写效果实例即可——宿主写索引时会先重扫目录，该文件即成为实例身份；批量保存后位置会变，挂载前重新 list 取序号。save 传 source:"preview" 时取预览区当前内容落库，传 expectHash 时与内容 hash 不一致即拒绝保存；save/get 返回 hash，与 submit_shader 返回的 hash 相同即同一版本。',
           input_schema: {
             type: 'object',
             properties: {
@@ -1349,10 +1401,10 @@
                   var d = diffLibraryNames(host.names, glsl);
                   if (d.notInHost.length || d.notOnDisk.length) {
                     payload.hostStale = d;
-                    payload.hostStaleNote = '宿主索引是快照、滞后于磁盘：notInHost 里的文件宿主还没扫到，用 diskOrder 的序号写入即可（宿主写索引时会先重扫目录；要在效果控件列表里看到它点控件 ↻）；notOnDisk 的文件磁盘已删、宿主索引仍有条目，选中走透传。';
+                    payload.hostStaleNote = '宿主索引是快照、滞后于磁盘：notInHost 里的文件宿主还没扫到，用最近一次 list 的 diskOrder 序号写入即可（宿主写索引时会先重扫目录；批量保存后位置会变，挂载前重取；要在效果控件列表里看到它点控件 ↻）；notOnDisk 的文件磁盘已删、宿主索引仍有条目，选中走透传。';
                   }
                 } else {
-                  payload.hostOrderNote = '宿主尚未导出库索引。用 diskOrder 的序号写效果实例即可（宿主写索引时会先重扫目录）；要在效果控件里核对宿主索引，挂一次 AS_Effect Host 效果（或点控件 ↻）后会生成 effects/' + LIB_INDEX_FILE + '。';
+                  payload.hostOrderNote = '宿主尚未导出库索引。用最近一次 list 的 diskOrder 序号写效果实例即可（宿主写索引时会先重扫目录；批量保存后位置会变，挂载前重取）；要在效果控件里核对宿主索引，挂一次 AS_Effect Host 效果（或点控件 ↻）后会生成 effects/' + LIB_INDEX_FILE + '。';
                 }
                 return { success: true, result: JSON.stringify(payload) };
               });
@@ -1458,7 +1510,8 @@
                   return Promise.resolve({ success: false, result: JSON.stringify({ status: 'error', message: 'JS 效果预检未通过，已拒绝保存: ' + _savePreMsg }) });
                 }
               }
-              return aefs.writeFile(libPath, rawCode).then(function (ok) {
+              return _serializeLibSave(function () {
+                return aefs.writeFile(libPath, rawCode).then(function (ok) {
                 if (!ok) return { success: false, result: JSON.stringify({ status: 'error', message: '写入失败: ' + name + '.' + ext }) };
                 var payload = {
                   status: 'ok',
@@ -1468,11 +1521,12 @@
                   source: fromPreview ? 'preview' : 'code'
                 };
                 // 落库回执（best-effort，读取失败不影响保存结果）：
-                //   diskIndex = 磁盘序序号，写效果实例文件索引参数直接用（见 list 的 diskOrder 说明）；
+                //   diskIndex = 保存当刻的磁盘序序号；之后再有保存/删除会变，挂载前用 list 重取；
                 //   hostOrderContains = 宿主导出的索引里是否已有该文件——false 只表示宿主索引快照
                 //   尚未刷新，不影响写入。
                 return diskIndexOfName(dir, name).then(function (di) {
                   if (di >= 0) payload.diskIndex = di;
+                  payload.diskIndexNote = 'diskIndex 是保存当刻的位置；批量保存或删除后会变，挂载前用 list 的 diskOrder 重取。';
                   return readLibraryIndex(dir).then(function (host) {
                     if (host) {
                       var fold = asciiFold(name);
@@ -1481,10 +1535,11 @@
                         if (asciiFold(host.names[hi]) === fold) { has = true; break; }
                       }
                       payload.hostOrderContains = has;
-                      if (!has) payload.hostIndexNote = '宿主索引快照尚未包含该文件；写效果实例用 diskIndex 即可（宿主写索引时会先重扫目录）。';
+                      if (!has) payload.hostIndexNote = '宿主索引快照尚未包含该文件；挂载前用 list 的 diskOrder 重取序号（宿主写索引时会先重扫目录，位置以重扫后的列表为准）。';
                     }
                     return { success: true, result: JSON.stringify(payload) };
                   });
+                });
                 });
               });
             }
@@ -1513,7 +1568,12 @@
         // 返回 JSON 中带 imageDataUrl 字段，vision hook 据此直接注入图片到 LLM 上下文。
         // 多时间点（timesInSeconds）在面板侧拼成一张联系表再注入：视觉链路只认单张
         // imageDataUrl（面板 vision hook 与外接 MCP hoist 同口径），多图会各自占一份 token。
-        function previewAspectNote(w, h, aspect) {
+        function previewAspectNote(w, h, aspect, explicit) {
+          if (explicit) {
+            return '本图按指定尺寸输出 ' + w + '×' + h
+              + (aspect === null ? '' : '，比例 ' + aspect)
+              + '；与目标合成比例一致时可直接按画面比例判断构图。';
+          }
           return '预览画幅 = 面板预览框 ' + w + '×' + h
             + (aspect === null ? '' : '，比例 ' + aspect)
             + '；不等于目标合成比例，判断构图位置需按比例换算。';
@@ -1540,10 +1600,15 @@
             msg = '当前 shader 编译失败；预览帧是上一版画面或占位帧。';
           }
           if (cap && cap.offscreen) {
-            msg += '本图按 width 离屏重绘：结算网格按 shader 的 @solveRes 声明值，与面板实时预览的网格口径不同。';
+            msg += cap.sizeExplicit
+              ? '本图按指定尺寸/比例离屏重绘：结算网格按 shader 的 @solveRes 声明值，与面板实时预览的网格口径不同。'
+              : '本图在离屏实例上重绘（输入图按参数切换）：结算网格按 shader 的 @solveRes 声明值，与面板实时预览的网格口径不同。';
             if (cap.timeClamped) {
               msg += '结算器单点上限 10 秒，本次按 10 秒时刻截取（actualTime 为实际时刻）。';
             }
+          }
+          if (cap && cap.inputTexture === 'alpha') {
+            msg += ' 输入 iChannel0 为 alpha 检查图：左 1/3 全透明、中段 alpha 从 0 渐变到 1、右段不透明并在中部挖透明圆孔，RGB 为 8 段色条；依赖 src.a 的写法据此判断是否生效。';
           }
           var offJson = {
             status: 'ok',
@@ -1551,8 +1616,10 @@
             width: w,
             height: h,
             aspect: aspect,
-            aspectNote: previewAspectNote(w, h, aspect),
+            aspectNote: previewAspectNote(w, h, aspect, !!(cap && cap.sizeExplicit)),
             offscreen: !!(cap && cap.offscreen),
+            sizeExplicit: !!(cap && cap.sizeExplicit),
+            inputTexture: (cap && cap.inputTexture) || 'default',
             message: msg,
             imageDataUrl: dataUrl
           };
@@ -1653,7 +1720,11 @@
           var total = frames.length;
           var fw = cap.frameWidth || 0, fh = cap.frameHeight || 0;
           var aspect = (fw > 0 && fh > 0) ? Math.round((fw / fh) * 1000) / 1000 : null;
-          var aspectNote = previewAspectNote(fw, fh, aspect);
+          var aspectNote = previewAspectNote(fw, fh, aspect, !!cap.sizeExplicit);
+          var inputTexture = cap.inputTexture || 'default';
+          var texNote = (inputTexture === 'alpha')
+            ? '输入 iChannel0 为 alpha 检查图：左 1/3 全透明、中段 alpha 从 0 渐变到 1、右段不透明并在中部挖透明圆孔，RGB 为 8 段色条。'
+            : '';
           var timeClamped = !!(norm.timeClamped || cap.timeClamped);
           var clampNote = '';
           if (norm.timeClamped) clampNote += '负值时间点已按 0 处理。';
@@ -1673,7 +1744,7 @@
             var f0 = frames[0];
             var oneMsg = '已截取 shader 预览在 ' + previewTimeLabel(f0.actualTime) + ' 的画面，图片已注入上下文供视觉分析。'
               + (f0.frame === null ? '' : '对应第 ' + f0.frame + ' 帧（30fps）。')
-              + compileNote + modeNote + clampNote;
+              + compileNote + modeNote + clampNote + texNote;
             return {
               success: true,
               result: JSON.stringify({
@@ -1687,6 +1758,8 @@
                 height: fh,
                 aspect: aspect,
                 aspectNote: aspectNote,
+                sizeExplicit: !!cap.sizeExplicit,
+                inputTexture: inputTexture,
                 timeClamped: timeClamped,
                 message: oneMsg,
                 imageDataUrl: f0.dataUrl
@@ -1709,6 +1782,8 @@
               frameHeight: fh,
               aspect: aspect,
               aspectNote: aspectNote,
+              sizeExplicit: !!cap.sizeExplicit,
+              inputTexture: inputTexture,
               timeClamped: timeClamped
             };
             for (var i = 0; i < frames.length; i++) {
@@ -1728,13 +1803,13 @@
               out.frameHeight = sheetRes.frameH;
               out.imageDataUrl = sheetRes.imageDataUrl;
               out.message = '已截取 ' + total + ' 帧并合成一张带时间标签的联系表（每格左上角为该帧时间），图片已注入上下文供视觉分析。'
-                + compileNote + modeNote + clampNote;
+                + compileNote + modeNote + clampNote + texNote;
             } else {
               out.sheetError = (sheetRes && sheetRes.error) || '联系表合成失败';
               out.imageDataUrl = frames[0].dataUrl;
               out.message = '已截取 ' + total + ' 帧，但联系表合成失败（' + out.sheetError + '），本次图片是第一个时间点 '
                 + previewTimeLabel(frames[0].actualTime) + ' 的单帧，其余时间点未送达。'
-                + compileNote + modeNote + clampNote;
+                + compileNote + modeNote + clampNote + texNote;
             }
             return { success: true, result: JSON.stringify(out) };
           });
@@ -1742,7 +1817,7 @@
 
         registry.register({
           name: 'getShaderPreview',
-          description: '截取 Shader 面板实时预览区画面。默认截当前帧；传 timesInSeconds（1–6 个秒数 = shader 时间 uTime）可指定时间点：1 个返回该时刻单帧，≥2 个逐点抓帧并合成一张带时间标签的联系表（检查动画连续性/出场层次/形变）。无状态 shader 按 uTime 精确重绘，不影响实时画面；结算器（@solve/@solveHz）shader 从第 0 帧按 30fps 顺序重解到各时间点（单点上限 10 秒，超出钳制）；多帧抓帧在离屏实例上渲染，不改变面板实时预览的时间轴。截图前最多等 3 秒让进行中的编译完成；结果带 compile 字段：ok（编译已完成，图是当前代码的画面）/ pending（3 秒内未编完，图是上一版本代码的画面，首次加载时为占位空帧）/ error（编译失败，图是上一版画面或占位帧）/ unknown（读不到渲染器状态）。返回截图信息（尺寸/编译状态/时间点），图片经 vision hook 自动注入上下文供视觉分析。传 width（64–2560）时按该宽度离屏重绘：结算网格按 shader 声明的 @solveRes（面板实时预览为速度把网格压到画布尺寸，两者结算细节不同）。单次调用超过 10 秒转后台：先回执 accepted 与 taskId，渲染完成后结果写入本会话，图片保存为文件并给出路径（后台结果不自动注入图片，需要查看时用 read_image 读取该路径）。可选参数 purpose 用于向视觉模型说明本次分析需要关注的内容。用于：调整 shader 参数/代码后验证视觉效果、检查动画、排查渲染异常。需视觉模型或视觉代理模型。width/height 是面板预览框像素尺寸（多帧时是联系表尺寸，frameWidth/frameHeight 才是单帧），aspect 为单帧宽高比；预览画幅不等于目标合成比例，判断构图位置按 aspect 换算。',
+          description: '截取 Shader 面板实时预览区画面。默认截当前帧；传 timesInSeconds（1–6 个秒数 = shader 时间 uTime）可指定时间点：1 个返回该时刻单帧，≥2 个逐点抓帧并合成一张带时间标签的联系表（检查动画连续性/出场层次/形变）。无状态 shader 按 uTime 精确重绘，不影响实时画面；结算器（@solve/@solveHz）shader 从第 0 帧按 30fps 顺序重解到各时间点（单点上限 10 秒，超出钳制）；多帧抓帧在离屏实例上渲染，不改变面板实时预览的时间轴。截图前最多等 3 秒让进行中的编译完成；结果带 compile 字段：ok（编译已完成，图是当前代码的画面）/ pending（3 秒内未编完，图是上一版本代码的画面，首次加载时为占位空帧）/ error（编译失败，图是上一版画面或占位帧）/ unknown（读不到渲染器状态）。返回截图信息（尺寸/编译状态/时间点），图片经 vision hook 自动注入上下文供视觉分析。传 width（64–2560）或 height 时离屏重绘，两者同给为精确尺寸；传 aspect（宽/高，如 1.7778 对应 16:9）指定比例，height 与 aspect 互斥；不指定尺寸时沿用面板预览框像素。离屏重绘的结算网格按 shader 声明的 @solveRes（面板实时预览为速度把网格压到画布尺寸，两者结算细节不同）。传 inputTexture:"alpha" 把 iChannel0 换成 alpha 检查图（左 1/3 全透明、中段 alpha 从 0 渐变到 1、右段不透明并在中部挖透明圆孔，RGB 为 8 段色条），依赖 src.a 的写法据此判断是否生效；该模式强制离屏。单次调用超过 10 秒转后台：先回执 accepted 与 taskId，渲染完成后结果写入本会话，图片保存为文件并给出路径（后台结果不自动注入图片，需要查看时用 read_image 读取该路径）。可选参数 purpose 用于向视觉模型说明本次分析需要关注的内容。用于：调整 shader 参数/代码后验证视觉效果、检查动画、排查渲染异常。需视觉模型或视觉代理模型。width/height/aspect 是输出尺寸（多帧时 width/height 是联系表尺寸，frameWidth/frameHeight 才是单帧）；不指定 aspect 时预览画幅不等于目标合成比例，判断构图位置按 aspect 换算。',
           input_schema: {
             type: 'object',
             properties: {
@@ -1757,7 +1832,20 @@
               },
               width: {
                 type: 'number',
-                description: '输出宽度像素（可选，64–2560；按预览画幅等比定高，超出上限钳到 2560）。提供时离屏重绘（结算网格按 shader 声明的 @solveRes），图片更清晰、结算细节更接近 AE 真机；不提供则读面板实时帧。单帧重绘的取值时刻 = 面板预览当前 uTime。'
+                description: '输出宽度像素（可选，64–2560；未给 height/aspect 时按预览画幅等比定高，超出上限钳到 2560）。提供时离屏重绘（结算网格按 shader 声明的 @solveRes），图片更清晰、结算细节更接近 AE 真机；不提供则读面板实时帧。单帧重绘的取值时刻 = 面板预览当前 uTime。'
+              },
+              height: {
+                type: 'number',
+                description: '输出高度像素（可选，64–2560）。与 width 同给为精确尺寸；只给 height 时宽按 aspect（或预览画幅）推算。与 aspect 互斥。'
+              },
+              aspect: {
+                type: 'number',
+                description: '输出宽高比（宽/高，可选，如 1.7778 = 16:9、2.39 = 宽银幕）。宽按 width（或预览宽度）取，高按此比例推算；与 height 互斥。'
+              },
+              inputTexture: {
+                type: 'string',
+                enum: ['default', 'alpha'],
+                description: 'iChannel0 输入图：default=彩色棋盘渐变（默认）；alpha=带 alpha 分区的检查图（左 1/3 全透明、中段 alpha 从 0 渐变到 1、右段不透明并在中部挖透明圆孔），用于验证依赖 src.a 的写法。alpha 模式强制离屏。'
               }
             },
             required: []
@@ -1771,11 +1859,13 @@
                 return Promise.resolve({ success: false, result: JSON.stringify({ status: 'error', message: norm.error }) });
               }
             }
-            var wRes = normalizeOutputWidth(args.width);
-            if (wRes.error) {
-              return Promise.resolve({ success: false, result: JSON.stringify({ status: 'error', message: wRes.error }) });
+            var sizeRes = normalizeOutputSize(args);
+            if (sizeRes.error) {
+              return Promise.resolve({ success: false, result: JSON.stringify({ status: 'error', message: sizeRes.error }) });
             }
-            var width = wRes.width;
+            var width = sizeRes.width, height = sizeRes.height, aspect = sizeRes.aspect;
+            var inputTexture = (args.inputTexture === 'alpha') ? 'alpha' : 'default';
+            var dims = { width: width, height: height, aspect: aspect, inputTexture: inputTexture };
             // 转后台时冻结停止判据：执行侧 ctx 的停止态属"当前这一轮"，下一轮的停止
             // 不应掐掉上一轮遗留的后台抓帧（硬上限仍兜底）。
             var detached = false;
@@ -1789,23 +1879,32 @@
                 return capturePreviewSequence(settle, norm, capturePreviewFramesAt(norm.times));
               });
             };
-            // 离屏渲染器在需要重绘（多帧 / 指定 width）时才建；不可用时多帧回落主实例
-            var off = (norm || width > 0) ? offscreenRenderer() : null;
+            // alpha 输入图只能走离屏实例：主预览实例没有切换入口，回落会静默喂默认棋盘图。
+            // 尺寸类参数允许回落（回执里的 width/height 是实际抓到的尺寸，模型能看出未按请求）。
+            var alphaNeedsOffscreen = (inputTexture === 'alpha');
+            var sizeNeedsOffscreen = (width > 0 || height > 0 || aspect > 0);
+            var offscreenRequiredError = function () {
+              return { success: false, result: JSON.stringify({ status: 'error',
+                message: 'alpha 检查图需要离屏渲染器（面板文件未完整更新），不能回落到面板实时预览。' }) };
+            };
+            // 离屏渲染器在需要重绘（多帧 / 指定尺寸或比例 / alpha 检查图）时才建
+            var off = (norm || sizeNeedsOffscreen || alphaNeedsOffscreen) ? offscreenRenderer() : null;
             var job;
             if (norm && off) {
-              job = Promise.resolve(captureOffscreenFrames(norm.times, width, shouldAbort)).then(function (cap) {
+              job = Promise.resolve(captureOffscreenFrames(norm.times, dims, shouldAbort)).then(function (cap) {
                 if (cap && cap.error) {
-                  // 编译未通过/超时：主实例可能还挂着上一版 program，回落以保持旧行为
-                  if (cap.fallbackable) return legacySequenceJob();
+                  // 编译未通过/超时：主实例可能还挂着上一版 program，回落以保持旧行为；
+                  // alpha 检查图主实例无法满足，不回落。
+                  if (cap.fallbackable) return alphaNeedsOffscreen ? offscreenRequiredError() : legacySequenceJob();
                   return { success: false, result: JSON.stringify({ status: cap.cancelled ? 'stopped' : 'error', message: cap.error }) };
                 }
                 return capturePreviewSequence({ compileState: 'ok' }, norm, cap);
               });
             } else if (norm) {
-              job = legacySequenceJob();
-            } else if (width > 0 && off) {
+              job = alphaNeedsOffscreen ? Promise.resolve(offscreenRequiredError()) : legacySequenceJob();
+            } else if ((sizeNeedsOffscreen || alphaNeedsOffscreen) && off) {
               var t0 = currentPreviewTime();
-              job = Promise.resolve(captureOffscreenFrames([t0], width, shouldAbort)).then(function (cap) {
+              job = Promise.resolve(captureOffscreenFrames([t0], dims, shouldAbort)).then(function (cap) {
                 if (cap && cap.error) {
                   return { success: false, result: JSON.stringify({ status: cap.cancelled ? 'stopped' : 'error', message: cap.error }) };
                 }
@@ -1816,10 +1915,13 @@
                 var f = frames[0];
                 return capturePreviewFrame({ compileState: 'ok' },
                   { dataUrl: f.dataUrl, width: cap.frameWidth, height: cap.frameHeight, offscreen: true,
+                    sizeExplicit: cap.sizeExplicit, inputTexture: cap.inputTexture,
                     time: f.time, actualTime: f.actualTime, frame: f.frame, timeClamped: cap.timeClamped });
               });
-            } else if (width > 0) {
-              return Promise.resolve({ success: false, result: JSON.stringify({ status: 'error', message: '高分辨率抓帧不可用：离屏渲染器未加载（面板文件未完整更新）。' }) });
+            } else if (alphaNeedsOffscreen) {
+              return Promise.resolve(offscreenRequiredError());
+            } else if (sizeNeedsOffscreen) {
+              return Promise.resolve({ success: false, result: JSON.stringify({ status: 'error', message: '高分辨率/指定画幅抓帧不可用：离屏渲染器未加载（面板文件未完整更新）。' }) });
             } else {
               // 截图前等编译 settle：pending 期间 canvas 仍是旧画面/空帧，直接截会给
               // 视觉模型喂错图（详见 waitForPreviewSettle 注释）
@@ -2083,6 +2185,7 @@
   global.AEShaderTools.hashUtf8 = hashUtf8;
   global.AEShaderTools.captureShaderPreview = captureShaderPreview;
   global.AEShaderTools.normalizeOutputWidth = normalizeOutputWidth;
+  global.AEShaderTools.normalizeOutputSize = normalizeOutputSize;
   global.AEShaderTools.SHADER_PREVIEW_MAX_OUTPUT = SHADER_PREVIEW_MAX_OUTPUT;
   // 多时间点参数归一（纯函数，供单测直接覆盖；handler 同一入口）
   global.AEShaderTools.normalizePreviewTimes = normalizePreviewTimes;

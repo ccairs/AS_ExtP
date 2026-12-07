@@ -9,6 +9,9 @@
         // Agent 模式 executeExtendScript 的 LLM 安全审查：默认关闭（开启显著降低执行速度），
         // 用户在模块设置中自行开启。接线见 controller.js executeToolCall。
         agentScriptReview: false,
+        // Script 模式 submit_script 的 LLM 审查：默认开启（每次提交多一次模型调用）。
+        // 只关 LLM 语义审查；AST 门预检（提交期与运行期两处）不受本开关影响。
+        scriptSubmitReview: true,
         // 聊天区本地路径点击确认：true = 先弹确认框（默认），
         // false = 单击直接打开所在目录并选中文件。消费点 = engine/bootstrap.js 的链接委托。
         confirmPathOpen: true,
@@ -349,6 +352,8 @@
         base.maxContextTokens = Math.max(2000, Math.min(1000000, Number(base.maxContextTokens) || 256000));
         base.agentScriptReview = !!base.agentScriptReview;
         base.shaderJsReview = !!base.shaderJsReview;
+        // Script 提交审查：缺省/非法值一律视为开启（只有显式 false 才跳过 LLM 审查）
+        base.scriptSubmitReview = base.scriptSubmitReview !== false;
         // 本地路径点击确认：缺省/非法值一律视为开启（只有显式 false 才是单击直开）
         base.confirmPathOpen = base.confirmPathOpen !== false;
         base.reasoningEffort = ['low', 'medium', 'high', 'xhigh'].indexOf(base.reasoningEffort) >= 0 ? base.reasoningEffort : 'high';

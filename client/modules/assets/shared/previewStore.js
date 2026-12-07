@@ -198,10 +198,26 @@
     var COVER_MAX_WIDTH = MAX_WIDTH;
     // 同时最多 2 个 ffmpeg 在跑：滚动时几十个视频格子一起要封面，不加闸会把 CPU 打满
     var COVER_CONCURRENCY = 2;
+    // 队列上限：滚动中不入队（treeView 侧记账，停止后只补当时仍在视口的），静止时队列
+    // 只装当前视口的任务；上限是兜底——超出时丢最早的任务并记取消（不记失败冷却）。
+    var COVER_QUEUE_MAX = 48;
+    // 失败冷却：抽帧/读图失败后这段时间内不再重试。格子每次重渲染/滚回来都会重新问一次，
+    // 不冷却的话失败条目会一直占着队列（慢盘/文件被占用导致的失败尤其明显）。
+    var FAIL_RETRY_MS = 10 * 1000;
+    // 队列丢弃的哨兵值：与「执行了但失败」区分——丢弃不记冷却（滚回视口应立即重试）
+    var CANCELED = {};
     var _coverQueue = [];
     var _coverActive = 0;
+    // 暂停闸（由素材引用库注入：「正在滚动」）：true 时不启动新任务，任务留在队列里，
+    // 由 resume() 续跑。滚动期间抽帧/缩图与滚动帧争 CPU 是掉帧的直接来源。
+    var _pauseProvider = null;
 
     function _pumpCoverQueue() {
+        if (_pauseProvider) {
+            var paused = false;
+            try { paused = !!_pauseProvider(); } catch (_) { paused = false; }
+            if (paused) return;
+        }
         while (_coverActive < COVER_CONCURRENCY && _coverQueue.length) {
             var job = _coverQueue.shift();
             _coverActive++;
@@ -216,6 +232,10 @@
     function _enqueueCover(task) {
         return new Promise(function (resolve) {
             _coverQueue.push({ task: task, resolve: resolve });
+            // 队列超限丢最旧的任务（哨兵 = 取消，不记冷却；调用方保持图标态，下次进视口再试）
+            while (_coverQueue.length > COVER_QUEUE_MAX) {
+                _coverQueue.shift().resolve(CANCELED);
+            }
             _pumpCoverQueue();
         });
     }
@@ -228,11 +248,22 @@
         var dataDir = opts.dataDir || (global.AEShared && global.AEShared.getDataDir ? global.AEShared.getDataDir().dir : '');
         var lib = String(opts.lib || '');
         var deps = { createImage: opts.createImage, createCanvas: opts.createCanvas };
+        // 暂停闸（可选）：视图侧传入「正在滚动」谓词；为 true 时不启动新任务，
+        // 由返回对象的 resume() 在滚动停止后继续
+        if (typeof opts.shouldPause === 'function') _pauseProvider = opts.shouldPause;
         // 抽帧通道：默认走 Bridge（AEShared.extractVideoFrame），测试可注入
         var _extractFrame = opts.extractFrame || null;
 
         function _dir(id) { return itemDir(dataDir, lib, id); }
         var _coverInflight = {};   // itemId → 在途/已成功的封面 Promise（见 ensureVideoCover）
+        // 失败冷却表（条目 id → 最近失败时刻）：在途表只表示「有请求在跑/已成功」，
+        // 冷却期内的重复询问直接返回 null，不排进队列。取消（队列丢弃）不记冷却。
+        var _retryAt = {};
+        function _cooling(itemId) {
+            var t = _retryAt[itemId];
+            return !!t && (Date.now() - t) < FAIL_RETRY_MS;
+        }
+        function _markFailed(itemId) { _retryAt[itemId] = Date.now(); }
 
         // 抓帧回执 → 待写盘的小图（委托模块级 prepareFrame，共用一份缩图实现）
         function prepareFromFrame(frame) {
@@ -285,26 +316,37 @@
 
         // 视频封面：磁盘命中直接给 URL；没有则排队抽帧。返回 URL 或 null（调用方据此
         // 保持图标态）。同一条目在途只抽一次——格子滚动重渲染会反复问同一批条目。
-        // 失败不留在途表（下次渲染可重试），成功留着（省掉重复 exists 往返）。
+        // 失败不留在途表并记冷却（见 FAIL_RETRY_MS），成功留着（省掉重复 exists 往返）。
         function ensureVideoCover(itemId, videoPath) {
             var dir = _dir(itemId);
             var url = coverUrlFor(dataDir, lib, { id: itemId });
             if (!dir || !url || !videoPath) return Promise.resolve(null);
             if (_coverInflight[itemId]) return _coverInflight[itemId];
             var dst = dir + '/' + PREVIEW_FILE;
+            var canceled = false;
+            var cooled = false;
             var p = Promise.resolve()
                 .then(function () { return _AEFS.exists(dst); })
                 .then(function (has) {
-                    if (has === true) return true;
+                    if (has === true) return true;       // 磁盘命中优先于冷却（缓存可能已由别的入口写入）
+                    if (_cooling(itemId)) { cooled = true; return false; }   // 冷却拒绝不算新的失败
                     var ex = _extractFrame || (global.AEAssetsShared && global.AEAssetsShared.extractVideoFrame);
                     // 通道缺失（老面板/测试桩）→ 无封面，不假装成功
                     if (typeof ex !== 'function') return false;
-                    return _enqueueCover(function () { return ex(videoPath, dst, COVER_MAX_WIDTH); });
+                    return _enqueueCover(function () { return ex(videoPath, dst, COVER_MAX_WIDTH); })
+                        .then(function (v) {
+                            if (v === CANCELED) { canceled = true; return false; }
+                            return v;
+                        });
                 })
                 .then(function (ok) { return ok ? url : null; }, function () { return null; });
             _coverInflight[itemId] = p;
-            p.then(function (u) { if (!u) delete _coverInflight[itemId]; },
-                function () { delete _coverInflight[itemId]; });
+            p.then(function (u) {
+                if (!u) { delete _coverInflight[itemId]; if (!canceled && !cooled) _markFailed(itemId); }
+            }, function () {
+                delete _coverInflight[itemId];
+                if (!canceled && !cooled) _markFailed(itemId);
+            });
             return p;
         }
 
@@ -319,10 +361,13 @@
             if (!dir || !url || !srcPath) return Promise.resolve(null);
             if (_imageCoverInflight[itemId]) return _imageCoverInflight[itemId];
             var dst = dir + '/' + PREVIEW_FILE;
+            var canceled = false;
+            var cooled = false;
             var p = Promise.resolve()
                 .then(function () { return _AEFS.exists(dst); })
                 .then(function (has) {
-                    if (has === true) return true;
+                    if (has === true) return true;       // 磁盘命中优先于冷却
+                    if (_cooling(itemId)) { cooled = true; return false; }   // 冷却拒绝不算新的失败
                     if (!_AEFS || typeof _AEFS.readImageBase64 !== 'function') return false;
                     return _enqueueCover(function () {
                         return Promise.resolve(_AEFS.readImageBase64(srcPath)).then(function (r) {
@@ -331,12 +376,19 @@
                         }).then(function (blob) {
                             return savePrepared({ blob: blob, time: 0 }, itemId);
                         }).then(function (rec) { return !!rec; });
+                    }).then(function (v) {
+                        if (v === CANCELED) { canceled = true; return false; }
+                        return v;
                     });
                 })
                 .then(function (ok) { return ok ? url : null; }, function () { return null; });
             _imageCoverInflight[itemId] = p;
-            p.then(function (u) { if (!u) delete _imageCoverInflight[itemId]; },
-                function () { delete _imageCoverInflight[itemId]; });
+            p.then(function (u) {
+                if (!u) { delete _imageCoverInflight[itemId]; if (!canceled && !cooled) _markFailed(itemId); }
+            }, function () {
+                delete _imageCoverInflight[itemId];
+                if (!canceled && !cooled) _markFailed(itemId);
+            });
             return p;
         }
 
@@ -381,7 +433,9 @@
             ensureVideoCover: ensureVideoCover,
             ensureImageCover: ensureImageCover,
             deleteOne: deleteOne,
-            gc: gc
+            gc: gc,
+            // 滚动停止后恢复被暂停的队列（与 shouldPause 成对；未提供时是空操作）
+            resume: function () { _pumpCoverQueue(); }
         };
     }
 

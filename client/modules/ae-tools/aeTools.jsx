@@ -7277,6 +7277,11 @@ function renderComp(args) {
     function _omMatchesMp4(name) {
         return /h\.?264|mpeg-?4|mpeg4|mp4/i.test(String(name || ""));
     }
+    // 图片/序列类输出模块（PNG/JPEG/TIFF/通用图片序列）。通用的「序列」不认：
+    // 「多机序列」是影片封装模块，.png 落到它上面同样产出影片文件。
+    function _omMatchesImage(name) {
+        return /png|jpe?g|tiff?|image\s*sequence/i.test(String(name || ""));
+    }
     function _pickMp4Template(templates) {
         var want = [/h\.?264.*(匹配渲染设置|match render settings)/i, /h\.?264/i, /mpeg-?4|mp4/i];
         var list = templates || [];
@@ -7288,6 +7293,30 @@ function renderComp(args) {
         return "";
     }
     var outExt = _extOf(outputPath);
+    function _isImageOutExt(ext) {
+        return ext === "png" || ext === "jpg" || ext === "jpeg" || ext === "tif" || ext === "tiff";
+    }
+    // 图片扩展名与输出模块不兼容时的统一回执：只列图片/序列类模板（列出影片模板会引导模型
+    // 传一个同样不兼容的预设），没有就直说。
+    function _imageOmError(omName) {
+        var list = [];
+        try { list = om.templates || []; } catch (_eImgTpl) { list = []; }
+        var usable = [];
+        for (var ui = 0; ui < list.length; ui++) {
+            if (_omMatchesImage(String(list[ui]))) usable.push(String(list[ui]));
+        }
+        _discardNewItem();
+        return {
+            status: "error",
+            message: "输出模块与产物扩展名不兼容（产物 ." + outExt + "，当前输出模块「"
+                + (omName || "未知") + "」不是图片/序列类模块），未开始渲染。"
+                + (usable.length
+                    ? "可用图片/序列类预设：" + usable.join("、") + "。"
+                    : "当前输出模块没有图片/序列类预设。")
+                + "请显式传一个图片/序列类 outputModulePreset，"
+                + "或改用与当前输出模块匹配的扩展名（如 .mp4）。"
+        };
+    }
     if (args.renderPreset) {
         var rt = [], hit = false;
         try { rt = item.templates || []; } catch (e4) { rt = []; }
@@ -7303,6 +7332,9 @@ function renderComp(args) {
         if (!ohit) { _discardNewItem(); return { status: "error", message: "输出模块预设「" + args.outputModulePreset + "」不存在。可用：" + (ot.length ? ot.join("、") : "（无）") }; }
         try { om.applyTemplate(String(args.outputModulePreset)); } catch (e7) { _discardNewItem(); return { status: "error", message: "应用输出模块预设失败: " + e7 }; }
         out.outputModulePreset = String(args.outputModulePreset);
+        var _omNameApplied = "";
+        try { _omNameApplied = String(om.name || ""); } catch (_eOmApplied) { _omNameApplied = ""; }
+        if (_isImageOutExt(outExt) && !_omMatchesImage(_omNameApplied)) return _imageOmError(_omNameApplied);
     } else if (outExt === "mp4" || outExt === "m4v") {
         var _omNameNow = "";
         try { _omNameNow = String(om.name || ""); } catch (_eOmName) { _omNameNow = ""; }
@@ -7329,6 +7361,12 @@ function renderComp(args) {
             out.outputModulePreset = _pickedOm;
             out.outputModulePresetAuto = true;
         }
+    } else if (_isImageOutExt(outExt)) {
+        // 图片扩展名必须落在图片/序列类输出模块上：AE 按输出模块的封装格式写盘，
+        // 改文件名不会改格式（真机：.png 请求沿用默认 H.264 模块 → 产物 .mp4）。
+        var _omNameImg = "";
+        try { _omNameImg = String(om.name || ""); } catch (_eOmNameImg) { _omNameImg = ""; }
+        if (!_omMatchesImage(_omNameImg)) return _imageOmError(_omNameImg);
     }
     // ③.5 预设校验全部通过后才移除同合成的旧队列项（新项保留）。顺序=先建后删：
     //     校验失败时旧项原样保留、新项被撤，项目队列回到调用前状态。
@@ -8661,21 +8699,49 @@ function getDiagnostics(args) {
     try {
         var missingFootage = [];
         var expressionErrors = [];
+        var footageInTemp = [];
+        // 数据目录 temp 前缀：素材落在 temp 时文件还在、missingFootage 恒 0，
+        // 清理后才会变成丢失素材。这组字段把「未来会丢」提前暴露出来。
+        // 路径统一折成 / 分隔再比，避免数据目录与 AE 素材路径的分隔符不一致而漏判。
+        var _dataDir = '';
+        try { _dataDir = String(_authFrame.get().dataDir || ''); } catch (_eDataDir) { _dataDir = ''; }
+        var _tempPrefix = _dataDir
+            ? (String(_dataDir).replace(/\\/g, '/').replace(/\/+$/, '') + '/temp/').toLowerCase()
+            : '';
+        var _normPathLower = function (p) {
+            return String(p || '').replace(/\\/g, '/').toLowerCase();
+        };
 
         for (var i = 1; i <= app.project.numItems; i++) {
             var item = app.project.item(i);
             if (item instanceof FootageItem) {
                 try {
                     var ms = item.mainSource;
+                    var _itemPath = '';
+                    try {
+                        if (ms && ms.file) _itemPath = String(ms.file.fsName || '');
+                        else if (ms && ms.missingFootagePath) _itemPath = String(ms.missingFootagePath || '');
+                    } catch (_eItemPath) {}
+                    var _itemPathIsTemp = !!(_tempPrefix && _itemPath
+                        && _normPathLower(_itemPath).indexOf(_tempPrefix) === 0);
+                    var _missingNow = false;
+                    try { _missingNow = !!item.footageMissing; } catch (_eMissingNow) { _missingNow = false; }
+                    // footageInTemp 只列「文件仍在、会被清理」的素材；已丢失的只在 missingFootage
+                    // 里报（带 pathIsTemp），避免把它报成「当前可用」。
+                    if (_itemPathIsTemp && !_missingNow) {
+                        footageInTemp.push({ footageIndex: i, name: item.name, filePath: _itemPath });
+                    }
                     // 官方 API：AVItem.footageMissing（占位符或源文件丢失均返回 true），
                     // FileSource.missingFootagePath 提供丢失路径；FileSource 无 missingFrame 属性
-                    if (item.footageMissing) {
+                    if (_missingNow) {
                         var fp = '';
                         try {
                             if (ms && ms instanceof FileSource) fp = String(ms.missingFootagePath || (ms.file ? ms.file.fsName : ''));
                             else if (ms && ms instanceof PlaceholderSource && ms.file) fp = String(ms.file.fsName);
                         } catch (_) {}
-                        missingFootage.push({ footageIndex: i, name: item.name, filePath: fp });
+                        var _fpIsTemp = !!(_tempPrefix && fp
+                            && _normPathLower(fp).indexOf(_tempPrefix) === 0);
+                        missingFootage.push({ footageIndex: i, name: item.name, filePath: fp, pathIsTemp: _fpIsTemp });
                     }
                 } catch (_) {}
             }
@@ -8691,6 +8757,9 @@ function getDiagnostics(args) {
             status: "success",
             missingFootage: missingFootage,
             missingFootageCount: missingFootage.length,
+            footageInTemp: footageInTemp,
+            footageInTempCount: footageInTemp.length,
+            tempScanAvailable: !!_tempPrefix,
             expressionErrors: expressionErrors,
             expressionErrorCount: expressionErrors.length
         };
