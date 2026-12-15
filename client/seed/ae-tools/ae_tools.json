@@ -236,7 +236,11 @@
           },
           "includeTextAnimators": {
             "type": "boolean",
-            "description": "layer/selected 用：是否返回文本动画器 textAnimators（动画器属性值 + 范围选择器属性），默认 true；非文本层或没有动画器时为空数组"
+            "description": "layer/selected 用：是否返回文本动画器 textAnimators（动画器属性 + 范围选择器属性），默认 true；非文本层或没有动画器时为空数组。叶子给 value，有键时另给 numKeys，表达式非空时给 expression（超 800 字符截断并带 expressionTruncated/expressionLength）；叶子的关键帧要 includeTextAnimatorAnimation:true"
+          },
+          "includeTextAnimatorAnimation": {
+            "type": "boolean",
+            "description": "layer/selected 用：文本动画器参数的关键帧是否展开，默认 false（只给 numKeys 与非空 expression，能看出「在动」但拿不到键值）。置 true 后动画器属性与范围选择器的直接子属性里每个有键的叶子带 keyframes 与 keyframesTotal/Offset/Limit/HasMore/Truncated（每属性一页：keyframeOffset 标量是默认起点，keyframeOffsets.textAnimator 是整块统一起点，逐参数起点用该参数的 matchName 作键、同时给两者时 matchName 优先；单属性上限同 keyframeLimit）；选择器子组（如 Advanced）不展开。只给 6000B 裁剪后保留的动画器补，字节计入 12KB 关键帧预算与 24000 总预算，被裁时按同口径标记；结果仍超线时兜底会整条丢动画器（值与 keyframes 一起丢），续读用 fields:['textAnimators'] 单层查并用 textAnimatorLimit/keyframeLimit 收窄。与 includeTextAnimators:false 同时用时不返回"
           },
           "includeLayerStyles": {
             "type": "boolean",
@@ -309,11 +313,11 @@
           },
           "keyframeOffset": {
             "type": "integer",
-            "description": "关键帧窗口偏移（0-based，按每个属性各自计；effect 与 layer/selected(scope=timeline) 用），默认 0。layer：每个关键帧属性各自一页（transform 六属性 / 蒙版四属性含 Mask Path / timeRemap / timeMap / Source Text / shapeContents 叶子），这是未点名属性的回退值，逐属性起点用 keyframeOffsets 对象。图层样式叶子属于该块内属性（要 includeLayerStyleAnimation:true 才有键），整块起点用 keyframeOffsets.layerStyle、逐参数用该参数 matchName。"
+            "description": "关键帧窗口偏移（0-based，按每个属性各自计；effect 与 layer/selected(scope=timeline) 用），默认 0。layer：每个关键帧属性各自一页（transform 六属性 / 蒙版四属性含 Mask Path / timeRemap / timeMap / Source Text / shapeContents 叶子），这是未点名属性的回退值，逐属性起点用 keyframeOffsets 对象。图层样式叶子属于该块内属性（要 includeLayerStyleAnimation:true 才有键），整块起点用 keyframeOffsets.layerStyle、逐参数用该参数 matchName；文本动画器参数同办（要 includeTextAnimatorAnimation:true 才有键），整块起点用 keyframeOffsets.textAnimator。"
           },
           "keyframeOffsets": {
             "type": "object",
-            "description": "逐属性关键帧起点（0-based）：{属性键: offset}，layer/selected(scope=timeline) 用。键按输出字段前缀做大小写不敏感匹配（position/scale/rotation/opacity/anchorPoint/audioLevels/timeRemap/sourceText/maskPath/maskOpacity/maskFeather/maskExpansion/shapeContents/layerStyle），也可用该属性的 matchName（精确匹配；图层样式叶子用该参数的 matchName）；未点名的属性回退 keyframeOffset 标量。值须为 number 且 ≥0（负数/字符串/布尔忽略）。"
+            "description": "逐属性关键帧起点（0-based）：{属性键: offset}，layer/selected(scope=timeline) 用。键按输出字段前缀做大小写不敏感匹配（position/scale/rotation/opacity/anchorPoint/audioLevels/timeRemap/sourceText/maskPath/maskOpacity/maskFeather/maskExpansion/shapeContents/layerStyle/textAnimator），也可用该属性的 matchName（精确匹配；图层样式与文本动画器参数用该参数的 matchName）；未点名的属性回退 keyframeOffset 标量。值须为 number 且 ≥0（负数/字符串/布尔忽略）。"
           },
           "keyframeLimit": {
             "type": "integer",

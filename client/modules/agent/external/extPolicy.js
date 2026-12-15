@@ -12,9 +12,9 @@
  *     （与面板内部确认面**分叉**——asset 写非删/shader save/ComfyUI 外部放行，面板行为不变；
  *     MCP 管理双工具与面板 permissions.js 同口径补确认，
  *     仅 mcp_ 前缀的网关投影工具（第三方 MCP 工具）仍外部放行）
- *   - 外接模式激活态：内存态（面板生命周期内持久，重载即失效需重新激活——通道开关语义）
+ *   - 外接模式激活态：持久化到 localStorage（面板重载与 AE 重启后保持）
  *
- * 存储约定：档位与组开关持久化到 localStorage（CEP 面板持久存储）；激活态不持久化。
+ * 存储约定：档位、组开关与激活态持久化到 localStorage（CEP 面板持久存储）。
  * 变更通知：组/per-tool 开关切换后调用方应触发 extBridgeClient.notifyToolsChanged()。
  */
 (function (global) {
@@ -264,24 +264,28 @@
         try { raw = localStorage.getItem(STORAGE_KEY); } catch (_) {}
         var s = {};
         try { s = raw ? JSON.parse(raw) : {}; } catch (_) { s = {}; }
+        if (!s || typeof s !== 'object' || Array.isArray(s)) s = {};
+        function objectOrEmpty(v) {
+            return (v && typeof v === 'object' && !Array.isArray(v)) ? v : {};
+        }
         // 档位归一：conservative ≡ balanced，保留三值兼容配置（行为按两级映射）
         if (['auto', 'balanced', 'conservative'].indexOf(s.tier) < 0) s.tier = 'balanced';
         // 组开关：缺省按组定义默认值
-        s.groups = s.groups || {};
+        s.groups = objectOrEmpty(s.groups);
         var groupIds = Object.keys(TOOL_GROUPS);
         for (var i = 0; i < groupIds.length; i++) {
             var gid = groupIds[i];
             if (typeof s.groups[gid] !== 'boolean') s.groups[gid] = TOOL_GROUPS[gid].defaultOn;
         }
         // 网关 per-server 开关：双默认关（组开后仍需逐 server 显式开启）
-        s.servers = s.servers || {};
+        s.servers = objectOrEmpty(s.servers);
         // per-tool 禁用表：并入本层持久化设置（与该页档位/组/per-server 同一
         // localStorage 键）。只写 toolRegistry._disabledModules（纯内存，无落盘）时，
         // 用户排除的工具重启面板即恢复暴露。
         // 键空间 toolName → true（对外禁用）/ false（用户显式打开；只有默认关的键会写，
         // 见 setToolDisabled）；**缺省 = 跟随 TOOL_DEFAULT_DISABLED**。只认布尔值：其它脏值
         // 一律丢弃（不得当禁用；false 是宽松方向，保留它才记得住「用户要开」）。
-        s.disabledTools = (s.disabledTools && typeof s.disabledTools === 'object') ? s.disabledTools : {};
+        s.disabledTools = objectOrEmpty(s.disabledTools);
         var dtKeys = Object.keys(s.disabledTools);
         for (var t = 0; t < dtKeys.length; t++) {
             if (typeof s.disabledTools[dtKeys[t]] !== 'boolean') delete s.disabledTools[dtKeys[t]];
@@ -294,6 +298,8 @@
         if (['all', 'risky', 'off'].indexOf(s.toastLevel) < 0) {
             s.toastLevel = (s.toast === false) ? 'off' : 'risky';
         }
+        // 激活态：只认布尔 true；缺省、旧数据与其他类型一律按未授权处理
+        s.active = s.active === true;
         return s;
     }
 
@@ -318,14 +324,15 @@
         // 默认关名单（记忆写四件）：UI 据此在设置页点明「默认关」，测试据此断言默认态
         TOOL_DEFAULT_DISABLED: TOOL_DEFAULT_DISABLED,
 
-        // 激活态（内存态：面板重载归零，需在状态卡重新拨开——显式授权语义）。
+        // 激活态持久化到 localStorage：面板重载与 AE 重启后保持。
         // 唯一写入口是状态卡总开关（view.renderStatusCard）；模式切换（含进出外接档）
         // 不读写本状态——授权与档位解耦。
-        _active: false,
-        isActive: function () { return api._active; },
+        isActive: function () { return ensureLoaded().active === true; },
         setActive: function (on) {
-            api._active = !!on;
-            notifyListeners({ kind: 'active', value: api._active });
+            var s = ensureLoaded();
+            s.active = !!on;
+            persist();
+            notifyListeners({ kind: 'active', value: s.active });
         },
 
         getTier: function () { return ensureLoaded().tier; },
@@ -478,6 +485,7 @@
         getSettings: function () {
             var s = ensureLoaded();
             return {
+                active: s.active === true,
                 tier: s.tier,
                 groups: JSON.parse(JSON.stringify(s.groups)),
                 servers: JSON.parse(JSON.stringify(s.servers)),
@@ -486,6 +494,11 @@
             };
         }
     };
+
+    // 兼容读取 `policy._active` 的调用方；授权态的唯一写入口仍是 setActive。
+    Object.defineProperty(api, '_active', {
+        get: function () { return api.isActive(); }
+    });
 
     global.AEExternal = global.AEExternal || {};
     global.AEExternal.policy = api;

@@ -135,7 +135,7 @@
         '',
         '## 读取分层',
         '- 模糊查询用 queryProject：图层条目带 content 摘要（effects/masks/keyframes/text/textAnimators/layerStyles 计数；keyframes 与 anim.keys 同口径——5 个变换属性 + Audio Levels（在 ADBE Audio Group 下）+ Time Remap（AVLayer 且已启用）+ Source Text，蒙版/效果关键帧看 masks/effects 计数；layerStyles 只计已启用样式，未启用样式在 queryDetails 的 layerStyles 里看）。先看 content 的计数判断该层是否带对应内容，带则用 queryDetails 取细节。',
-        '- 细节查询用 queryDetails：target=layer 返回蒙版（路径形态与关键帧、羽化/不透明度/扩展关键帧）、文本（主样式、Source Text 关键帧、Text Animator 与范围选择器）、图层样式（全部样式子组带 enabled，未启用条目默认只给骨架，其参数需 includeDisabledLayerStyleParams:true；参数树递归子组，叶子有 numKeys/expression，关键帧需 includeLayerStyleAnimation:true）与效果清单；蒙版顶点默认只给数量，需要坐标时传 includeMaskVertices:true。',
+        '- 细节查询用 queryDetails：target=layer 返回蒙版（路径形态与关键帧、羽化/不透明度/扩展关键帧）、文本（主样式、Source Text 关键帧、Text Animator 与范围选择器；叶子有 numKeys/expression，参数关键帧需 includeTextAnimatorAnimation:true）、图层样式（全部样式子组带 enabled，未启用条目默认只给骨架，其参数需 includeDisabledLayerStyleParams:true；参数树递归子组，叶子有 numKeys/expression，关键帧需 includeLayerStyleAnimation:true）与效果清单；蒙版顶点默认只给数量，需要坐标时传 includeMaskVertices:true。',
         '- 效果参数树用 target=effect（逐个效果，配 propertyFilter/maxNodes 收窄）；target=layer 只给效果清单（name/matchName/enabled/index）。',
         '',
         '## 自查口径',

@@ -1406,11 +1406,22 @@ function _readMaskShape(shapeProp, includeVertices, kfOffset, kfLimit, vertexLim
 // 逐字样式（getStyleAt）在 AST 门白名单外、不可脚本回读，能读到的就是这层结构 + 值。
 // 窗口：可选 from（0-based）+ count，与 collectKeyframes / _readSourceTextKeyframes
 // 同口径，只构造该页动画器；不传时仍是整份（旧调用行为不变）。
-function _readTextAnimators(tp, from, count) {
+// reader（可选）：叶子属性交给调用方读（value/numKeys/expression/关键帧），
+// currentAnimator 指向正在读的动画器记录，供关键帧按动画器归属回填。
+function _readTextAnimators(tp, from, count, reader) {
     var out = [];
     var an = null;
     try { an = tp.property("ADBE Text Animators"); } catch (_) {}
     if (!an) return out;
+    // 叶子一条：reader 存在时由调用方填值/键数/表达式，缺省只读 value
+    function pushLeaf(list, p) {
+        var prop = { name: "", matchName: "", value: null };
+        try { prop.name = String(p.name || ""); } catch (_) {}
+        try { prop.matchName = String(p.matchName || ""); } catch (_) {}
+        if (reader && typeof reader.readLeaf === "function") reader.readLeaf(prop, p);
+        else { try { prop.value = p.value; } catch (_) {} }
+        list.push(prop);
+    }
     var _startAt = (typeof from === "number" && isFinite(from) && from > 0) ? Math.floor(from) + 1 : 1;
     var _stopAt = 0;
     try { _stopAt = Number(an.numProperties) || 0; } catch (_) { _stopAt = 0; }
@@ -1425,15 +1436,12 @@ function _readTextAnimators(tp, from, count) {
         var rec = { name: "", matchName: "", properties: [], selectors: [] };
         try { rec.name = String(a.name || ""); } catch (_) {}
         try { rec.matchName = String(a.matchName || ""); } catch (_) {}
+        if (reader) reader.currentAnimator = rec;
         try {
             var ap = a.property("ADBE Text Animator Properties");
             for (var j = 1; j <= ap.numProperties; j++) {
                 var p = ap.property(j);
-                var prop = { name: "", matchName: "", value: null };
-                try { prop.name = String(p.name || ""); } catch (_) {}
-                try { prop.matchName = String(p.matchName || ""); } catch (_) {}
-                try { prop.value = p.value; } catch (_) {}
-                rec.properties.push(prop);
+                pushLeaf(rec.properties, p);
             }
         } catch (_) {}
         try {
@@ -1445,18 +1453,13 @@ function _readTextAnimators(tp, from, count) {
                 try { srec.matchName = String(sel.matchName || ""); } catch (_) {}
                 try {
                     for (var m = 1; m <= sel.numProperties; m++) {
-                        var sp = sel.property(m);
-                        var spm = "";
-                        try { spm = String(sp.matchName || ""); } catch (_) {}
-                        var spRec = { name: "", matchName: spm, value: null };
-                        try { spRec.name = String(sp.name || ""); } catch (_) {}
-                        try { spRec.value = sp.value; } catch (_) {}
-                        srec.properties.push(spRec);
+                        pushLeaf(srec.properties, sel.property(m));
                     }
                 } catch (_) {}
                 rec.selectors.push(srec);
             }
         } catch (_) {}
+        if (reader) reader.currentAnimator = null;
         out.push(rec);
     }
     return out;
@@ -1581,6 +1584,8 @@ function _getSingleLayerDetail(layer, comp, opts) {
     opts = opts || {};
     var includeMaskVertices = opts.includeMaskVertices === true;
     var includeTextAnimators = opts.includeTextAnimators !== false;
+    // 文本动画器参数的关键帧：opt-in（默认只给 numKeys 与非空 expression，能看出「在动」但拿不到键值）
+    var includeTextAnimatorAnimation = opts.includeTextAnimatorAnimation === true;
     var includeLayerStyles = opts.includeLayerStyles !== false;
     // 形状内容树开关：默认给骨架；shapeNodeLimit 默认 200、上限 2000。
     var includeShapeContents = opts.includeShapeContents !== false;
@@ -1609,8 +1614,8 @@ function _getSingleLayerDetail(layer, comp, opts) {
     //      matchName），逐个属性取 offset；未点名的属性仍用 keyframeOffset 标量。逐属性预算
     //      收缩时 position 30 条/scale 21 条可以各自续页，不会整套窗口一起丢或重读；
     //   ③ 所有 layer 路径的关键帧数组（transform 六属性 / 蒙版四属性含 Mask Path / timeRemap /
-    //      timeMap / Source Text / shapeContents 叶子）统一走 _kfTrim 计费，除原数组外给
-    //      Total/Offset/Limit/HasMore/Truncated（0 条时另给 Dropped）；
+    //      timeMap / Source Text / shapeContents 叶子 / 图层样式与文本动画器叶子）统一走 _kfTrim
+    //      计费，除原数组外给 Total/Offset/Limit/HasMore/Truncated（0 条时另给 Dropped）；
     //   ④ 响应级关键帧字节预算 LAYER_KEYFRAME_BYTE_BUDGET=12000（按 JSON.stringify(keyframes)
     //      .length 累计，同一响应内多层共用一份预算）：剩余额度装不下下一条就停（可为 0 条），
     //      置该属性 Truncated/Dropped 与层级 keyframesBudgetExhausted，保证关键帧总字节 ≤12KB。
@@ -1642,9 +1647,10 @@ function _getSingleLayerDetail(layer, comp, opts) {
     // timeRemap/sourceText/maskPath/maskOpacity/maskFeather/maskExpansion/shapeContents/layerStyle），
     // 其次按属性 matchName 精确匹配；两者都不命中的键（如 positionKeyframes 这种带后缀写法）
     // 收集到结果级 keyframeOffsetsIgnored，不静默忽略。值须为 number 且 ≥0，否则忽略（回退标量）。
+    // textAnimator 是文本动画器参数的整块起点（includeTextAnimatorAnimation 打开时才有键）。
     var _KF_OFFSET_PREFIXES = ["position", "scale", "rotation", "opacity", "anchorPoint",
         "audioLevels", "timeRemap", "sourceText", "maskPath", "maskOpacity", "maskFeather",
-        "maskExpansion", "shapeContents", "layerStyle"];
+        "maskExpansion", "shapeContents", "layerStyle", "textAnimator"];
     function _kfPrefixKey(key) {
         var lk = String(key).toLowerCase();
         for (var pi = 0; pi < _KF_OFFSET_PREFIXES.length; pi++) {
@@ -3006,6 +3012,10 @@ function _getSingleLayerDetail(layer, comp, opts) {
     }
     // 文本动画器（逐字/逐词偏移、范围选择器）；includeTextAnimators:false 可关。
     // 非文本层也回空数组（字段恒在，调用方不必判 undefined）。
+    // 叶子恒给 value，有键时给 numKeys，表达式非空时给 expression（超 800 截断并给
+    // expressionTruncated/expressionLength）；includeTextAnimatorAnimation:true 才走 _kfApply
+    // 出 keyframes（窗口 keyframeOffset/keyframeLimit，整块起点 keyframeOffsets.textAnimator，
+    // 逐参数起点用该参数 matchName），且只给本页裁剪后保留的动画器补。
     // 三层上限：① 条数窗口 textAnimatorOffset/textAnimatorLimit（默认 0/20、上限 100，_parsePaging 口径）；
     // ② 本层动画器 JSON 字节预算 TEXT_ANIMATOR_BYTE_BUDGET=6000（从尾部裁）；单条动画器自身
     //    超过 6000B 时（AE 动画器属性组约 95 条属性，单条 JSON 约 7KB+）按本次响应剩余额度判定：
@@ -3017,6 +3027,32 @@ function _getSingleLayerDetail(layer, comp, opts) {
     if (includeTextAnimators && _wantField("textAnimators")) {
         var _taPaging = _parsePaging({ offset: opts.textAnimatorOffset, limit: opts.textAnimatorLimit }, 20, 100);
         var _taTotal = 0;
+        // 动画器归属：关键帧延后到 6000B 裁剪后只给保留的动画器补，不替被裁条目付 12KB 预算
+        var _taAnim = includeTextAnimatorAnimation;
+        var _taReader = {
+            currentAnimator: null,
+            leafPairs: [],
+            readLeaf: function (rec, prop) {
+                try { rec.value = prop.value; } catch (_) { rec.value = null; }
+                var nk = 0;
+                try { nk = Number(prop.numKeys) || 0; } catch (_) { nk = 0; }
+                if (nk > 0) {
+                    rec.numKeys = nk;
+                    if (_taAnim) _taReader.leafPairs.push({ rec: rec, prop: prop, owner: _taReader.currentAnimator });
+                }
+                var expr = "";
+                try { expr = (prop.expression === undefined || prop.expression === null) ? "" : String(prop.expression); }
+                catch (_) { expr = ""; }
+                if (!expr) return;
+                if (expr.length > EXPR_SHOW_LIMIT) {
+                    rec.expression = expr.substring(0, EXPR_SHOW_LIMIT);
+                    rec.expressionTruncated = true;
+                    rec.expressionLength = expr.length;
+                } else {
+                    rec.expression = expr;
+                }
+            }
+        };
         var _taOff = _taPaging.offset;
         var _taRaw = [];
         try {
@@ -3029,7 +3065,7 @@ function _getSingleLayerDetail(layer, comp, opts) {
                     try { _taTotal = Number(_taGroup.numProperties) || 0; } catch (_) { _taTotal = 0; }
                     if (_taOff > _taTotal) _taOff = _taTotal;
                     // 只构造该页（不整份构造后再裁，省宿主调用）
-                    if (_taOff < _taTotal) _taRaw = _readTextAnimators(_taTp, _taOff, _taPaging.limit);
+                    if (_taOff < _taTotal) _taRaw = _readTextAnimators(_taTp, _taOff, _taPaging.limit, _taReader);
                 }
             }
         } catch (_) {}
@@ -3087,6 +3123,36 @@ function _getSingleLayerDetail(layer, comp, opts) {
         }
         // 动画器字节计入响应级总预算；空数组（非文本层/无动画器）不计费。
         if (_taTotal > 0) _respCharge(_taBytes);
+        // 关键帧延后补（与图层样式同一口径）：只给本页真正保留的动画器补；被 6000B 裁掉的
+        // 条目不再占 12KB 关键帧预算。起点 keyframeOffsets.textAnimator 是整块起点，逐参数
+        // 起点用该参数的 matchName（_kfOffsetFor 先查前缀键、再查 matchName）。
+        if (_taAnim && _taReader.leafPairs.length > 0) {
+            for (var _tap = 0; _tap < _taReader.leafPairs.length; _tap++) {
+                var _taPair = _taReader.leafPairs[_tap];
+                var _taPairKept = false;
+                for (var _tak = 0; _tak < _taKept.length; _tak++) {
+                    if (_taKept[_tak] === _taPair.owner) { _taPairKept = true; break; }
+                }
+                if (!_taPairKept) continue;
+                // 起点：该参数 matchName 显式给了 keyframeOffsets 就用它（更具体，优先），否则
+                // 整块 "textAnimator" 起点；matchName 命中的键记入已消费表，避免回显成未知键。
+                var _taPrefix = "textAnimator";
+                try {
+                    var _taMn = String(_taPair.prop.matchName || "");
+                    if (_taMn && _kfOffsets && typeof _kfOffsets[_taMn] === "number") {
+                        _taPrefix = _taMn;
+                        _kfUsedMatchNames[_taMn] = true;
+                    }
+                } catch (_) { _taPrefix = "textAnimator"; }
+                _kfApply(_taPair.rec, "keyframes", _taPair.prop, _taPrefix);
+            }
+            // 关键帧元数据（keyframesTotal/Offset/…）不在 _kfTrim 的计费里（它只算数组 JSON），
+            // 这里补一次响应级计费：扣掉已计费的条目字节与单独计费的 keyframes 数组。
+            var _taAfter = 0;
+            try { _taAfter = JSON.stringify(_taKept).length; } catch (_) { _taAfter = 0; }
+            var _taMetaBytes = _taAfter - _taBytes - _sumExemptBytes(_taKept, 0);
+            if (_taMetaBytes > 0) _respCharge(_taMetaBytes);
+        }
     }
     // 图层样式：列全部样式子组（未启用也返回，带 enabled），外加全局光（混合选项组的角度/高度）；
     // includeLayerStyles:false 可关。参数树递归展开子组（子组最多展开 2 层，第 3 层起只留骨架并带
@@ -3481,6 +3547,8 @@ function getLayerInfo(args) {
         var detailOpts = {
             includeMaskVertices: args.includeMaskVertices === true,
             includeTextAnimators: args.includeTextAnimators !== false,
+            // 文本动画器参数的关键帧：opt-in（默认只给 numKeys 与非空表达式）
+            includeTextAnimatorAnimation: args.includeTextAnimatorAnimation === true,
             includeLayerStyles: args.includeLayerStyles !== false,
             // 未启用样式的参数：opt-in（默认只给 enabled/index 骨架，置 paramsUnread）
             includeDisabledLayerStyleParams: args.includeDisabledLayerStyleParams === true,
@@ -9048,6 +9116,7 @@ function getSelectedDetails(args) {
                 var layerArgs = { compIndex: _selDetailCompIndex, layerIndex: _selLayerIndex };
                 if (args.includeMaskVertices !== undefined) layerArgs.includeMaskVertices = args.includeMaskVertices;
                 if (args.includeTextAnimators !== undefined) layerArgs.includeTextAnimators = args.includeTextAnimators;
+                if (args.includeTextAnimatorAnimation !== undefined) layerArgs.includeTextAnimatorAnimation = args.includeTextAnimatorAnimation;
                 if (args.includeLayerStyles !== undefined) layerArgs.includeLayerStyles = args.includeLayerStyles;
                 if (args.includeDisabledLayerStyleParams !== undefined) layerArgs.includeDisabledLayerStyleParams = args.includeDisabledLayerStyleParams;
                 if (args.includeLayerStyleAnimation !== undefined) layerArgs.includeLayerStyleAnimation = args.includeLayerStyleAnimation;
