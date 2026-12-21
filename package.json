@@ -25,7 +25,7 @@
   },
   "dependencies": {
     "@wwek/xlsx": "^0.20.3",
-    "mammoth": "^1.12.1",
+    "mammoth": "^1.12.3",
     "unpdf": "^1.8.0"
   },
   "devDependencies": {
