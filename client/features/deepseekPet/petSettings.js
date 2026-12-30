@@ -28,6 +28,11 @@
     // 写盘防抖句柄：对齐 petHistory._scheduleWrite 模式，并发 updateSettings
     // 静默 500ms 后取最新 _settings 快照写一次盘，避免异步链乱序（旧快照后写覆盖新值）
     var _saveDebounceTimer = null;
+    var _writeInFlight = 0;
+    var _revision = 0;
+    var _savedRevision = 0;
+    var _original;
+    var _writeChain = Promise.resolve();
     // 三态读取的「读失败态」——readFileResult/复核判定为通道故障（拿不到，
     // 而非文件不存在）时置位，此后拒绝一切覆盖写（见 _persist），防内存默认态把读不出
     // 的原文件整包覆盖。用户提示走既有 AEToast 通道一次（不新增 UI 组件）
@@ -39,6 +44,8 @@
 
     function createSettings() {
         var _loadPromise = null;
+        var _retryPromise = null;
+        var _editedKeys = new Set();
         // 默认值快照：读盘完成后用于识别"加载期间被 updateSettings 修改过的字段"
         var _defaultsSnapshot = null;
 
@@ -47,8 +54,9 @@
             _loadSettled = false;
             _loadPromise = _loadFromDisk().then(function () {
                 _loadSettled = true;
-            }, function () {
+            }, function (e) {
                 _loadSettled = true;
+                _markReadFailed((e && e.message) || String(e));
             });
             return _loadPromise;
         }
@@ -70,78 +78,40 @@
             return dir.replace(/\\/g, '/') + '/' + SETTINGS_FILE;
         }
 
-        // ── 原子写助手（对齐素材库 folderStoreMixin.js 的
-        // atomicWriteJson  定稿形态 + providerRegistry.js）──
-        // 先写 <file>.tmp 再 rename 到正式名，写盘瞬间崩溃不再留下半截 JSON——
-        // 原直写覆盖若被崩溃打断，下次启动 parse 失败即触发「静默重置」清空设置。
-        // rename 失败（Bridge 下线走 ExtendScript 回退时 File.rename 不能覆盖既有目标）
-        // 时绝不先删正式文件：旧文件挪 .recovery-<时间戳> 旁路，rename 成功才删旁路；
-        // 仍失败则新旧两份内容都留在盘上（tmp 改名 .recovery- 留存，失败时绝不清 tmp）。
-        // renameFile 不可用（降级环境/仅 mock writeFile 的旧测试）时回退直写。
-        function _atomicWriteFile(filePath, content) {
-            if (typeof AEFS.renameFile !== 'function') return AEFS.writeFile(filePath, content);
-            var tmpPath = filePath + '.tmp';
-            // 重试一旦启动，tmp 就可能成为新内容唯一副本——此后兜底不得再清理 tmp
-            var _inRetry = false;
-            var _recoverySeq = 0;
-            function _nextRecoveryPath() {
-                _recoverySeq = (_recoverySeq + 1) % 1000000000;
-                return filePath + '.recovery-' + Date.now() + '-' + _recoverySeq;
+        // 写入回执和立即回读都失败时，下一次提交前只接受原文或上次实际送出的内容。
+        var _unconfirmed = Object.create(null);
+        function _prepareWrite(filePath, content, original, observed) {
+            var last = _unconfirmed[filePath];
+            if (last) {
+                if (observed === last.content) original = last.content;
+                else if (observed === last.original) original = last.original;
+                else return null;
             }
-            function _cleanupTmp() {
-                try { if (AEFS.deleteFile) AEFS.deleteFile(tmpPath).catch(function () {}); } catch (_) {}
-            }
-            // rename 失败兜底：tmp 是新内容唯一副本，绝不清理——改名 .recovery- 留存；
-            // 挪到旁路的旧正式文件尽力放回原位（放回失败则旧内容留在旁路名下）
-            function _preserveBothCopies(asidePath, movedOk) {
-                var keepPath = _nextRecoveryPath();
-                var park = AEFS.renameFile(tmpPath, keepPath).catch(function () {});
-                var restore = movedOk ? AEFS.renameFile(asidePath, filePath).catch(function () {}) : null;
-                return Promise.all([park, restore || Promise.resolve()]).then(function () { return false; });
-            }
-            return AEFS.writeFile(tmpPath, content).then(function (writeOk) {
-                if (!writeOk) return false;
-                return AEFS.renameFile(tmpPath, filePath).then(function (renameOk) {
-                    if (renameOk) return true;
-                    // rename 失败先复核 tmp 仍在——并发写交错时 tmp 缺失则放弃本次写入，
-                    // 绝不删正式文件（否则毁掉并发者刚落位的好数据）
-                    var recheck = (typeof AEFS.exists === 'function')
-                        ? AEFS.exists(tmpPath) : Promise.resolve(true);
-                    return recheck.then(function (tmpAlive) {
-                        if (!tmpAlive) return false;
-                        // 旧正式文件先挪 .recovery-<时间戳> 旁路（而非直接删除），
-                        // rename 成功后才删旁路旧文件；仍失败则两份内容都留在盘上
-                        var asidePath = _nextRecoveryPath();
-                        _inRetry = true;
-                        var moveAside = AEFS.renameFile(filePath, asidePath).then(function (ok) { return ok; },
-                            function () { return false; });
-                        return moveAside.then(function (movedOk) {
-                            return AEFS.renameFile(tmpPath, filePath).then(function (retryOk) {
-                                if (!retryOk) return _preserveBothCopies(asidePath, movedOk);
-                                if (movedOk && AEFS.deleteFile) {
-                                    try { AEFS.deleteFile(asidePath).catch(function () {}); } catch (_) {}
-                                }
-                                return true;
-                            }, function () {
-                                return _preserveBothCopies(asidePath, movedOk);
-                            });
-                        });
-                    });
-                });
-            }).catch(function () {
-                if (!_inRetry) _cleanupTmp();   // 重试阶段 tmp 是唯一副本，绝不清理
-                return false;
-            });
+            _unconfirmed[filePath] = { original: original, content: content };
+            return original === null ? { exclusive: true } : { atomic: true, expectedContent: original };
         }
 
-        // ── 损坏文件备份助手（对齐 providerRegistry.js 的 _backupCorruptProvidersFile 模式）──
-        // parse 失败先把损坏原件改名备份（<file>.corrupt-<时间戳>）再重置——否则随后的
-        // 防抖重写把默认设置覆盖回原路径，损坏原件不可恢复。备份失败仅告警不中断重置
-        // （renameFile 不可用的降级环境跳过备份）。
-        function _backupCorruptFile(filePath) {
-            if (typeof AEFS.renameFile !== 'function') return Promise.resolve(false);
-            var corruptBakPath = filePath + '.corrupt-' + Date.now();
-            return AEFS.renameFile(filePath, corruptBakPath).then(function () {
+        async function _atomicWriteFile(filePath, content, original) {
+            try {
+                var prior = _unconfirmed[filePath] && AEFS.readFileResult && await AEFS.readFileResult(filePath);
+                var observed = prior && prior.ok ? prior.data : prior && prior.error && prior.error.code === 'NOT_FOUND' ? null : undefined;
+                var options = _prepareWrite(filePath, content, original, observed);
+                if (!options) return false;
+                if (await AEFS.writeFile(filePath, content, options) !== true) {
+                    if (original === content || !AEFS.readFileResult) return false;
+                    var read = await AEFS.readFileResult(filePath);
+                    if (!read || !read.ok || read.data !== content) return false;
+                }
+                delete _unconfirmed[filePath];
+                return true;
+            } catch (_) { return false; }
+        }
+
+        function _backupCorruptFile(filePath, raw) {
+            var corruptBakPath = filePath + '.corrupt-' + Date.now() + '-' + Math.random().toString(36).slice(2);
+            var backup = AEFS.writeFile(corruptBakPath, raw, { exclusive: true });
+            return backup.then(function (ok) {
+                if (!ok) return false;
                 console.warn('[petSettings] 损坏文件已备份到: ' + corruptBakPath);
                 return true;
             }).catch(function (e) {
@@ -205,13 +175,14 @@
         function _applyLoadedContent(content, p) {
             try {
                 var data = JSON.parse(content);
+                if (!data || typeof data !== 'object' || Array.isArray(data)) throw new Error('Invalid pet settings');
                 // 加载期间可能有 updateSettings：先按默认值快照识别运行时已修改的字段，
                 // 磁盘数据应用后再叠加运行时修改，避免磁盘旧值回滚用户的最新设置
                 // （若 data 直接覆盖 _settings，与"保留运行时修改"的意图正好相反）
                 var runtime = {};
                 if (_defaultsSnapshot) {
                     Object.keys(_settings).forEach(function (k) {
-                        if (_settings[k] !== _defaultsSnapshot[k]) runtime[k] = _settings[k];
+                        if (_editedKeys.has(k) || _settings[k] !== _defaultsSnapshot[k]) runtime[k] = _settings[k];
                     });
                 }
                 var migrationDoneOnDisk = data.chatModelMigrationDone === true;
@@ -229,14 +200,17 @@
                     _settings.chatModelMigrationDone = true;
                     _scheduleSave();
                 }
+                return true;
             } catch (e) {
+                if (_readFailed) return false;
                 // JSON 损坏不得静默吞掉（对齐 petHistory/petMemory 的处理）：
                 // 否则用户持久化的桌宠设置（名字/尺寸/区域/间隔等）每次启动
                 // 静默重置为默认值且无任何反馈；告警 + 安排重写修复损坏文件
                 console.warn('[petSettings] settings.json parse failed, resetting: ' + e);
                 // 重写前先把损坏原件改名备份（settings.json.corrupt-<时间戳>），
                 // 否则默认设置覆盖回原路径后原件不可恢复；备份 settle 后再安排重写
-                _backupCorruptFile(p).then(function () {
+                return _backupCorruptFile(p, content).then(function (ok) {
+                    if (!ok) return _markReadFailed('损坏文件备份失败');
                     _scheduleSave();
                 });
             }
@@ -253,29 +227,29 @@
                     _markReadFailed(res.message);
                     return;
                 }
-                if (res.status === 'ok' && res.content) {
-                    _applyLoadedContent(res.content, p);
-                }
+                _original = res.status === 'notfound' ? null : res.content;
+                var loaded = res.status === 'ok' && _applyLoadedContent(res.content, p);
                 // 本次启动即视为"迁移闸已放行"——内存标记置位后，后续任何
                 // updateSettings 的落盘都会带上 true。否则全新安装（无 settings.json）
                 // 的用户显式选回 deepseek/deepseek-v4-pro 时，首次保存会把标记 false
                 // 写盘，下次启动又被当成旧默认值清掉。
                 _settings.chatModelMigrationDone = true;
+                return loaded;
             });
         }
 
-        // 同步原子写（仅面板卸载 flush 用）：writeFileSync(tmp) → renameFileSync 落位。
-        // rename 失败尽力直写正式名（牺牲原子性保数据）；同步原语缺失（旧 mock/降级
-        // AEFS）或直写也失败返回 false，由调用方回落异步链
         function _syncAtomicWrite(filePath, dir, content) {
             if (typeof AEFS.writeFileSync !== 'function') return false;
             try { if (typeof AEFS.mkdirSync === 'function') AEFS.mkdirSync(dir); } catch (_) {}
-            var tmpPath = filePath + '.tmp';
-            if (typeof AEFS.renameFileSync === 'function') {
-                if (AEFS.writeFileSync(tmpPath, content) && AEFS.renameFileSync(tmpPath, filePath)) return true;
-                return !!AEFS.writeFileSync(filePath, content);
-            }
-            return !!AEFS.writeFileSync(filePath, content);
+            try {
+                var observed = _unconfirmed[filePath] && AEFS.readFileSync && AEFS.readFileSync(filePath, { quietNotFound: true });
+                var options = _prepareWrite(filePath, content, _original, observed);
+                if (!options) return false;
+                if (AEFS.writeFileSync(filePath, content, options) !== true &&
+                    (_original === content || !AEFS.readFileSync || AEFS.readFileSync(filePath, { quietNotFound: true }) !== content)) return false;
+                delete _unconfirmed[filePath];
+                return true;
+            } catch (_) { return false; }
         }
 
         // 写盘快照：初始读盘未落定或 _readFailed 时拒绝覆盖写。返回 null 表示本次不可写
@@ -299,16 +273,17 @@
                 console.warn('[petSettings] JSON.stringify failed: ' + e);
                 return null;
             }
-            return { path: p, dataStr: dataStr };
+            return { path: p, dataStr: dataStr, revision: _revision };
         }
 
-        // 同步原子写（面板卸载 flush 用）：走 AEFS 同步通道——Bridge 同步 XHR /
-        // cep.fs 原生同步调用，beforeunload 内可完成
         function _persistSync() {
             var snap = _snapshotForWrite();
             if (!snap) return false;
             var dir = snap.path.substring(0, snap.path.lastIndexOf('/'));
-            return _syncAtomicWrite(snap.path, dir, snap.dataStr);
+            if (_writeInFlight || !_syncAtomicWrite(snap.path, dir, snap.dataStr)) return false;
+            _original = snap.dataStr;
+            _savedRevision = snap.revision;
+            return true;
         }
 
         // 异步原子写：resolve 本次写盘结果（true=已落盘，false=拒绝写/写失败），
@@ -317,29 +292,30 @@
             var snap = _snapshotForWrite();
             if (!snap) return Promise.resolve(false);
             var dir = snap.path.substring(0, snap.path.lastIndexOf('/'));
-            // 改走 .tmp→rename 原子写，写盘瞬间崩溃不再留半截 JSON；
-            // 加 .catch 防止 mkdir/writeFile reject 时 unhandledrejection
-            return AEFS.mkdir(dir).then(function () {
-                return _atomicWriteFile(snap.path, snap.dataStr);
-            }).then(function (ok) {
-                return !!ok;
-            }, function (e) {
+            _writeInFlight++;
+            _writeChain = _writeChain.then(async function () {
+                if (snap.revision <= _savedRevision) return true;
+                await AEFS.mkdir(dir);
+                if (!await _atomicWriteFile(snap.path, snap.dataStr, _original)) return false;
+                _original = snap.dataStr;
+                _savedRevision = snap.revision;
+                return true;
+            }).catch(function (e) {
                 console.warn('[petSettings] save to disk failed: ' + e);
                 return false;
-            });
+            }).finally(function () { _writeInFlight--; });
+            return _writeChain;
         }
 
-        // 写盘唯一出口（保留 sync 参数语义）：sync=true 优先同步原子写并返回结果，
-        // 同步通道不可用/写失败时回落异步链（卸载窗口内能否完成取决于异步通道）；
-        // sync=false 起异步链后恒返回 false（异步结果由 _persistAsync 的消费方判定）
-        function _persist(sync) {
+        function _persist(sync, opts) {
+            if (_loadSettled && !_readFailed && _revision === _savedRevision) return true;
             if (!sync) {
                 _persistAsync();
                 return false;
             }
             if (_persistSync()) return true;
             // 初始读盘未落定 / 读失败态两处都会拒写：同步已告警过，不再起异步链避免重复告警
-            if (!_readFailed && _loadSettled) _persistAsync();
+            if (!_readFailed && _loadSettled && !(opts && opts.migration)) _persistAsync();
             return false;
         }
 
@@ -357,11 +333,22 @@
                     console.warn('[petSettings] 写前重读仍失败，继续拒绝覆盖写: ' + (res.message || ''));
                     return false;
                 }
-                if (res.status === 'ok' && res.content) _applyLoadedContent(res.content, p);
+                if (res.status === 'ok' && (!res.content || !_applyLoadedContent(res.content, p))) return false;
+                _original = res.status === 'notfound' ? null : res.content;
+                _settings.chatModelMigrationDone = true;
                 _readFailed = false;
                 _readFailNotified = false;
                 return true;
             }, function () { return false; });
+        }
+
+        // 迁移与显隐切换共用同一次重读，避免迟到的旧设置覆盖新值。
+        function _recoverRead() {
+            if (!_readFailed) return Promise.resolve(true);
+            if (!_retryPromise) {
+                _retryPromise = _retryReadBeforeWrite().finally(function () { _retryPromise = null; });
+            }
+            return _retryPromise;
         }
 
         // 明确意图立即落盘（关闭/开启桌宠）：取消防抖窗口、写盘当场开始——状态决定下次
@@ -376,8 +363,7 @@
         function persistNow(patch) {
             var ready = _loadSettled ? Promise.resolve() : whenReady();
             return ready.then(function () {
-                var gate = _readFailed ? _retryReadBeforeWrite() : Promise.resolve(true);
-                return gate.then(function (ok) {
+                return _recoverRead().then(function (ok) {
                     if (patch) updateSettings(patch);
                     if (_saveDebounceTimer) { clearTimeout(_saveDebounceTimer); _saveDebounceTimer = null; }
                     if (!ok) return false;
@@ -389,6 +375,7 @@
         // 防抖写盘：连续 updateSettings 只在静默 500ms 后落盘一次，
         // 写盘执行时同步读取 _settings 即最新快照，天然避免旧快照乱序后写
         function _scheduleSave() {
+            _revision++;
             if (_saveDebounceTimer) clearTimeout(_saveDebounceTimer);
             _saveDebounceTimer = setTimeout(function () {
                 _saveDebounceTimer = null;
@@ -403,14 +390,17 @@
         // 边界：同步通道不可用时回落异步写，能否在卸载窗口内完成取决于异步通道；
         // 若防抖已触发、异步写仍在途，同步写可能与其迟到完成乱序（卸载窗口极窄，
         // 模块无写链，重排风险与既有并发写同级）
-        function flush() {
+        function flush(opts) {
             if (_saveDebounceTimer) { clearTimeout(_saveDebounceTimer); _saveDebounceTimer = null; }
-            return _persist(true);
+            return _persist(true, opts);
         }
 
         function getSettings() { return _settings; }
 
         function updateSettings(patch) {
+            if (_readFailed || !_loadSettled) {
+                Object.keys(patch || {}).forEach(function (key) { _editedKeys.add(key); });
+            }
             _settings = Object.assign({}, _settings, patch);
             _scheduleSave();
         }
@@ -992,6 +982,8 @@
         return {
             init: init,
             whenReady: whenReady,
+            recoverForMigration: _recoverRead,
+            getMigrationRevision: function () { return !_loadSettled || _readFailed || _writeInFlight ? null : _revision; },
             getSettings: getSettings,
             updateSettings: updateSettings,
             // 启动闸门用的同步判定（true/false/null）

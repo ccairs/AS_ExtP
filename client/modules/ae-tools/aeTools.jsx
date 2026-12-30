@@ -1236,19 +1236,17 @@ function _getLayerAnimSummary(layer) {
     };
     var fps = 0;
     try { fps = Number(layer.containingComp.frameRate) || 0; } catch (_) { fps = 0; }
-    var startTime = 0;
-    try { startTime = Number(layer.startTime) || 0; } catch (_) { startTime = 0; }
     var stretch = 100;
     try { stretch = Number(layer.stretch); } catch (_) { stretch = 100; }
     if (isNaN(stretch)) stretch = 100;
-    // stretch≠100：层时间与合成时间非线性，关键帧没有统一的合成帧换算——不猜，只标记并省略 spanFrames
+    // stretch≠100 的层只统计关键帧数量，不给跨度。
     var nonLinear = (stretch !== 100);
     if (nonLinear) anim.spanNonLinear = true;
     var firstFrame = null;
     var lastFrame = null;
     var propCount = 0;
     // 一个属性：读 numKeys / expression。有键或表达式才进 props；tracks 只数有键的属性。
-    // 关键帧时间换算成合成帧（round((startTime + keyTime) × 合成帧率)），只用于首末跨度。
+    // keyTime 已是合成秒，首末帧按所属合成帧率取整。
     function _animPropStat(prop, label) {
         if (!prop) return false;
         var n = 0;
@@ -1271,7 +1269,7 @@ function _getLayerAnimSummary(layer) {
                 for (var ki = 1; ki <= n; ki++) {
                     var kt = 0;
                     try { kt = Number(prop.keyTime(ki)); } catch (_) { continue; }
-                    var f = Math.round((startTime + kt) * fps);
+                    var f = Math.round(kt * fps);
                     if (!isFinite(f)) continue;
                     if (firstFrame === null || f < firstFrame) firstFrame = f;
                     if (lastFrame === null || f > lastFrame) lastFrame = f;
@@ -1313,7 +1311,7 @@ function _getLayerAnimSummary(layer) {
             }
         }
     } catch (_) {}
-    // stretch≠100 的层没有统一换算：省略 spanFrames（undefined ≠ null——null 表"扫过但没有键"）
+    // stretch≠100 省略 spanFrames；null 表示没有可用的关键帧跨度。
     if (nonLinear) delete anim.spanFrames;
     else if (firstFrame !== null) anim.spanFrames = { first: firstFrame, last: lastFrame };
     return anim;
@@ -2365,8 +2363,7 @@ function _getSingleLayerDetail(layer, comp, opts) {
         } catch (_) { info.parent = null; }
     }
 
-    // 合成帧字段：帧号 = round(秒 × 图层所属合成帧率)。关键帧 time 仍是层本地秒，
-    // 不在此换算。帧率读不到时整组省略（不猜）。
+    // 帧号按所属合成帧率取整；帧率不可读时整组省略。关键帧 time 保持合成秒。
     function _layerFrameOf(sec, fps) {
         var f = Math.round(Number(sec) * fps);
         return isFinite(f) ? f : null;
@@ -2480,7 +2477,7 @@ function _getSingleLayerDetail(layer, comp, opts) {
     }
     // 嵌套时间映射：AVLayer 且 source 是合成（precomp）。
     // stretch ≠ 100 或启用时间重映射时只标 nonLinear——源合成时间与合成时间的映射由 AE
-    // 内部完成，不给换算公式；timeRemap 启用时附其关键帧（层本地秒，与 collectKeyframes 同口径）。
+    // 内部完成，不给换算公式；timeRemap 关键帧的 time 为所在合成秒。
     try {
         if (layer instanceof AVLayer && _wantField("timeMap")) {
             var _precompSrc = null;
@@ -3894,6 +3891,7 @@ var _authFrame = (function () {
                 allow: (p.allow && typeof p.allow === 'object') ? p.allow : {},
                 undoName: (typeof p.undoName === 'string') ? p.undoName : '',
                 dataDir: (typeof p.dataDir === 'string') ? p.dataDir : '',
+                queueRenderCode: (typeof p.queueRenderCode === 'string') ? p.queueRenderCode : '',
                 // **模板窗口标记**。只有面板拼装模板
                 // （bootstrap.js 的 begin 载荷）会传 win:true，它表示「本帧 = 一次
                 // authored 代码执行窗口，窗口内运行时守卫不得被拆」。载荷其余字段
@@ -3920,7 +3918,7 @@ var _authFrame = (function () {
                 system: a.system === true, socket: a.socket === true,
                 file: a.file === true, dialog: a.dialog === true
             },
-            undoName: f.undoName, dataDir: f.dataDir
+            undoName: f.undoName, dataDir: f.dataDir, queueRenderCode: f.queueRenderCode
         };
     }
     // 模板窗口查询（**私有**：不经 __aeSAuth 门面转发——authored 代码读不到本方法，
@@ -4315,6 +4313,7 @@ var _INTERNAL_NAMES = [
     // 序列产物发现/改名/备份三件 + 真 Folder 构造器捕获——均做文件系统枚举或改名，
     // 授权代码按名可达，必登记。
     '_realFolderCtor', '_findRenderProducts', '_renameInGuardWindow', '_backupSequenceProducts',
+    '_renderFrameRange',
     '_userOwnsUndo', '_ffs', '_fdecode', '_fencode', '_fisEnc', '_fopenDlg', '_fsaveDlg',
     '_dfs', '_ddecode', '_dencode', '_disEnc', '_dselectDlg', '_dtemp', '_ddesktop',
     '_dmydocs', '_dappdata', '_dcurrent', '_dstartup', '_duserdata', '_ptemp', '_pdesktop',
@@ -4608,7 +4607,7 @@ function executeExtendScript(args) {
     // 补 \bcaller\b|\bcallee\b——arguments.callee.caller
     // 是**读拼装文本**的路径（caller.toString() 拿到面板拼装的整条脚本，其中含本帧
     // 令牌）。帧的安全性依赖「authored 代码读不到拼装文本」，门侧 META_PROPERTIES 只
-    // 覆盖**过门通道**（agent-tool/LLM 作者面；外接也在内——
+    // 覆盖经过检查的 Agent 和外接通道（
     // extBridgeClient 对 executeExtendScript 的 args.code 过同一道门），**hotbox 等
     // 不过门通道只能靠这条黑名单**（令牌一旦被读出即可自建同令牌帧顶替授权）。正常 AE
     // 对象模型代码（app/comp/layer/effect）不出现 caller/callee。
@@ -4652,13 +4651,12 @@ function executeExtendScript(args) {
     // 与 authored 代码直调同款）也是渲染触发，须同样套对话框抑制/在途门/渲染前备份。
     var _renderTrigger = /\baddToRenderQueue\b|\bstartRender\b|\brenderQueue\b|\brender\s*\(|\brenderComp\b/i.test(code);
 
-    // 渲染触发 → 覆盖前把已存在产物改名留一代（.prev）。
-    // **必须在下方「保存原始引用 / shadow / 原型补丁」之前**：窗口内
-    // `File.prototype.rename/remove` 是守卫的 throw 版（未授权 file 域时），备份会静默
-    // 失效；此处 File/Folder 还是真构造器。判据与对话框抑制共用 _renderTrigger。
-    // 失败只记 null（备份尽力而为，不影响渲染本体）；结果供回执如实上报。
+    // 只读队列查询也需要兼容撤销组，但不能移动输出文件。
     var _renderBackup = null;
-    if (_renderTrigger) { try { _renderBackup = _backupRenderOutputs(); } catch (_rbe) { _renderBackup = null; } }
+    if (code && _authFrame.get().queueRenderCode === code) {
+        _renderBackup = _backupRenderOutputs();
+        if (_renderBackup.failed) return { status: "error", message: "输出备份失败，已取消渲染 " + (_renderBackup.message || "") };
+    }
 
     // —— 保存原始引用 ——
     _File = File;
@@ -5006,6 +5004,7 @@ function executeExtendScript(args) {
         _undoWrapped = !!(_undoName && !_userOwnsUndo && !_renderTrigger);
         try {
             result = __userFn(__shadowVals);
+            if (_renderBackup) _renderBackup.verify();
         } finally {
             if (_undoName && !_userOwnsUndo && !_renderTrigger) { try { app.endUndoGroup(); } catch (_eu) {} }
             if (_suppressDialogs) { try { app.endSuppressDialogs(false); } catch (_es) {} }
@@ -7055,198 +7054,204 @@ var _realFileCtor = (typeof File !== "undefined") ? File : null;
 // 运行，窗口里 `Folder` 也是遮蔽值/门构造器，故同样用加载时的真构造器。
 var _realFolderCtor = (typeof Folder !== "undefined") ? Folder : null;
 
-// ── 渲染产物发现（序列输出模块的帧号命名）──
-// 现象（AE 2023 真机实测）：渲染队列 + PNG 序列输出模块会在整条路径末尾追加帧号——
-// 请求 `X.png` 实际落盘 `X.png00000`（`om.file.fsName` 仍是 `X.png`）。旧 renderComp 只探测
-// 字面路径，于是成功渲染却回执 `productExists:false`，调用方以为没落盘。
-// 本组 helper 只做「按请求路径推出同目录同基名候选」，不改变任何写盘路径语义：
-//   · 形态 A：<请求名>+纯数字（X.png00000，本机 AE 的 PNG 序列形态）
-//   · 形态 B：<基名>+纯数字+<扩展名>（X00000.png，部分输出模块的形态）
-// 仅图片扩展名启用形态 B；纯数字后缀规则对其它扩展名也启用形态 A（H.264 等单文件产物
-// 通常精确同名，不命中任何形态）。
-// modified 用于「这次渲染刚写的」新鲜度过滤（AE File.modified 为 Date；取不到即不过滤）。
-function _findRenderProducts(outputPath, freshAfterMs) {
+// 显式帧号占位符按位数匹配。未指定时只认序列模块在完整输出名后追加的帧号。
+function _renderFrameRange(item, outputPath, moduleName) {
+    var name = outputPath.substring(Math.max(outputPath.lastIndexOf("/"), outputPath.lastIndexOf("\\")) + 1);
+    var marker = /\[#+\]/.test(name) && !/\.(mp4|m4v|mov|avi|mxf|wav|aiff?)$/i.test(name);
+    var sequence = marker || /\.(png|jpe?g|tiff?|exr|psd|dpx|tga|bmp)$/i.test(name);
+    if (name.indexOf(".") < 0 && /png|jpe?g|tiff?|exr|dpx|image\s*sequence/i.test(moduleName || "")) sequence = true;
+    var range = { first: null, last: null, step: 1, count: null, marker: marker, numbered: marker, sequence: sequence };
+    if (!sequence) return range;
+    try {
+        var frameDuration = item.comp.frameDuration, first = item.comp.displayStartFrame;
+        var span = item.timeSpanDuration, start = item.timeSpanStart, skip = item.skipFrames;
+        if (!(frameDuration > 0) || !isFinite(frameDuration) || !(span > 0) || !isFinite(span) ||
+            typeof start !== "number" || !isFinite(start) || !isFinite(first) || Math.floor(first) !== first ||
+            !isFinite(skip) || Math.floor(skip) !== skip || skip < 0) return range;
+        var duration = Math.max(1, Math.round(span / frameDuration));
+        var offset = Math.round(start / frameDuration) + first;
+        if (!isFinite(duration) || !isFinite(offset) || offset < 0) return range;
+        range.first = offset;
+        range.last = offset + duration - 1;
+        range.step = 1 + skip;
+        range.count = Math.ceil(duration / range.step);
+        if (range.count > 1) range.numbered = true;
+    } catch (_range) {}
+    return range;
+}
+
+function _findRenderProducts(outputPath, freshAfterMs, range) {
     var res = [];
-    if (!_realFolderCtor || !outputPath) return res;
+    if (!outputPath) return res;
     var sep = Math.max(outputPath.lastIndexOf("/"), outputPath.lastIndexOf("\\"));
     if (sep <= 0) return res;                    // 盘根路径已被 _isSystemOrRootDir 拒，保守退出
     var dir = outputPath.substring(0, sep);
     var reqName = outputPath.substring(sep + 1);
     if (!dir || !reqName) return res;
-    var dot = reqName.lastIndexOf(".");
-    var base = (dot > 0) ? reqName.substring(0, dot) : reqName;
-    if (!base) return res;
-    var extLower = (dot > 0) ? reqName.substring(dot).toLowerCase() : "";
-    var folder = null;
-    try { folder = new _realFolderCtor(dir); } catch (_e0) { return res; }
-    if (!folder || !folder.exists) return res;
-    var list = [];
-    try { list = folder.getFiles() || []; } catch (_e1) { return res; }
-    var baseLower = base.toLowerCase();
-    var imgExt = (extLower === ".png" || extLower === ".jpg" || extLower === ".jpeg");
+    if (!range.sequence) return res;
+    if (range.count === null) throw new Error("无法确认渲染序列的帧范围 " + outputPath);
+    var marker = /\[(#+)\]/.exec(reqName);
+    var prefix = (marker ? reqName.substring(0, marker.index) : reqName).toLowerCase();
+    var suffix = marker ? reqName.substring(marker.index + marker[0].length).toLowerCase() : "";
+    var width = marker ? marker[1].length : 5;
+    var folder = new _realFolderCtor(dir);
+    if (!folder || !folder.exists) throw new Error("无法访问渲染输出目录 " + dir);
+    var list = folder.getFiles();
+    if (!list || typeof list.length !== "number") throw new Error("无法列举渲染输出目录 " + dir);
     var startMs = (typeof freshAfterMs === "number" && freshAfterMs > 0) ? freshAfterMs : 0;
     for (var i = 0; i < list.length; i++) {
         var f = list[i];
-        if (!f) continue;
-        var nm = "";
-        try { nm = String(f.displayName || f.name || ""); } catch (_e2) { nm = ""; }
-        if (!nm) continue;
+        var fp = f && String(f.fsName || "");
+        if (!fp) throw new Error("无法读取渲染目录中的文件路径 " + dir);
+        var nm = fp.substring(Math.max(fp.lastIndexOf("/"), fp.lastIndexOf("\\")) + 1);
         var nmLower = nm.toLowerCase();
-        var hit = false;
-        if (extLower) {
-            if (nmLower.indexOf(baseLower + extLower) === 0) {
-                hit = /^\d+$/.test(nmLower.substring((baseLower + extLower).length));
-            }
-            if (!hit && imgExt && nmLower.indexOf(baseLower) === 0
-                && nmLower.length > (baseLower.length + extLower.length)
-                && nmLower.substring(nmLower.length - extLower.length) === extLower) {
-                var mid = nmLower.substring(baseLower.length, nmLower.length - extLower.length);
-                hit = /^\d+$/.test(mid);
-            }
-        } else if (nmLower.indexOf(baseLower) === 0) {
-            hit = /^\d+$/.test(nmLower.substring(baseLower.length));
-        }
-        if (!hit) continue;
-        var fp = "";
-        try { fp = String(f.fsName || ""); } catch (_e3) { fp = ""; }
-        if (!fp) continue;
-        var size = -1;
-        try { size = f.length; } catch (_e4) { size = -1; }
-        if (typeof size !== "number" || size < 0) continue;    // File.length = -1 表示目录
+        if (nmLower.indexOf(prefix) !== 0 || nmLower.substring(nmLower.length - suffix.length) !== suffix) continue;
+        var digits = nmLower.substring(prefix.length, nmLower.length - suffix.length);
+        if (!/^\d+$/.test(digits) || digits.length < width ||
+            (digits.length > width && digits.charAt(0) === "0")) continue;
+        var frame = Number(digits);
+        if (range.first !== null && (frame < range.first || frame > range.last ||
+                (frame - range.first) % range.step !== 0)) continue;
+        var size = f.length;
+        if (typeof size !== "number" || !isFinite(size) || size < 0) throw new Error("无法确认渲染帧 " + fp);
+        if (startMs && !size) continue;
         var mt = 0;
         try { if (f.modified) mt = f.modified.getTime() || 0; } catch (_e5) { mt = 0; }
         if (startMs > 0 && mt > 0 && mt < startMs - 5000) continue;   // 5s 容差吸收 FS 时间精度
-        res.push({ path: fp, name: nm, size: size, modifiedMs: mt });
+        res.push({ path: fp, name: nm, frame: frame, size: size, modifiedMs: mt });
     }
+    res.sort(function (a, b) { return a.frame - b.frame; });
     return res;
 }
 
-// 守卫窗口内改名/覆盖删除（真 File 原型方法 + 换槽协议，同 _backupRenderOutputs）：
-// 目标已存在时先删，再改名；返回值只表示改名是否成立，失败不抛。
-function _renameInGuardWindow(from, to) {
-    if (!_realFileCtor || !_realFileRename || !_realFileRemove) return false;
-    if (!from || !to || from === to) return false;
-    var _fp = (typeof File !== "undefined" && File && File.prototype) ? File.prototype : null;
-    var _savedRename = _fp ? _fp.rename : null;
-    var _savedRemove = _fp ? _fp.remove : null;
-    var _swapped = false;
-    if (_fp) { _fp.rename = _realFileRename; _fp.remove = _realFileRemove; _swapped = true; }
-    var ok = false;
+// 仅在同目录改名，目标必须为空。宿主可能返回 false 而不抛异常。
+function _renameInGuardWindow(from, to, movedFiles) {
+    if (!_realFileCtor || !_realFileRename || !from || !to || from === to) return false;
+    var _fp = _realFileCtor.prototype;
+    var _savedRename = _fp.rename;
     try {
-        var src = new _realFileCtor(from);
-        if (src.exists) {
-            try {
-                var dst = new _realFileCtor(to);
-                if (dst.exists) dst.remove();
-            } catch (_eDst) { }
-            try { src.rename(to); ok = true; } catch (_eRen) { ok = false; }
-        }
-    } catch (_eAll) { ok = false; }
-    finally {
-        if (_swapped && _fp) {
-            try { _fp.rename = _savedRename; _fp.remove = _savedRemove; } catch (_rb) { }
-        }
-    }
-    return ok;
+        _fp.rename = _realFileRename;
+        var src = new _realFileCtor(from), dst = new _realFileCtor(to);
+        if (!src.exists || src.length < 0 || dst.exists) return false;
+        var size = src.length;
+        if (src.rename(dst.name || to) !== true) return false;
+        if (movedFiles) movedFiles.push({ from: from, to: to });
+        var moved = new _realFileCtor(to);
+        return moved.exists && moved.length === size && !(new _realFileCtor(from)).exists;
+    } catch (_) { return false; }
+    finally { _fp.rename = _savedRename; }
 }
 
-// 渲染前把「同基名的历史序列产物」留一代 `<产物>.prev`（只留一代：先删旧 .prev 再改名）。
-// 由 _backupRenderOutputs 在字面路径不存在时调用——序列形态下字面路径恒不存在，
-// 直接 skipped 会让 .prev 保护对序列产物失效。返回留下的 .prev 路径数组。
-function _backupSequenceProducts(outputPath) {
-    var renamed = [];
-    if (!outputPath) return renamed;
-    var found = [];
-    try { found = _findRenderProducts(outputPath, 0); } catch (_e0) { found = []; }
-    for (var i = 0; i < found.length; i++) {
-        var prevPath = found[i].path + ".prev";
-        if (_renameInGuardWindow(found[i].path, prevPath)) renamed.push(prevPath);
+// 按输出模块的路径和帧范围选择旧帧，不能把数字结尾的同名图片视作序列。
+function _backupSequenceProducts(outputPath, range) {
+    var frames = _findRenderProducts(outputPath, 0, range);
+    var plans = [];
+    for (var i = 0; i < frames.length; i++) {
+        plans.push({ from: frames[i].path, to: frames[i].path + ".prev" });
     }
-    return renamed;
+    return plans;
 }
 
-// ── 渲染覆盖前把已存在的产物改名留一代（.prev） ──
-// 为什么：AE 渲染到已存在产物会弹「所选输出模块将覆盖已存在的文件。要允许此操作，请按
-// "确定"。」模态并卡住脚本引擎（真机对照与实测数据见 executeExtendScript 渲染触发处注释）。
-// 除对话框抑制外，再加一层「不丢数据」：覆盖前把旧产物改名留一代，固定名
-// `<名>.prev<扩展名>`（只留一代——旧 .prev 先删再写）。顺带把「文件已存在」这个条件本身
-// 消掉，多数情况下抑制窗口根本用不上。
-// **调用时机硬约束**：必须在 shadow/原型补丁**之前**——窗口内 `File.prototype.rename/remove`
-// 是守卫的 throw 版（未授权 file 域时），备份会静默失效。两处调用点：executeExtendScript
-// 渲染触发处（`_renderTrigger` 求值后、保存原始引用之前）与 bootstrap.js 拼装脚本头部
-// （`__aeSGOn()` 之前）。判据与抑制窗口共用 `_renderTrigger`。
-// 范围：只动队列里 render=true 的项 × 各自输出模块的 file 路径，且该路径存在、且不是目录；
-// 序列产物（file 为 `[#####]` 形态的模式路径）exists=false 自然跳过。任何一步失败只跳过该
-// 项——备份尽力而为，绝不影响渲染本体。返回值 `{backed, skipped}` 供回执如实上报。
-function _backupRenderOutputs() {
-    var backed = 0, skipped = 0, renamed = [];
-    // 守卫窗口内原型槽 rename/remove 是 throw 版：**临时换回**加载时捕获的真方法，调用完立刻
-    // 换回（同步窗口内无 authored 代码可插队）。**不用 `.call` 直调捕获引用**——真机实测
-    // 守卫窗口内 `.call` 宿主方法会抛宿主级错误（「在需要数字、数组或属性的位置
-    // 找到类型为"Error"的对象」，绕过 try/catch 的那类）；换槽 + 正常实例调用可行（真机 E2E 验过）。
-    var _fp = (typeof File !== "undefined" && File && File.prototype) ? File.prototype : null;
-    var _savedRename = _fp ? _fp.rename : null;
-    var _savedRemove = _fp ? _fp.remove : null;
-    var _swapped = false;
-    if (_fp && _realFileRename && _realFileRemove) {
-        _fp.rename = _realFileRename; _fp.remove = _realFileRemove; _swapped = true;
+function _backupRenderOutputs(only) {
+    var result = { backed: 0, skipped: 0, failed: 0, renamed: [] };
+    var pending = [], outputs = [], started = (new Date()).getTime();
+    if (!only) result.verify = function () {
+        if (!pending.length) throw new Error("没有等待渲染的队列项");
+        for (var i = 0; i < pending.length; i++) {
+            var status = _rqStatusName(pending[i].status);
+            if (status !== "done") throw new Error(status === "user_stopped" ? "用户已停止渲染" : "渲染未正常完成 " + status);
+        }
+        for (var k = 0; k < outputs.length; k++) {
+            var output = outputs[k];
+            var file = new _realFileCtor(output.path);
+            if (!output.range.numbered && file.exists && file.length > 0) continue;
+            var frames = _findRenderProducts(output.path, started, output.range);
+            if (!frames.length || (output.range.count !== null && output.range.count !== frames.length)) {
+                throw new Error("渲染产物缺失或序列不完整 " + output.path);
+            }
+        }
+    };
+    var plans = [], done = [], occupied = {}, active = {}, matched = false;
+    var _fp = _realFileCtor && _realFileCtor.prototype;
+    var _savedRename = _fp && _fp.rename, _savedRemove = _fp && _fp.remove, _swapped = false;
+    function key(p) { return "$" + String(p).replace(/\\/g, "/").toLowerCase(); }
+    function move(from, to) {
+        if (!_renameInGuardWindow(from, to, done)) throw new Error("无法备份渲染输出 " + from);
     }
     try {
         var rq = app.project.renderQueue;
-        var n = rq.numItems;
-        for (var i = 1; i <= n; i++) {
-            var item = null;
-            try { item = rq.item(i); } catch (e0) { continue; }
-            // 只有**真会被 render() 处理**的项才备份：`render=true` **且** `status=QUEUED`。
-            // 渲染完成后 `status=DONE`（3019）而
-            // `render` 仍为 true，此时 render() 什么都不渲——只按 render 判会把产物改名走却
-            // 没有新渲染，目标路径反而变空。判据复用 `_rqStatusName`（映射单一来源）。
-            var willRender = false;
-            try { willRender = !!item.render && (_rqStatusName(item.status) === 'queued'); } catch (e1) { willRender = false; }
-            if (!willRender) { continue; }
-            var mCount = 1;
-            try { mCount = item.numOutputModules || 1; } catch (e2) { mCount = 1; }
-            for (var m = 1; m <= mCount; m++) {
-                var p = "";
-                try { var omFile = item.outputModule(m).file; p = omFile ? String(omFile.fsName) : ""; } catch (e3) { p = ""; }
-                if (!p) { skipped++; continue; }
-                // AE 23.5 真机实测：`File.exists`/`Folder.exists` **都只表示「路径
-                // 存在」**——目录的 `File.exists` 同样为 true，`Folder.exists` 对文件也为 true
-                // （按「Folder.exists=目录」判，结果把所有正常产物判成目录、备份永远跳过；
-                // 真机 E2E 抓出）。判目录只能用 `File.length`：**目录恒 -1**，文件为字节数。
-                var exists = false, len = -1;
-                try { var fObj = new File(p); exists = fObj.exists; len = fObj.length; } catch (e4) { exists = false; }
-                if (!exists) {
-                    // 序列输出模块的产物是 `<请求名>+帧号`（X.png00000），字面路径
-                    // 恒不存在——直接 skipped 会让 .prev 保护对序列产物失效。改为按同基名
-                    // 发现历史序列产物并逐个留一代 `.prev`（只留一代）。
-                    var seqPrev = _backupSequenceProducts(p);
-                    if (seqPrev.length > 0) {
-                        backed += seqPrev.length;
-                        renamed = renamed.concat(seqPrev);
-                    } else {
-                        skipped++;
-                    }
-                    continue;
+        for (var i = 1; i <= rq.numItems; i++) {
+            var item = rq.item(i);
+            var willRender = !!item.render && (_rqStatusName(item.status) === 'queued');
+            if (only && item !== only) willRender = false;
+            if (willRender) { matched = true; pending.push(item); }
+            var count = item.numOutputModules || 1;
+            for (var m = 1; m <= count; m++) {
+                var module = item.outputModule(m);
+                var omFile = module.file;
+                var p = omFile ? String(omFile.fsName) : "";
+                if (p) occupied[key(p)] = true;
+                if (!willRender) continue;
+                if (!p) { result.skipped++; result.failed++; continue; }
+                if (active[key(p)]) throw new Error("重复输出 " + p);
+                active[key(p)] = true;
+                var f = new _realFileCtor(p);
+                var start = plans.length;
+                var range = _renderFrameRange(item, p, module.name);
+                if (!only) outputs.push({ path: p, range: range });
+                if (!range.numbered && f.exists) {
+                    if (f.length < 0) { result.skipped++; result.failed++; continue; }
+                    var dot = p.lastIndexOf(".");
+                    var sep = Math.max(p.lastIndexOf("/"), p.lastIndexOf("\\"));
+                    var split = dot > sep + 1 ? dot : p.length;
+                    plans.push({ from: p, to: p.substring(0, split) + ".prev" + p.substring(split) });
                 }
-                if (len < 0) { skipped++; continue; }   // 目录：不碰（改名目录 = 危险）
-                var dot = p.lastIndexOf(".");
-                var sep = Math.max(p.lastIndexOf("/"), p.lastIndexOf("\\"));
-                var hasExt = (dot > sep + 1);
-                var prevPath = (hasExt ? p.substring(0, dot) : p) + ".prev" + (hasExt ? p.substring(dot) : "");
-                try {
-                    var prev = new File(prevPath);
-                    if (prev.exists) { prev.remove(); }   // 只留一代：上一份 .prev 让位
-                    new File(p).rename(prevPath);
-                    backed++;
-                    renamed.push(prevPath);
-                } catch (e6) { skipped++; }
+                plans = plans.concat(_backupSequenceProducts(p, range));
+                if (plans.length === start) result.skipped++;
             }
         }
-    } catch (eAll) { }
-    // 换回守卫槽（不还原 = 永久削弱守卫）
-    if (_swapped) { try { _fp.rename = _savedRename; _fp.remove = _savedRemove; } catch (_rb) { } }
-    return { backed: backed, skipped: skipped, renamed: renamed };
+        if (only && !matched) result.failed++;
+        if (result.failed || !plans.length) return result;
+        for (var a = 0; a < plans.length; a++) {
+            if (occupied[key(plans[a].to)]) throw new Error("备份路径也是输出路径 " + plans[a].to);
+            occupied[key(plans[a].to)] = true;
+        }
+        if (!_fp || !_realFileRename || !_realFileRemove) throw new Error("无法备份渲染输出");
+        _fp.rename = _realFileRename; _fp.remove = _realFileRemove; _swapped = true;
+        // 原有备份先暂存，全部改名确认后才清理。任一失败按相反次序复原。
+        var token = ".stash-" + (new Date()).getTime() + "-" + Math.floor(Math.random() * 1e8);
+        var held = [];
+        for (var j = 0; j < plans.length; j++) {
+            var plan = plans[j];
+            var prev = new _realFileCtor(plan.to);
+            if (prev.exists) {
+                var temp = plan.to + token;
+                move(plan.to, temp);
+                held.push(temp);
+            }
+            move(plan.from, plan.to);
+            result.renamed.push(plan.to);
+        }
+        result.backed = result.renamed.length;
+        for (var h = 0; h < held.length; h++) {
+            try { new _realFileCtor(held[h]).remove(); } catch (_cleanup) {}
+        }
+    } catch (err) {
+        for (var r = done.length - 1; r >= 0; r--) {
+            if (!_renameInGuardWindow(done[r].to, done[r].from)) {
+                if (!result.retained) result.retained = [];
+                result.retained.push(done[r].to);
+            }
+        }
+        result.failed++;
+        result.skipped++;
+        result.backed = 0;
+        result.renamed = [];
+        result.message = String(err);
+    } finally {
+        if (_swapped) { try { _fp.rename = _savedRename; _fp.remove = _savedRemove; } catch (_rb) { } }
+    }
+    return result;
 }
 
 // ── 参数式渲染工具宿主实现（renderComp）──
@@ -7259,9 +7264,7 @@ function _backupRenderOutputs() {
 // 安全口径：`_checkPath`（绝对路径；拒 %/控制字符/引号/`.`·`..` 段/DOS 设备名）+ `_isSensitivePath`
 //   （凭据类）+ `_isSystemOrRootDir`（系统目录/盘根）。**不限定 SAFE_NAMESPACES**——渲染产物是
 //   用户数据，落 `D:\out\…` 是正常需求（与 file 域开时核侧 `_GateFile` 构造器同口径）。
-// 与框架层的关系：工具模板层已按渲染触发（判据含 renderComp）套对话框抑制与在途门；但框架的
-//   渲染前 `.prev` 备份发生在工具代码**之前**（那时队列项还没配），故本函数设完路径后再调一次
-//   `_backupRenderOutputs()`，并把结果写进回执。
+// 预设和实际输出路径确认后，在渲染前备份本次目标。
 function renderComp(args) {
     args = args || {};
     var out = { status: "success", tool: "renderComp" };
@@ -7436,31 +7439,53 @@ function renderComp(args) {
         try { _omNameImg = String(om.name || ""); } catch (_eOmNameImg) { _omNameImg = ""; }
         if (!_omMatchesImage(_omNameImg)) return _imageOmError(_omNameImg);
     }
-    // ③.5 预设校验全部通过后才移除同合成的旧队列项（新项保留）。顺序=先建后删：
-    //     校验失败时旧项原样保留、新项被撤，项目队列回到调用前状态。
-    for (var k = q.numItems; k >= 1; k--) {
-        var qi = q.item(k);
-        if (qi === item) continue;
-        try { if (qi.comp && qi.comp === comp) { qi.remove(); removed++; } } catch (e1) { }
-    }
-    out.removedOldItems = removed;
     try { out.outputModule = String(om.name); } catch (e8) { out.outputModule = ""; }
-
-    // ④ 输出路径（本函数在核 shadow 窗口内运行，须用加载时捕获的真构造器）
-    if (!_realFileCtor) { return { status: "error", message: "内部错误：File 构造器未捕获（模块加载异常）" }; }
-    try { om.file = new _realFileCtor(outputPath); } catch (e9) { return { status: "error", message: "设置输出路径失败: " + e9 }; }
-    var actual = outputPath;
-    try { actual = om.file ? String(om.file.fsName) : outputPath; } catch (e10) { actual = outputPath; }
+    var actual = "";
+    try {
+        om.file = new _realFileCtor(outputPath);
+        actual = om.file ? String(om.file.fsName) : "";
+        if (!actual || !_checkPath(actual) || _isSensitivePath(actual) || _isSystemOrRootDir(actual) ||
+            !item.render || _rqStatusName(item.status) !== "queued") throw new Error("输出路径或队列状态不可用");
+    } catch (e9) {
+        _discardNewItem();
+        return { status: "error", message: "设置输出路径失败: " + e9 };
+    }
     out.outputPath = actual;
 
-    // ⑤ 覆盖前留一代（框架层的渲染前备份在工具代码之前，覆盖不到这里新设的路径）
-    var bk = null;
-    try { bk = _backupRenderOutputs(); } catch (e11) { bk = null; }
-    out.backup = bk ? { backed: bk.backed, renamed: bk.renamed } : null;
-
-    // ⑥ 渲染（阻塞；对话框抑制由模板层生效）
-    var t0 = (new Date()).getTime();
-    try { q.render(); } catch (e12) {
+    // render() 会执行整个队列。临时取消其它待渲染项的勾选，结束时恢复。
+    var paused = [], t0 = (new Date()).getTime();
+    try {
+        for (var k = q.numItems; k >= 1; k--) {
+            var qi = q.item(k);
+            if (qi === item || !qi.render || _rqStatusName(qi.status) !== "queued") continue;
+            qi.render = false;
+            paused.push(qi);
+            if (qi.render) throw new Error("不能暂停其它队列项");
+        }
+        out.backup = _backupRenderOutputs(item);
+        if (!out.backup || out.backup.failed) {
+            out.status = "error";
+            out.message = "输出备份失败，已取消渲染 " + ((out.backup && out.backup.message) || actual);
+            _discardNewItem();
+            return out;
+        }
+        for (var oldIndex = q.numItems; oldIndex >= 1; oldIndex--) {
+            var oldItem = q.item(oldIndex);
+            if (oldItem !== item && oldItem.comp === comp) {
+                try {
+                    oldItem.remove();
+                    removed++;
+                    for (var p = paused.length - 1; p >= 0; p--) {
+                        if (paused[p] === oldItem) paused.splice(p, 1);
+                    }
+                } catch (_old) {}
+            }
+        }
+        out.removedOldItems = removed;
+        t0 = (new Date()).getTime();
+        q.render();
+    } catch (e12) {
+        if (!out.backup) _discardNewItem();
         out.status = "error";
         // 渲染失败回执包含「产物扩展名 / 当前输出模块 / 可用输出模块预设」。
         // AE 抛的本地化错误经 evalScript 可能是 GBK 乱码（面板侧已做 GBK 修复，但预设
@@ -7475,6 +7500,17 @@ function renderComp(args) {
             + "。若与输出模块/扩展名不匹配有关，显式传 outputModulePreset 后重试）";
         out.elapsedMs = (new Date()).getTime() - t0;
         return out;
+    } finally {
+        for (var pausedIndex = 0; pausedIndex < paused.length; pausedIndex++) {
+            try {
+                paused[pausedIndex].render = true;
+                if (!paused[pausedIndex].render) out.queueRestoreFailed = true;
+            } catch (_resume) { out.queueRestoreFailed = true; }
+        }
+        if (out.queueRestoreFailed) {
+            out.message = (out.message || "") + " 其它队列项未能恢复，请检查渲染队列。";
+            out.status = "error";
+        }
     }
     out.elapsedMs = (new Date()).getTime() - t0;
     try { out.itemStatus = _rqStatusName(item.status); } catch (e13) { }
@@ -7485,19 +7521,20 @@ function renderComp(args) {
     //     精确文件名（单帧定帧场景）；多个 → 如实回执序列清单，不改名（不能把多帧压成
     //     一个文件）。改名走守卫窗口换槽协议，不新增 file 域能力。
     out.requestedPath = outputPath;
+    var range = _renderFrameRange(item, actual, out.outputModule);
     var products = [];
-    try { products = _findRenderProducts(actual, t0); } catch (_eFind) { products = []; }
+    try { products = _findRenderProducts(actual, t0, range); } catch (_eFind) { products = []; }
     var finalProduct = null;
     try {
         var pf = new _realFileCtor(actual);
-        if (pf.exists && pf.length >= 0) { finalProduct = { path: String(pf.fsName), size: pf.length }; }
+        if (!range.numbered && pf.exists && pf.length > 0) { finalProduct = { path: String(pf.fsName), size: pf.length }; }
     } catch (e14) { finalProduct = null; }
     var _reqSep = Math.max(outputPath.lastIndexOf("/"), outputPath.lastIndexOf("\\"));
     var _reqDot = outputPath.lastIndexOf(".");
     var _reqExt = (_reqDot > _reqSep + 1) ? outputPath.substring(_reqDot + 1).toLowerCase() : "";
     var _isImageOut = (_reqExt === "png" || _reqExt === "jpg" || _reqExt === "jpeg");
     var renamedFrom = "";
-    if (!finalProduct && _isImageOut && products.length === 1) {
+    if (out.itemStatus === "done" && !finalProduct && _isImageOut && range.count === 1 && products.length === 1 && !range.marker) {
         if (_renameInGuardWindow(products[0].path, actual)) {
             renamedFrom = products[0].path;
             try {
@@ -7506,7 +7543,7 @@ function renderComp(args) {
             } catch (_eRf) { finalProduct = { path: actual, size: products[0].size }; }
         }
     }
-    if (!finalProduct && products.length === 1) {
+    if (!finalProduct && (!range.numbered || range.count === 1) && products.length === 1) {
         // 单产物但未改名（请求扩展名非图片 / 改名失败）：如实回执发现到的实际产物路径，
         // 不回填一个不存在的请求路径。
         finalProduct = { path: products[0].path, size: products[0].size };
@@ -7516,7 +7553,7 @@ function renderComp(args) {
     out.productPath = finalProduct ? finalProduct.path : "";
     out.productCount = (products.length > 0) ? products.length : (finalProduct ? 1 : 0);
     if (renamedFrom) { out.renamedFrom = renamedFrom; }
-    if (products.length > 1) {
+    if (products.length > 1 || (range.numbered && products.length === 1 && !finalProduct)) {
         // 帧数上限：回执要能被面板/LLM 消费，长序列只列前 100 帧（总数用 productCount 表达）。
         out.products = [];
         var _pLimit = (products.length > 100) ? 100 : products.length;
@@ -7524,6 +7561,15 @@ function renderComp(args) {
         out.productNote = "输出模块为序列格式，本次渲染产生 " + products.length
             + " 个帧文件（请求路径前缀 + 帧号），未合并为单文件；按回执 products 逐帧取用"
             + (products.length > _pLimit ? "（products 只列前 " + _pLimit + " 个）" : "") + "。";
+    }
+    var incomplete = range.sequence && (range.count === null || out.productCount !== range.count);
+    if (out.itemStatus !== "done" || out.productCount < 1 || incomplete) {
+        out.status = "error";
+        out.message = out.itemStatus === "user_stopped" ? "用户已停止渲染"
+            : (out.itemStatus === "done" && incomplete && range.count === null) ? "无法确认渲染序列的帧范围 " + actual
+            : (out.itemStatus === "done" && incomplete) ? "渲染序列不完整，预计 " + range.count + " 帧，找到 " + out.productCount + " 帧"
+            : out.itemStatus === "done" ? "渲染结束但没有找到有效产物"
+            : "渲染未正常完成 " + (out.itemStatus || "unknown");
     }
     return out;
 }
@@ -7929,8 +7975,7 @@ function getCompInfo(args) {
         // comp 级事件表（opt-in）：一次给出整段合成的时间密度——关键帧时刻、图层入出点、
         // 可选合成标记。只读 numKeys/keyTime 与入出点，不读值、不读 ease/插值；逐层完整
         // 轨道仍属 target=layer。批量 compositionIds 时每个合成各算一份。
-        // 时间基统一为合成时间：关键帧 time = layer.startTime + keyTime（layerTime 保留层本地秒），
-        // 与 layerIn/layerOut/marker 同轴；stretch≠100 的层跳过关键帧并列入 timelineNonLinearSkipped。
+        // 关键帧与 layerIn/layerOut/marker 同轴；stretch≠100 的层跳过关键帧并列入 timelineNonLinearSkipped。
         var wantTimeline = (_fieldSet === null) ? (args.includeTimeline === true) : _fieldOn("timeline");
         var timelinePaging = _parsePaging({ offset: args.timelineOffset, limit: args.timelineLimit }, 100, 500);
         // 事件表响应级字节预算：只限条数时 500 条一页 88,514 字符、两合成默认
@@ -7966,7 +8011,7 @@ function getCompInfo(args) {
         // 的数组上做（timelineTotal 因此是"可翻页总数"；截断前真实条数见 timelineScannedTotal）。
         function buildCompTimeline(cmp, opts) {
             var EVENT_CAP = 5000;
-            // stretch≠100 的层关键帧不进事件表（层本地时间→合成时间非线性，不猜换算）：
+            // stretch≠100 的层不产关键帧事件。
             // 记录被跳过的层 index，上限 NON_LINEAR_CAP 条，超出只累计 nonLinearTotal。每层最多记一次。
             var NON_LINEAR_CAP = 100;
             var nonLinearSkipped = [];
@@ -7997,10 +8042,8 @@ function getCompInfo(args) {
             // 一个关键帧一条事件：只读 numKeys/keyTime。属性存在但无关键帧也算"族已扫到"。
             // evOpts.family → 计入 counts；evOpts.maskIndex/maskName → 只挂在蒙版 keyframe 上
             //（1-based 序号 + 蒙版名，同层多蒙版可定位；非蒙版事件不带这两个字段）。
-            // 时间基：prop.keyTime 是层本地秒，事件表统一到合成时间——
-            // time = layerStartTime + keyTime（合成秒）、frame = round(time × frameRate)、
-            // layerTime 保留层本地秒（与 layerIn/layerOut/marker 同一时间轴，不再混基）。
-            // evOpts.layerNonLinear（stretch≠100）时层时间→合成时间非线性：不产关键帧事件，
+            // keyTime 与属性详情的 time 同为合成秒。仅层本地秒扣除 startTime。
+            // evOpts.layerNonLinear（stretch≠100）时不产关键帧事件，
             // 只把该层 layerIndex 记进 nonLinearSkipped（每层一次，上限 NON_LINEAR_CAP）。
             function pushKeys(prop, label, matchName, layerIndex, layerId, layerName, evOpts) {
                 if (!prop) return false;
@@ -8023,11 +8066,10 @@ function getCompInfo(args) {
                     return true;   // 属性扫过但不产事件：族标记照置，counts 不累加
                 }
                 for (var i = 1; i <= n; i++) {
-                    var t = 0;
-                    try { t = Number(prop.keyTime(i)); } catch (_) { continue; }
-                    var compT = startT + t;
+                    var compT = 0;
+                    try { compT = Number(prop.keyTime(i)); } catch (_) { continue; }
                     var ev = {
-                        frame: frameOf(compT), time: compT, layerTime: t, kind: "keyframe",
+                        frame: frameOf(compT), time: compT, layerTime: compT - startT, kind: "keyframe",
                         layerIndex: layerIndex, layerId: layerId, layerName: layerName,
                         property: label, propertyMatchName: matchName
                     };
@@ -8098,8 +8140,7 @@ function getCompInfo(args) {
                 try { layerIndex = Number(layer.index) || li; } catch (_) { layerIndex = li; }
                 try { layerId = _readLayerId(layer); } catch (_) { layerId = 0; }
                 try { layerName = String(layer.name || ""); } catch (_) { layerName = ""; }
-                // 时间基：keyTime 是层本地秒，事件统一到合成时间 = startTime + keyTime；
-                // stretch≠100 时该换算非线性，关键帧事件跳过并把层记进 nonLinearSkipped（不猜公式）
+                // 所有属性族共用该层的起点和拉伸状态。
                 var layerStartTime = 0;
                 try { layerStartTime = Number(layer.startTime) || 0; } catch (_) { layerStartTime = 0; }
                 var layerStretch = 100;
@@ -8366,7 +8407,7 @@ function getCompInfo(args) {
                     // 按族计数：没有的族给 0（截断前计数，各族之和 = timelineScannedTotal）
                     timelineScopeCounts: tl.counts,
                     timelineUnscanned: ["effects", "shapeContents", "layerStyles", "cameraLight", "audioWaveform"],
-                    // stretch≠100 的层不产关键帧事件（层本地时间→合成时间非线性）：列出其 layerIndex，
+                    // 列出因 stretch≠100 而跳过关键帧的 layerIndex，
                     // 数组上限 100 条；总数（去重后的层数）看 timelineNonLinearSkippedTotal
                     timelineNonLinearSkipped: tl.nonLinearSkipped,
                     timelineNonLinearSkippedTotal: tl.nonLinearSkippedTotal,
@@ -8768,6 +8809,14 @@ function getDiagnostics(args) {
         var missingFootage = [];
         var expressionErrors = [];
         var footageInTemp = [];
+        var skipped = [];
+        var skippedCount = 0;
+        function skip(itemIndex, layerIndex, path) {
+            skippedCount++;
+            if (skipped.length < 10) {
+                skipped.push({ itemIndex: itemIndex, layerIndex: layerIndex, propertyPath: path });
+            }
+        }
         // 数据目录 temp 前缀：素材落在 temp 时文件还在、missingFootage 恒 0，
         // 清理后才会变成丢失素材。这组字段把「未来会丢」提前暴露出来。
         // 路径统一折成 / 分隔再比，避免数据目录与 AE 素材路径的分隔符不一致而漏判。
@@ -8781,7 +8830,8 @@ function getDiagnostics(args) {
         };
 
         for (var i = 1; i <= app.project.numItems; i++) {
-            var item = app.project.item(i);
+            var item;
+            try { item = app.project.item(i); } catch (_eItem) { skip(i, 0, ""); continue; }
             if (item instanceof FootageItem) {
                 try {
                     var ms = item.mainSource;
@@ -8789,11 +8839,11 @@ function getDiagnostics(args) {
                     try {
                         if (ms && ms.file) _itemPath = String(ms.file.fsName || '');
                         else if (ms && ms.missingFootagePath) _itemPath = String(ms.missingFootagePath || '');
-                    } catch (_eItemPath) {}
+                    } catch (_eItemPath) { skip(i, 0, "mainSource.file"); }
                     var _itemPathIsTemp = !!(_tempPrefix && _itemPath
                         && _normPathLower(_itemPath).indexOf(_tempPrefix) === 0);
                     var _missingNow = false;
-                    try { _missingNow = !!item.footageMissing; } catch (_eMissingNow) { _missingNow = false; }
+                    try { _missingNow = !!item.footageMissing; } catch (_eMissingNow) { skip(i, 0, "footageMissing"); continue; }
                     // footageInTemp 只列「文件仍在、会被清理」的素材；已丢失的只在 missingFootage
                     // 里报（带 pathIsTemp），避免把它报成「当前可用」。
                     if (_itemPathIsTemp && !_missingNow) {
@@ -8811,12 +8861,15 @@ function getDiagnostics(args) {
                             && _normPathLower(fp).indexOf(_tempPrefix) === 0);
                         missingFootage.push({ footageIndex: i, name: item.name, filePath: fp, pathIsTemp: _fpIsTemp });
                     }
-                } catch (_) {}
+                } catch (_) { skip(i, 0, "mainSource"); }
             }
             if (item instanceof CompItem) {
-                for (var j = 1; j <= item.numLayers; j++) {
-                    var layer = item.layer(j);
-                    _checkExpressionErrors(layer, item, expressionErrors);
+                var layerCount;
+                try { layerCount = item.numLayers; } catch (_eCount) { skip(i, 0, "numLayers"); continue; }
+                for (var j = 1; j <= layerCount; j++) {
+                    try {
+                        _checkExpressionErrors(item.layer(j), item, expressionErrors, skip, i, j);
+                    } catch (_eLayer) { skip(i, j, ""); }
                 }
             }
         }
@@ -8828,6 +8881,9 @@ function getDiagnostics(args) {
             footageInTemp: footageInTemp,
             footageInTempCount: footageInTemp.length,
             tempScanAvailable: !!_tempPrefix,
+            partial: skippedCount > 0,
+            skippedCount: skippedCount,
+            skipped: skipped,
             expressionErrors: expressionErrors,
             expressionErrorCount: expressionErrors.length
         };
@@ -8837,28 +8893,31 @@ function getDiagnostics(args) {
 }
 
 // 递归检查属性表达式错误
-function _checkExpressionErrors(layer, comp, errors) {
-    function scanProp(prop) {
+function _checkExpressionErrors(layer, comp, errors, onSkip, itemIndex, layerIndex) {
+    function skipped(path) {
+        if (onSkip) onSkip(itemIndex, layerIndex, path);
+    }
+    function scanProp(prop, path) {
+        if (!prop) { skipped(path); return; }
         try {
             if (prop.canSetExpression && prop.expression) {
-                // 官方 API：Property.expressionError（非空字符串即表达式有错）
-                var errText = "";
-                try { errText = String(prop.expressionError || ""); } catch (_) {}
+                var errText = String(prop.expressionError || "");
                 if (errText) {
                     errors.push({
-                        compositionIndex: _getItemIndex(comp), layerIndex: layer.index,
+                        compositionIndex: itemIndex || _getItemIndex(comp), layerIndex: layerIndex || layer.index,
                         propertyName: prop.name, error: errText
                     });
                 }
             }
-            if (prop.numProperties) {
-                for (var i = 1; i <= prop.numProperties; i++) {
-                    scanProp(prop.property(i));
-                }
-            }
-        } catch (_) {}
+        } catch (_eExpression) { skipped(path); }
+        var count;
+        try { count = prop.numProperties; } catch (_eProps) { skipped(path); return; }
+        for (var i = 1; i <= count; i++) {
+            var childPath = path ? path + "." + i : String(i);
+            try { scanProp(prop.property(i), childPath); } catch (_eChild) { skipped(childPath); }
+        }
     }
-    try { scanProp(layer); } catch (_) {}
+    scanProp(layer, "");
 }
 
 // includeTree：为匹配图层构建在合成完整父子关系中的位置
@@ -9243,8 +9302,7 @@ function getSelectedDetails(args) {
 // 成本：返回页里每个合成扫全部图层（5 个变换属性 + Audio Levels + Time Remap + Source Text），只读
 // numKeys/keyTime/表达式存在性，不读值、不读曲线；分页只减少每页合成数，单个合成仍是
 // 全层扫描——大项目/多层合成可能慢，用 itemLimit 收窄。
-// spanFrames 用合成帧：round((layer.startTime + keyTime) × comp.frameRate)。stretch≠100
-// 的层跳过其关键帧（层时间与合成时间非线性，不猜换算），该合成置 spanNonLinear=true。
+// spanFrames 用合成帧：round(keyTime × comp.frameRate)。stretch≠100 的层不计入跨度，合成置 spanNonLinear=true。
 function getOverviewInfo(args) {
     try {
         args = args || {};
@@ -9302,7 +9360,7 @@ function getOverviewInfo(args) {
         if (endIdx > totalCount) endIdx = totalCount;
         var page = targets.slice(startIdx, endIdx);
         // 单属性扫描：只读 numKeys / keyTime / expression 存在性；first/last 是合成帧
-        function ovPropStat(prop, fps, startTime, nonLinear) {
+        function ovPropStat(prop, fps, nonLinear) {
             var stat = { keys: 0, hasExpression: false, first: null, last: null };
             var n = 0;
             try { n = Number(prop.numKeys) || 0; } catch (_) { n = 0; }
@@ -9315,7 +9373,7 @@ function getOverviewInfo(args) {
                 for (var ki = 1; ki <= n; ki++) {
                     var kt = 0;
                     try { kt = Number(prop.keyTime(ki)); } catch (_) { continue; }
-                    var f = Math.round((startTime + kt) * fps);
+                    var f = Math.round(kt * fps);
                     if (!isFinite(f)) continue;
                     if (stat.first === null || f < stat.first) stat.first = f;
                     if (stat.last === null || f > stat.last) stat.last = f;
@@ -9354,8 +9412,6 @@ function getOverviewInfo(args) {
                 if (isNaN(stretch)) stretch = 100;
                 var nonLinear = (stretch !== 100);
                 if (nonLinear) spanNonLinear = true;
-                var startTime = 0;
-                try { startTime = Number(layer.startTime) || 0; } catch (_) { startTime = 0; }
                 var layerAnimated = false;
                 var stat = null;
                 for (var tpi = 0; tpi < transformNames.length; tpi++) {
@@ -9363,7 +9419,7 @@ function getOverviewInfo(args) {
                     try { tProp = getPropSafe(layer, transformNames[tpi]); } catch (_) { tProp = null; }
                     if (!tProp) continue;
                     scannedTransform = true;
-                    stat = ovPropStat(tProp, fps, startTime, nonLinear);
+                    stat = ovPropStat(tProp, fps, nonLinear);
                     if (stat.keys > 0) { tracks++; keyframes += stat.keys; layerAnimated = true; }
                     if (stat.hasExpression) { expressions++; layerAnimated = true; }
                     if (stat.first !== null && (firstFrame === null || stat.first < firstFrame)) firstFrame = stat.first;
@@ -9375,7 +9431,7 @@ function getOverviewInfo(args) {
                         var trProp = getPropSafe(layer, "Time Remap");
                         if (trProp) {
                             scannedTimeRemap = true;
-                            stat = ovPropStat(trProp, fps, startTime, nonLinear);
+                            stat = ovPropStat(trProp, fps, nonLinear);
                             if (stat.keys > 0) { tracks++; keyframes += stat.keys; layerAnimated = true; }
                             if (stat.hasExpression) { expressions++; layerAnimated = true; }
                             if (stat.first !== null && (firstFrame === null || stat.first < firstFrame)) firstFrame = stat.first;
@@ -9390,7 +9446,7 @@ function getOverviewInfo(args) {
                         var srcDoc = textProps ? textProps.property("ADBE Text Document") : null;
                         if (srcDoc) {
                             scannedSourceText = true;
-                            stat = ovPropStat(srcDoc, fps, startTime, nonLinear);
+                            stat = ovPropStat(srcDoc, fps, nonLinear);
                             if (stat.keys > 0) { tracks++; keyframes += stat.keys; layerAnimated = true; }
                             if (stat.hasExpression) { expressions++; layerAnimated = true; }
                             if (stat.first !== null && (firstFrame === null || stat.first < firstFrame)) firstFrame = stat.first;
@@ -9479,43 +9535,101 @@ function queryProject(args) {
 }
 
 function queryDetails(args) {
-    if (!args || !args.target) return { status: "error", message: "缺少 target 参数" };
-    // 内部参数隔离：`_` 前缀键是宿主内部接力通道（selected(timeline) 把整页
-    // 共用的一份 _responseBudget 传给 getLayerInfo），不是工具参数。不剔除时 LLM 直接传
-    // {_responseBudget:{respUsed:-999999}} 让 24000/12KB 两道门失效（实测 24000 总预算被绕过）。
-    // 工具入口先剔除全部 `_` 前缀键，内部接力改由 getSelectedDetails 直接构造 args（不经这里）。
-    if (args && typeof args === "object") {
-        var _qdCleanArgs = {};
-        for (var _qdK in args) {
-            if (!Object.prototype.hasOwnProperty.call(args, _qdK)) continue;
-            if (_qdK.charAt(0) === "_") continue;
-            _qdCleanArgs[_qdK] = args[_qdK];
+    // 单查和批内子项共用参数隔离。下划线前缀只供宿主在内部传递预算等状态。
+    function single(input) {
+        if (!input || typeof input !== "object" || _isArrayValue(input) ||
+            !Object.prototype.hasOwnProperty.call(input, "target") || !input.target) {
+            return { status: "error", message: "缺少 target 参数" };
         }
-        args = _qdCleanArgs;
+        if (input.target === "batch" || Object.prototype.hasOwnProperty.call(input, "queries")) {
+            return { status: "error", message: "queries 只能用于顶层 target=batch，不支持嵌套批次" };
+        }
+        var args = {};
+        for (var key in input) {
+            if (key.charAt(0) !== "_" && Object.prototype.hasOwnProperty.call(input, key)) args[key] = input[key];
+        }
+        if (args.fields !== undefined && args.fields !== null &&
+            args.target !== "comp" && args.target !== "layer" && args.target !== "selected") {
+            return { status: "error", message: "fields 只支持 target=comp / layer / selected(scope=timeline)；" + args.target + " 没有分块" };
+        }
+        var warnings = _checkPagingArgs(args.target, args);
+        var result;
+        switch (args.target) {
+            case "comp": result = getCompInfo(args); break;
+            case "layer": result = getLayerInfo(args); break;
+            case "footage": result = getFootageInfo(args); break;
+            case "selected": result = getSelectedDetails(args); break;
+            case "effect": result = getEffectInfo(args); break;
+            default: return { status: "error", message: "未知 target: " + args.target };
+        }
+        if (warnings.length > 0 && result && typeof result === "object") result.warnings = warnings;
+        return result;
     }
-    // fields 只对分块的对象（comp/layer，以及 selected 的 timeline 分支）有意义；其它 target 显式拒绝，
-    // 不静默忽略（调用方会以为缩小了结果面）。
-    if (args.fields !== undefined && args.fields !== null &&
-        args.target !== "comp" && args.target !== "layer" && args.target !== "selected") {
-        return { status: "error", message: "fields 只支持 target=comp / layer / selected(scope=timeline)；" + args.target + " 没有分块" };
+
+    if (!args || args.target !== "batch") return single(args);
+    var queries = args.queries;
+    if (!_isArrayValue(queries) || queries.length < 1 || queries.length > 10) {
+        return { status: "error", message: "target=batch 需要 queries 数组，长度为 1 到 10" };
     }
-    var warnings = _checkPagingArgs(args.target, args);
-    var result;
-    switch (args.target) {
-        case "comp": result = getCompInfo(args); break;
-        case "layer": result = getLayerInfo(args); break;
-        case "footage": result = getFootageInfo(args); break;
-        case "selected": result = getSelectedDetails(args); break;
-        // effect：单个效果的内部状态（属性树/关键帧明细/表达式/指定时刻求值）。
-        // 与 comp/layer/footage 同层——走详情查询一个入口，不另立工具（
-        // ae-tools 重构计划的原始分派形态；叶子函数名不进工具面）。
-        case "effect": result = getEffectInfo(args); break;
-        default: return { status: "error", message: "未知 target: " + args.target };
+    for (var k in args) {
+        if (k !== "target" && k !== "queries" && k.charAt(0) !== "_" && Object.prototype.hasOwnProperty.call(args, k)) {
+            return { status: "error", message: "target=batch 只接受 queries，其他参数请分别写入各子项" };
+        }
     }
-    if (warnings.length > 0 && result && typeof result === 'object') {
-        result.warnings = warnings;
+
+    var limit = 24000;
+    function jsonBytes(value) {
+        var s = JSON.stringify(value);
+        var bytes = s.length;
+        for (var i = 0; i < s.length && bytes <= limit; i++) {
+            var ch = s.charCodeAt(i);
+            if (ch < 128) continue;
+            if (ch < 2048) bytes++;
+            else if (ch >= 0xD800 && ch <= 0xDBFF && s.charCodeAt(i + 1) >= 0xDC00 && s.charCodeAt(i + 1) <= 0xDFFF) {
+                bytes += 2;
+                i++;
+            } else bytes += 2;
+        }
+        return bytes;
     }
-    return result;
+
+    // 只序列化一次各项正文。包装的 results 暂存未返回的占位项，计费时补齐正文之间的逗号。
+    function summary(succeeded, failed) {
+        var done = succeeded + failed;
+        var out = {
+            status: succeeded === queries.length ? "success" : (succeeded ? "partial" : "error"),
+            succeeded: succeeded, failed: failed, skipped: queries.length - done, results: []
+        };
+        if (out.skipped) {
+            out.truncated = true;
+            out.retryFrom = done;
+            out.message = "批次达到 24000 字节上限。从 queries[" + done + "] 起未返回，请单查该项或缩小范围，再分批查询后续项。";
+            for (var j = done; j < queries.length; j++) out.results.push({ status: "skipped", reason: "byteBudget" });
+        } else if (!succeeded) out.message = "所有子查询均失败，详见 results";
+        return out;
+    }
+    var batch = summary(0, 0);
+    var rows = [];
+    var used = 0;
+    for (var i = 0; i < queries.length; i++) {
+        var row, size;
+        try {
+            row = single(queries[i]);
+            size = jsonBytes(row);
+        } catch (e) {
+            row = { status: "error", message: String(e) };
+            size = jsonBytes(row);
+        }
+        var ok = row.status === "success";
+        var next = summary(batch.succeeded + (ok ? 1 : 0), batch.failed + (ok ? 0 : 1));
+        var commas = next.skipped ? i + 1 : i;
+        if (used + size + commas + jsonBytes(next) > limit) break;
+        rows.push(row);
+        used += size;
+        batch = next;
+    }
+    batch.results = rows.concat(batch.results);
+    return batch;
 }
 
 function queryEnvironment(args) {

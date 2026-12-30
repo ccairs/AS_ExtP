@@ -39,6 +39,9 @@
     // _writeChain 会与在途的旧快照乱序，旧快照后落位会回滚最新数据。
     // 用计数而非布尔：链上可排队多条写，逐条完成递减，避免前一条完成误清后一条的在途态
     var _writeInFlight = 0;
+    var _revision = 0;
+    var _savedRevision = 0;
+    var _historyOriginal, _summaryOriginal;
 
     function estimateTokens(text) {
         if (!text || typeof text !== 'string') return 0;
@@ -90,9 +93,13 @@
     }
 
     var _loadPromise = null;
+    var _loading = false;
+    var _historyLoaded = false;
+    var _summaryLoaded = false;
 
     function init() {
-        _loadPromise = _loadFromDisk();
+        _loading = true;
+        _loadPromise = _loadFromDisk().then(function () { _loading = false; });
         return _loadPromise;
     }
 
@@ -100,78 +107,45 @@
         return _loadPromise || Promise.resolve();
     }
 
-    // ── 原子写助手（对齐素材库 folderStoreMixin.js 的
-    // atomicWriteJson  定稿形态 + providerRegistry.js）──
-    // 先写 <file>.tmp 再 rename 到正式名，写盘瞬间崩溃不再留下半截 JSON——
-    // 原直写覆盖若被崩溃打断，下次启动 parse 失败即触发「静默重置」清空历史。
-    // rename 失败（Bridge 下线走 ExtendScript 回退时 File.rename 不能覆盖既有目标）
-    // 时绝不先删正式文件：旧文件挪 .recovery-<时间戳> 旁路，rename 成功才删旁路；
-    // 仍失败则新旧两份内容都留在盘上（tmp 改名 .recovery- 留存，失败时绝不清 tmp）。
-    // renameFile 不可用（降级环境/仅 mock writeFile 的旧测试）时回退直写。
-    function _atomicWriteFile(filePath, content) {
-        if (typeof AEFS.renameFile !== 'function') return AEFS.writeFile(filePath, content);
-        var tmpPath = filePath + '.tmp';
-        // 重试一旦启动，tmp 就可能成为新内容唯一副本——此后兜底不得再清理 tmp
-        var _inRetry = false;
-        var _recoverySeq = 0;
-        function _nextRecoveryPath() {
-            _recoverySeq = (_recoverySeq + 1) % 1000000000;
-            return filePath + '.recovery-' + Date.now() + '-' + _recoverySeq;
-        }
-        function _cleanupTmp() {
-            try { if (AEFS.deleteFile) AEFS.deleteFile(tmpPath).catch(function () {}); } catch (_) {}
-        }
-        // rename 失败兜底：tmp 是新内容唯一副本，绝不清理——改名 .recovery- 留存；
-        // 挪到旁路的旧正式文件尽力放回原位（放回失败则旧内容留在旁路名下）
-        function _preserveBothCopies(asidePath, movedOk) {
-            var keepPath = _nextRecoveryPath();
-            var park = AEFS.renameFile(tmpPath, keepPath).catch(function () {});
-            var restore = movedOk ? AEFS.renameFile(asidePath, filePath).catch(function () {}) : null;
-            return Promise.all([park, restore || Promise.resolve()]).then(function () { return false; });
-        }
-        return AEFS.writeFile(tmpPath, content).then(function (writeOk) {
-            if (!writeOk) return false;
-            return AEFS.renameFile(tmpPath, filePath).then(function (renameOk) {
-                if (renameOk) return true;
-                // rename 失败先复核 tmp 仍在——并发写交错时 tmp 缺失则放弃本次写入，
-                // 绝不删正式文件（否则毁掉并发者刚落位的好数据）
-                var recheck = (typeof AEFS.exists === 'function')
-                    ? AEFS.exists(tmpPath) : Promise.resolve(true);
-                return recheck.then(function (tmpAlive) {
-                    if (!tmpAlive) return false;
-                    // 旧正式文件先挪 .recovery-<时间戳> 旁路（而非直接删除），
-                    // rename 成功后才删旁路旧文件；仍失败则两份内容都留在盘上
-                    var asidePath = _nextRecoveryPath();
-                    _inRetry = true;
-                    var moveAside = AEFS.renameFile(filePath, asidePath).then(function (ok) { return ok; },
-                        function () { return false; });
-                    return moveAside.then(function (movedOk) {
-                        return AEFS.renameFile(tmpPath, filePath).then(function (retryOk) {
-                            if (!retryOk) return _preserveBothCopies(asidePath, movedOk);
-                            if (movedOk && AEFS.deleteFile) {
-                                try { AEFS.deleteFile(asidePath).catch(function () {}); } catch (_) {}
-                            }
-                            return true;
-                        }, function () {
-                            return _preserveBothCopies(asidePath, movedOk);
-                        });
-                    });
-                });
-            });
-        }).catch(function () {
-            if (!_inRetry) _cleanupTmp();   // 重试阶段 tmp 是唯一副本，绝不清理
-            return false;
-        });
+    function recoverForMigration() {
+        if (_loading) return whenReady();
+        if (_readFailed && !_destroyed && !_isSummarizing && !_isCompactingSummary) return init();
     }
 
-    // ── 损坏文件备份助手（对齐 providerRegistry.js 的 _backupCorruptProvidersFile 模式）──
-    // parse 失败先把损坏原件改名备份（<file>.corrupt-<时间戳>）再重置——否则随后的
-    // 防抖重写把空内存态覆盖回原路径，损坏原件不可恢复。备份失败仅告警不中断重置
-    // （renameFile 不可用的降级环境跳过备份）。
-    function _backupCorruptFile(filePath) {
-        if (typeof AEFS.renameFile !== 'function') return Promise.resolve(false);
-        var corruptBakPath = filePath + '.corrupt-' + Date.now();
-        return AEFS.renameFile(filePath, corruptBakPath).then(function () {
+    // 写入回执和立即回读都失败时，下一次提交前只接受原文或上次实际送出的内容。
+    var _unconfirmed = Object.create(null);
+    function _prepareWrite(filePath, content, original, observed) {
+        var last = _unconfirmed[filePath];
+        if (last) {
+            if (observed === last.content) original = last.content;
+            else if (observed === last.original) original = last.original;
+            else return null;
+        }
+        _unconfirmed[filePath] = { original: original, content: content };
+        return original === null ? { exclusive: true } : { atomic: true, expectedContent: original };
+    }
+
+    async function _atomicWriteFile(filePath, content, original) {
+        try {
+            var prior = _unconfirmed[filePath] && AEFS.readFileResult && await AEFS.readFileResult(filePath);
+            var observed = prior && prior.ok ? prior.data : prior && prior.error && prior.error.code === 'NOT_FOUND' ? null : undefined;
+            var options = _prepareWrite(filePath, content, original, observed);
+            if (!options) return false;
+            if (await AEFS.writeFile(filePath, content, options) !== true) {
+                if (original === content || !AEFS.readFileResult) return false;
+                var read = await AEFS.readFileResult(filePath);
+                if (!read || !read.ok || read.data !== content) return false;
+            }
+            delete _unconfirmed[filePath];
+            return true;
+        } catch (_) { return false; }
+    }
+
+    function _backupCorruptFile(filePath, raw) {
+        var corruptBakPath = filePath + '.corrupt-' + Date.now() + '-' + Math.random().toString(36).slice(2);
+        var backup = AEFS.writeFile(corruptBakPath, raw, { exclusive: true });
+        return backup.then(function (ok) {
+            if (!ok) return false;
             console.warn('[petHistory] 损坏文件已备份到: ' + corruptBakPath);
             return true;
         }).catch(function (e) {
@@ -189,9 +163,12 @@
         // 捕获 clear() 代际：读盘在途时用户清空历史（clear 已同步写空盘），
         // 迟到的磁盘旧数据整体作废，不得 concat 复活已清空的消息/摘要
         var epoch = _clearEpoch;
+        var retry = _readFailed;
 
         try {
-            var tasks = [_readFileTriState(histPath).then(function (res) {
+            // 两份文件独立恢复，已合并的历史不能因摘要读取失败而重复插入。
+            var tasks = [];
+            if (!_historyLoaded) tasks.push(_readFileTriState(histPath).then(function (res) {
                 if (_clearEpoch !== epoch) return;  // 加载期间已 clear：磁盘旧数据作废
                 if (res.status === 'failed') {
                     // 通道故障/拒绝：置读失败态（拒绝覆盖写）；连读都读不到故无法留
@@ -199,9 +176,11 @@
                     _markReadFailed(res.message);
                     return;
                 }
-                if (res.status !== 'ok' || !res.content) return;
+                _historyOriginal = res.status === 'notfound' ? null : res.content;
+                if (res.status === 'notfound') { _historyLoaded = true; return; }
                 try {
-                    var loaded = JSON.parse(res.content) || [];
+                    var loaded = JSON.parse(res.content);
+                    if (!Array.isArray(loaded)) throw new Error('Invalid history');
                     // 加载期间可能有新 addMessage，合并而非覆盖
                     if (Array.isArray(loaded) && loaded.length > 0) {
                         // 旧消息可能无 id，补上以便支持单条删除
@@ -212,30 +191,43 @@
                         }
                         _messages = loaded.concat(_messages);
                     }
+                    _historyLoaded = true;
                 } catch (e) {
+                    if (retry) return;
                     // JSON 损坏：保留加载期间新 add 的内存消息（不清空），
                     // 并安排重写修复损坏文件，否则下次启动仍加载失败
                     console.warn('[petHistory] history.json parse failed, resetting: ' + e);
                     // 重置前先把损坏原件改名备份（history.json.corrupt-<时间戳>），
                     // 否则重写把内存态覆盖回原路径后原件不可恢复；备份 settle 后再
                     // 安排重写，保证「备份先行」——重写的 rename 不与备份的 rename 交错
-                    _backupCorruptFile(histPath).then(function () {
+                    return _backupCorruptFile(histPath, res.content).then(function (ok) {
+                        if (!ok) return _markReadFailed('损坏文件备份失败');
+                        _historyLoaded = true;
                         _scheduleWrite();
                     });
                 }
-            })];
-            if (sumPath) {
+            }));
+            if (sumPath && !_summaryLoaded) {
                 tasks.push(_readFileTriState(sumPath).then(function (res) {
                     // 同 history.json 分支的代际守卫：读盘在途时 clear() 已同步写空盘，
                     // 迟到的磁盘旧摘要不得回写 _summary（否则清空语义被静默破坏，
                     // 复活的摘要还会经下一次防抖写盘持久化回磁盘）
                     if (_clearEpoch !== epoch) return;  // 加载期间已 clear：磁盘旧摘要作废
                     if (res.status === 'failed') { _markReadFailed(res.message); return; }
-                    if (res.status === 'ok' && res.content) _summary = res.content;
+                    _summaryOriginal = res.status === 'notfound' ? null : res.content;
+                    if (res.status === 'ok' && res.content) {
+                        _summary = res.content + (_summary ? '\n' + _summary : '');
+                    }
+                    _summaryLoaded = true;
                 }));
             }
             // 全链异常兜底：意外 reject 也按读失败处理（保守——宁可拒绝写不可覆盖原文件）
-            return Promise.all(tasks).catch(function (e) {
+            return Promise.all(tasks).then(function () {
+                if (_historyLoaded && _summaryLoaded) {
+                    _readFailed = false;
+                    _readFailNotified = false;
+                }
+            }).catch(function (e) {
                 _markReadFailed((e && e.message) || String(e));
             });
         } catch (e) {
@@ -298,10 +290,18 @@
 
     function _scheduleWrite() {
         if (_destroyed) return;
+        _revision++;
         if (_writeTimer) clearTimeout(_writeTimer);
-        _writeTimer = setTimeout(function () {
+        var timer = setTimeout(async function () {
+            if (_loading) {
+                await whenReady();
+                if (_writeTimer === timer) _scheduleWrite();
+                return;
+            }
+            _writeTimer = null;
             _writeToDisk();
         }, 2000);
+        _writeTimer = timer;
     }
 
     function _writeToDisk() {
@@ -324,17 +324,16 @@
             console.warn('[petHistory] JSON.stringify failed: ' + e);
             return;
         }
-        // 快照仍在调用时捕获（语义不变），AEFS 写入排进 _writeChain 串行执行，
-        // 保证并发触发的多条写链按发起顺序落盘（后发快照永远最后落位，不被旧快照回滚）
-        var run = _writeChain.then(function () {
-            // 加 .catch 防止 mkdir/writeFile reject 时 unhandledrejection
-            // writeFile 需 return 进 Promise 链，否则写失败时产生 unhandledrejection
-            // history/summary 均改走 .tmp→rename 原子写，写盘瞬间崩溃不再留半截 JSON
-            return AEFS.mkdir(dir).then(function () {
-                return _atomicWriteFile(histPath, histStr);
-            }).then(function () {
-                if (sumPath) return _atomicWriteFile(sumPath, _summary || '');
-            });
+        var revision = _revision;
+        var summary = _summary || '';
+        var run = _writeChain.then(async function () {
+            if (revision <= _savedRevision) return;
+            await AEFS.mkdir(dir);
+            if (!await _atomicWriteFile(histPath, histStr, _historyOriginal)) return;
+            _historyOriginal = histStr;
+            if (sumPath && !await _atomicWriteFile(sumPath, summary, _summaryOriginal)) return;
+            _summaryOriginal = summary;
+            _savedRevision = revision;
         });
         _writeInFlight++;
         // 吞掉错误防止链断裂（对齐 sessionStore 模式）：失败仅告警，后续写入仍能排队
@@ -343,38 +342,33 @@
         }).then(function () { _writeInFlight--; });
     }
 
-    // 同步原子写（仅面板卸载 flush 用，与 petSettings._syncAtomicWrite 同构）：
-    // writeFileSync(tmp) → renameFileSync 落位；rename 失败尽力直写正式名。
-    // 同步原语缺失（旧 mock/降级 AEFS）或写失败返回 false，由调用方回落异步链
-    function _syncAtomicWrite(filePath, content) {
-        var tmpPath = filePath + '.tmp';
-        if (typeof AEFS.renameFileSync === 'function') {
-            if (AEFS.writeFileSync(tmpPath, content) && AEFS.renameFileSync(tmpPath, filePath)) return true;
-            return !!AEFS.writeFileSync(filePath, content);
-        }
-        return !!AEFS.writeFileSync(filePath, content);
+    function _syncAtomicWrite(filePath, content, original) {
+        try {
+            var observed = _unconfirmed[filePath] && AEFS.readFileSync && AEFS.readFileSync(filePath, { quietNotFound: true });
+            var options = _prepareWrite(filePath, content, original, observed);
+            if (!options) return false;
+            if (AEFS.writeFileSync(filePath, content, options) !== true &&
+                (original === content || !AEFS.readFileSync || AEFS.readFileSync(filePath, { quietNotFound: true }) !== content)) return false;
+            delete _unconfirmed[filePath];
+            return true;
+        } catch (_) { return false; }
     }
 
-    // 面板卸载前落盘（main.js beforeunload → petIndex.flush → controller.flush）：
-    // 取消防抖窗口后优先同步写 history+summary（AEFS.writeFileSync → renameFileSync，
-    // Bridge 同步 XHR / cep.fs 原生同步调用，beforeunload 内可完成）；同步原语不可用
-    // 或已有异步写在途（同步写绕过 _writeChain 会与在途旧快照乱序）时回落异步链，
-    // 该分支落盘与否取决于异步通道能否在卸载窗口内完成（边界如实记录）。
-    // 不置 _destroyed、不清内存——beforeunload 可能被取消（用户取消关闭面板），
-    // 模块须保持可用（对齐 engine/bootstrap.js sessionStore.flush 语义）
-    function flush() {
-        if (_destroyed) return false;
+    // 迁移准备必须在返回前完成写入，不能在拒绝迁移后再排队写盘。
+    function flush(opts) {
+        if (_destroyed || _loading) return false;
         if (_writeTimer) { clearTimeout(_writeTimer); _writeTimer = null; }
         if (_readFailed) {
             console.warn('[petHistory] 读取失败态：拒绝覆盖写 history/summary（flush 跳过）');
             return false;
         }
+        if (_revision === _savedRevision) return true;
         var histPath = _getFilePath(HISTORY_FILE);
         var sumPath = _getFilePath(SUMMARY_FILE);
         var syncable = histPath && typeof AEFS !== 'undefined' &&
             typeof AEFS.writeFileSync === 'function' && !_writeInFlight;
         if (!syncable) {
-            _writeToDisk();
+            if (!(opts && opts.migration)) _writeToDisk();
             return false;
         }
         var histStr;
@@ -386,13 +380,16 @@
         }
         var dir = histPath.substring(0, histPath.lastIndexOf('/'));
         try { if (typeof AEFS.mkdirSync === 'function') AEFS.mkdirSync(dir); } catch (_) {}
-        var ok = _syncAtomicWrite(histPath, histStr);
-        if (sumPath) ok = _syncAtomicWrite(sumPath, _summary || '') && ok;
-        if (!ok) {
-            _writeToDisk();
-            return false;
+        if (_syncAtomicWrite(histPath, histStr, _historyOriginal)) {
+            _historyOriginal = histStr;
+            if (!sumPath || _syncAtomicWrite(sumPath, _summary || '', _summaryOriginal)) {
+                _summaryOriginal = _summary || '';
+                _savedRevision = _revision;
+                return true;
+            }
         }
-        return true;
+        if (!(opts && opts.migration)) _writeToDisk();
+        return false;
     }
 
     function addMessage(role, content, toolCalls) {
@@ -681,7 +678,7 @@
         // 读失败保护态下内存历史不完整（读盘未成功），且 _writeToDisk/flush 一律
         // 拒绝落盘——若仍清空内存并发 history:deleted，界面清空而磁盘保留原文件，
         // 属谎报清空成功。此处直接拒绝（不清内存、不发事件），返回原因由 UI 明确提示。
-        if (_readFailed) {
+        if (_loading || _readFailed) {
             console.warn('[petHistory] 读取失败态：拒绝清空（内存历史不完整且已暂停写入，暂不能清空）');
             return { ok: false, reason: AEI18n.t('当前历史未成功读取，已暂停写入，暂不能清空') };
         }
@@ -693,6 +690,7 @@
         // 防迟到的磁盘旧数据复活已清空的消息/摘要——该代际必须在此递增（否则
         // 从未被递增，两处守卫均为死代码——清空后旧数据照常复活）
         _clearEpoch++;
+        _revision++;
         // 若摘要 LLM 调用进行中，标记中止，避免回调把旧消息"复活"
         if (_isSummarizing) {
             _summarizeAborted = true;
@@ -715,6 +713,10 @@
     return {
         init: init,
         whenReady: whenReady,
+        recoverForMigration: recoverForMigration,
+        getMigrationRevision: function () {
+            return _destroyed || _readFailed || _writeInFlight || _isSummarizing || _isCompactingSummary ? null : _revision;
+        },
         addMessage: addMessage,
         deleteMessage: deleteMessage,
         getRecentMessages: getRecentMessages,

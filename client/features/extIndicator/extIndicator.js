@@ -40,6 +40,8 @@
     var metaNode = null;
     var disposed = false;
     var subscribed = false;   // onSettingsChange 无取消订阅 API，只能保证不重复登记
+    var watchedRegistry = null;
+    var unwatchRegistry = null;
     // 滚动状态：rolling = 一段滚动进行中；pendingTarget = 滚动中收到的最新目标（合并用）
     var rolling = false;
     var pendingTarget = null;
@@ -91,7 +93,10 @@
         capsule.appendChild(hl);
         capsule.appendChild(metaNode);
         wrapNode.appendChild(capsule);
-        d.body.appendChild(wrapNode);
+        // 提示存在时通过兄弟选择器给窄屏导航让位，卸载节点时同步还原布局。
+        var app = d.querySelector && d.querySelector('body > .app');
+        if (app) d.body.insertBefore(wrapNode, app);
+        else d.body.appendChild(wrapNode);
 
         // 新节点从静态行开始：抑制标志必须复位（否则上次调用中断留下的 true
         // 会让 meta 一直不显示）
@@ -267,6 +272,32 @@
         return null;
     }
 
+    // 工具注册表变化时重算工具数：工具可能在指示器挂载之后才注册或注销。
+    function watchToolRegistry() {
+        var registry = global.AE_LLM && global.AE_LLM.toolRegistry;
+        if (!registry || typeof registry.onChange !== 'function' || registry === watchedRegistry) return;
+        unwatchToolRegistry();
+        var off;
+        try {
+            off = registry.onChange(function () {
+                if (!disposed) refreshText();
+            });
+        } catch (e) {
+            console.warn('[ext-indicator] 工具注册表订阅失败: ' + (e && e.message));
+            return;
+        }
+        watchedRegistry = registry;
+        unwatchRegistry = (typeof off === 'function') ? off : null;
+    }
+
+    function unwatchToolRegistry() {
+        if (typeof unwatchRegistry === 'function') {
+            try { unwatchRegistry(); } catch (_) {}
+        }
+        unwatchRegistry = null;
+        watchedRegistry = null;
+    }
+
     // 与 extPolicy.effectiveTier（extPolicy.js:188-191）同口径：auto 单独一档，
     // 其余（含 conservative）归一为「平衡」——conservative ≡ balanced。
     // 与 toolsCount 对称的兜底：getTier → ensureLoaded → loadSettings（读 localStorage），
@@ -319,6 +350,7 @@
             p.onSettingsChange(onChange);
             subscribed = true;
         }
+        watchToolRegistry();
         sync();
     }
 
@@ -326,6 +358,7 @@
     // 故 dispose 用失效标记实现：置位后 onChange 直接返回，init() 清除该标记。
     function dispose() {
         disposed = true;
+        unwatchToolRegistry();
         unmount();
     }
 

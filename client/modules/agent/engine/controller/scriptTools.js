@@ -187,6 +187,20 @@
             if (store) { try { store.recordWrite(PREVIEW_AREA, currentPreviewText(), (state && state.callerId) || ''); } catch (_) {} }
         }
 
+        function gateRejectionMessage(gate, script, isEdit) {
+            var e = gate.error || {};
+            if (e.construct !== 'SyntaxError' && !e.syntaxError) return 'AST 门拒绝提交：' + gate.displayText;
+            var message = '提交失败，位置以' + (isEdit ? '合并并规整后' : '规整后') + '的脚本为准：' + gate.displayText;
+            if (!(e.line > 0)) return message;
+            // 按 Acorn 的行终止符取报错行；长行保留报错列附近的内容。
+            var line = script.split(/\r\n|[\n\r\u2028\u2029]/, e.line)[e.line - 1];
+            if (line == null) return message;
+            var width = 160;
+            var start = Math.max(0, Math.min((e.column || 0) - width / 2, line.length - width));
+            var end = start + width;
+            return message + '\n报错行：' + (start ? '…' : '') + line.slice(start, end) + (end < line.length ? '…' : '');
+        }
+
         function buildSubmitScriptHandler() {
             return async function(args, execCtx) {
                 args = args || {};
@@ -276,7 +290,7 @@
                 if (global.AE_LLM && typeof global.AE_LLM._runSandboxedScript === 'function') {
                     var _gatePre = global.AE_LLM._runSandboxedScript(finalScript, { source: 'llm-preview' });
                     if (!_gatePre.ok) {
-                        return { success: false, result: JSON.stringify({ status: 'error', message: 'AST 门拒绝提交：' + _gatePre.displayText }) };
+                        return { success: false, result: JSON.stringify({ status: 'error', message: gateRejectionMessage(_gatePre, finalScript, isEdit) }) };
                     }
                 }
                 // 审查层：**外接通道跳过**。

@@ -90,7 +90,6 @@
         var checkLabel = opts && opts.checkLabel ? String(opts.checkLabel) : '';
         // 统一 type 枚举（对齐 toast 模式）：'confirm'(默认，普通黄色) | 'danger'(红色危险)。
         // 危险形态完全由 type 控制，通过叠加 danger-confirm 类切换红色背景/按钮/顶条 + danger 音效。
-        // type 仅作枚举，音效与枚举解耦：danger→danger 音效，其余→soft 音效。
         var isDanger = type === 'danger';
         // showConfirm 内部 HTML 转义：转义 & < > "（引号防属性/事件注入）。
         // title/message 可能含外部数据（AE 脚本异常、文件名、工具名等），进 innerHTML 前必须转义。
@@ -101,7 +100,7 @@
                 .replace(/>/g, '&gt;')
                 .replace(/"/g, '&quot;');
         }
-        if (typeof aeBeep === 'function') aeBeep(isDanger ? 'danger' : 'warn');
+        if (typeof aeBeep === 'function') aeBeep(isDanger ? 'danger' : 'receive');
             const mask = document.getElementById('confirmModal');
             const titleEl = document.getElementById('confirmTitle');
             const messageEl = document.getElementById('confirmMessage');
@@ -230,6 +229,7 @@
             var finish = function (value) {
                 cleanup();
                 resolve(checkLabel ? { ok: value, checked: !!(checkEl && checkEl.checked) } : value);
+                if (typeof aeBeep === 'function') aeBeep(value ? 'select' : 'close');
                 _modalSettled();
             };
 
@@ -286,6 +286,7 @@
             messageEl.innerHTML = '';
             messageEl.appendChild(ta);
             mask.style.display = 'flex';
+            if (typeof aeBeep === 'function') aeBeep('open');
             requestAnimationFrame(() => {
                 mask.style.opacity = '1';
                 const modal = mask.querySelector('.modal');
@@ -321,6 +322,7 @@
             var finish = function (value) {
                 cleanup();
                 resolve(value);
+                if (typeof aeBeep === 'function') aeBeep(value === null ? 'close' : 'select');
                 _modalSettled();
             };
 

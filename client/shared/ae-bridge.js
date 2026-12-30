@@ -3,7 +3,7 @@
  *
  * 启动共享 Bridge Server，注册 MCP 进程管理 WebSocket 处理器。
  *
- * 启动方式：node client/shared/ae-bridge.js
+ * 由 AE 面板启动并交接令牌。
  */
 
 var cp = require('child_process');
@@ -456,7 +456,11 @@ function handleStopAll(msg, socket) {
 
 // ext-mcp-relay 必须先于 MCP 处理器注册：_client_disconnected 事件 relay 返回 false
 // 继续流转到 MCP 处理器，两个模块各自清理自己的 socket 表，互不遗漏。
-var extMcpRelay = require('./ext-mcp-relay.js').createExtMcpRelay(bridge);
+// 面板 hello 时写唤醒信号：面板打开前 ext-mcp-server 没有连接可收广播，靠它即时发现 Bridge。
+var extWakeSignal = require('./extWakeSignal.js');
+var extMcpRelay = require('./ext-mcp-relay.js').createExtMcpRelay(bridge, {
+    notifyPanelReady: extWakeSignal.writePanelReady
+});
 bridge.addWsHandler(function (msg, socket) {
     return extMcpRelay.handle(msg, socket);
 });

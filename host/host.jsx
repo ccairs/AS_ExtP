@@ -198,7 +198,7 @@ function getBridgeToken() {
 // 匹配，不碰清扫报告、预览帧与日志（日志另有体积上限）。多实例探测脚本
 //（ae_extp_axdetect_*.axd，正常路径用后即删）按同一模式收陈旧
 // 残留；多实例标记 ae_extp_multi_instance.json **不在此列**——它是面板读取的信号，
-// 生命周期由启动检测/复核与面板 10 分钟过期清理管理，不属于"写完即弃"的交接件。
+// 宿主维护其内容，面板只读取有效期内的标记。
 // ⚠️ AEFS 例外：此处用裸 File.remove()，因为本函数
 // 属于**启动链**——它跑的时机正是「桥还没有」的时候，而 AEFS 是面板侧模块、删接口依赖桥/CEP，
 // 结构上不可能在此调用；作用域已收窄到三处已知 handoff 目录 + 精确文件名 + 只删文件 + mtime 门槛。
@@ -218,7 +218,7 @@ function _sweepHandoffLeftovers(dir) {
         try { nm = String(it.name); } catch (_) {}
         // 名字分两类：① 既有 token/vbs 交接件（历史模式保持原样，AEFS 删除审计逐字钉住）；
         // ② 多实例探测脚本（.axd，写完即弃）。标记 ae_extp_multi_instance.json 不在此列——
-        // 它是面板读取的信号，由启动检测/复核与面板过期清理管理。
+        // 宿主维护标记，面板只读。
         var isHandoffLeftover = /^(ae_extp_bridge_token_[a-z0-9]+\.tmp|ae_bridge_[0-9]+\.vbs)$/i.test(nm);
         var isAxProbeLeftover = /^ae_extp_axdetect_[0-9a-z]+\.axd$/i.test(nm);
         if (!isHandoffLeftover && !isAxProbeLeftover) continue;
@@ -503,29 +503,56 @@ function _runAxDetectionProbe(dir) {
     return res;
 }
 
-// 写标记：{"ts":毫秒,"iso":"本地ISO","selfPid":N,"pids":[其它 AE 的 PID]}
-function _writeMultiInstanceMarker(dir, others, selfPid) {
-    if (!dir) return false;
+// 交接标记仅接受宿主输出的 ASCII 格式。单实例状态不含时间戳，面板会忽略它。
+var _SINGLE_INSTANCE_MARKER = '{"asExtP":"single"}';
+function _isInstanceMarker(raw) {
+    var body = raw.replace(/ +$/, "");
+    if (body === _SINGLE_INSTANCE_MARKER) return true;
+    var m = /^\{"ts":([1-9]\d{12}),"iso":"(\d{4}-\d\d-\d\dT\d\d:\d\d:\d\dZ?)","selfPid":\d{1,10},"pids":\[[1-9]\d{0,9}(,[1-9]\d{0,9})*\]\}$/.exec(body);
+    if (!m) return false;
+    var d = new Date(Number(m[1]));
+    if (_isoUtc(d) === m[2]) return true;
+    var local = new Date(d.getTime() - d.getTimezoneOffset() * 60000);
+    return _isoUtc(local).slice(0, -1) === m[2];
+}
+
+// 使用同一编辑句柄核验并更新，避免按文件名删除或截断。较短的 JSON 用空格覆盖尾部。
+function _updateInstanceMarker(dir, next) {
+    if (!dir || next.length > 4096) return false;
     var f = new File(_multiInstanceMarkerPath(dir));
-    var ok = false;
+    var opened = false;
     try {
-        if (f.open("w")) {
-            var now = new Date();
-            ok = f.write('{"ts":' + now.getTime() + ',"iso":"' + _isoUtc(now) + '","selfPid":'
-                + (selfPid || 0) + ',"pids":[' + others.join(",") + ']}');
-            f.close();
+        var present = f.exists;
+        if ((!present && next === _SINGLE_INSTANCE_MARKER) || f.alias || f.parent.alias ||
+            (f.parent.parent && f.parent.parent.alias)) return false;
+        if (present && (!f.length || f.length > 4096)) return false;
+        if (!f.open("e")) return false;
+        opened = true;
+        f.encoding = "BINARY";
+        var size = f.length;
+        if (f.alias || size > 4096 || (present && !size) || (!present && size !== 0)) return false;
+        if (size) {
+            if (!f.seek(0, 0)) return false;
+            var raw = f.read(size);
+            if (f.error || raw.length !== size || !_isInstanceMarker(raw)) return false;
+            if (raw.replace(/ +$/, "") === next) return true;
+            while (next.length < size) next += " ";
         }
-    } catch (_) { ok = false; }
-    return !!ok;
+        if (f.length !== size || !f.seek(0, 0)) return false;
+        return !!f.write(next);
+    } catch (_) { return false; }
+    finally { if (opened) { try { f.close(); } catch (_) {} } }
+}
+
+function _writeMultiInstanceMarker(dir, others, selfPid) {
+    var now = new Date();
+    var body = '{"ts":' + now.getTime() + ',"iso":"' + _isoUtc(now) + '","selfPid":'
+        + (selfPid || 0) + ',"pids":[' + others.join(",") + ']}';
+    return _isInstanceMarker(body) && _updateInstanceMarker(dir, body);
 }
 
 function _clearMultiInstanceMarker(dir) {
-    if (!dir) return false;
-    try {
-        var f = new File(_multiInstanceMarkerPath(dir));
-        if (!f.exists) return false;
-        return !!f.remove();
-    } catch (_) { return false; }
+    return _updateInstanceMarker(dir, _SINGLE_INSTANCE_MARKER);
 }
 
 // 把一次探测结果落到标记上。返回 "MULTI" / "SINGLE" / "UNKNOWN"：
@@ -545,8 +572,8 @@ function _applyMultiInstanceDetection(dir, res) {
             + "), marker " + (wrote ? "written" : "WRITE FAILED") + " pids=" + others.join(","));
         return "MULTI";
     }
-    _clearMultiInstanceMarker(dir);
-    _dbgLog("[multiInstance] single AfterFX, marker cleared");
+    var cleared = _clearMultiInstanceMarker(dir);
+    _dbgLog("[multiInstance] single AfterFX, marker " + (cleared ? "cleared" : "unchanged"));
     return "SINGLE";
 }
 

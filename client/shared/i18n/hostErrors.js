@@ -31,6 +31,9 @@
         { key: '目标目录不在数据目录下，拒绝执行: {path}', param: 'path' },
         { key: '无法创建目标目录: {path}', param: 'path' },
         { key: '工程副本复制到目标失败: {path}', param: 'path' },
+        { key: '工程副本路径无效: {path}', param: 'path' },
+        { key: '无法还原素材引用，已停止保存: {name}', param: 'name' },
+        { key: '保存 .aep 失败' },
         { key: '保存临时副本失败: {path}', param: 'path' },
         { key: '导出副本复制到目标失败: {path}', param: 'path' },
         { key: '导出仍在进行中，请等待当前导出完成' },
@@ -39,6 +42,12 @@
         { key: '图层已变更，批量中止' },
         // ── 工程素材（host/api/projectAssetApi.jsx）──
         { key: 'targetFolder 必填' },
+        { key: '当前工程已变化，已取消导出' },
+        { key: '导出目标不能是原工程' },
+        { key: '无法确认原工程已保存，已取消导出' },
+        { key: '临时文件已存在: {path}', param: 'path' },
+        { key: '临时文件名无效' },
+        { key: '当前工程已变化或存在未保存的修改，无法回切' },
         { key: '临时目录未指定或不在数据目录下，拒绝执行' },
         { key: '打开临时副本失败' },
         { key: 'compName/targetFolder 必填' },
@@ -94,8 +103,8 @@
         { key: "[AE_LLM] runScriptSandboxed 拒绝执行：脚本含沙箱逃逸/系统调用/网络通信/延迟执行/实例危险操作标识符（__ael/__aeS/_OF/_OD/$.evalFile/$.global/callSystem/BridgeTalk/Socket/scheduleTask/runScriptFromFile/.execute(/.changePath(/.getFiles()[）。热盒脚本一律沙箱执行（hotbox scripts are always sandboxed）：system.callSystem/BridgeTalk/Socket 即使经字符串拼接绕过本预检，运行时 shadow 也会以 System call disabled / BridgeTalk disabled / Socket disabled 拦截。app.scheduleTask 可在 shadow 恢复后延迟执行任意代码（时间窗绕过双层防线），禁止调用；脚本自带撤销组（beginUndoGroup/endUndoGroup）不再拦截——检测到即跳过框架外层包裹，撤销语义由脚本自负。File/Folder 实例的 execute()（启动任意可执行文件）一律拒绝；changePath()（真实例改指任意路径，敏感读取链一环）一律拒绝；Folder.getFiles()[ 立即索引形态拒绝——Folder.temp 等静态访问器与 getFiles 返回条目已包装为只读安全实例（写/删/改名/复制/执行拦截，读放行）。" }
     ];
 
-    // 宿主失败协议前缀：宿主返回 "ERROR:<msg>"，调用方按该前缀判失败，故不参与查表。
-    var ERROR_PREFIX = 'ERROR:';
+    // 宿主协议和 Error.toString() 的前缀不参与查表，显示时保留原样。
+    var ERROR_PREFIX = /^(?:ERROR:|Error:)[ \t]*/;
 
     // 前缀表在加载期算一次（key 是静态数据，不随语言变化）。
     var _table = [];
@@ -119,15 +128,12 @@
     }
 
     // 解析宿主消息 → { key, params, prefix } 或 null（未命中）。纯函数，便于单测。
-    // prefix 是原始文本的失败协议前缀（"ERROR:" 或空串），由 localize 原样加回。
     function resolve(message) {
         var text = _text(message);
         if (!text) return null;
-        var prefix = '';
-        if (text.slice(0, ERROR_PREFIX.length) === ERROR_PREFIX) {
-            prefix = ERROR_PREFIX;
-            text = text.slice(ERROR_PREFIX.length);
-        }
+        var match = ERROR_PREFIX.exec(text);
+        var prefix = match ? match[0] : '';
+        text = text.slice(prefix.length);
         if (!text) return null;
         for (var i = 0; i < _table.length; i++) {
             var row = _table[i];

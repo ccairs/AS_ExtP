@@ -22,13 +22,13 @@ AS_ExtP wird unter der MIT-Lizenz veröffentlicht (siehe [LICENSE](../LICENSE)).
 
 > Dieses Projekt ist an der Verteilung dieser Binärdatei nicht beteiligt und übernimmt daraus keine GPL-Vertriebspflichten; nach erfolgreicher Installation gibt das Skript eine GPL-Zeile aus und belässt die Upstream-Lizenztexte in `vendor/ffmpeg/`. Wer ein Verzeichnis mit ffmpeg weitergibt, muss die Pflichten aus GPL-3.0-or-later selbst erfüllen (Lizenz beilegen, zugehörigen Quellcode bereitstellen).
 
-### Node.js 22.23.2 – MIT
+### Node.js 22.24.0 – MIT
 
 | Punkt | Beschreibung |
 | --- | --- |
 | Vertriebsform | Wird mit dem vollständigen Release-Paket verteilt (im Quellcode-Repository nicht enthalten; bei einem Quellcode-Klon Node ≥ 20.18 selbst installieren) |
 | Ort | `vendor/node/node.exe` |
-| Lizenzvolltext | `vendor/node/LICENSE` – das Original aus dem offiziellen `node-v22.23.2-win-x64.zip`, einschließlich der Lizenzhinweise der in Node eingebauten Komponenten. Das Installationsskript prüft das Distributionspaket mit der festgelegten SHA-256 `1177b413…` (`tools/install.bat`, `tools/check-env.bat`); der Wert stimmt mit der `SHASUMS256.txt` des Upstream überein; die `node.exe` im Paket hat denselben Hash wie die `node.exe` in diesem Verzeichnis (`0d0f5e39…`) |
+| Lizenzvolltext | `vendor/node/LICENSE` – das Original aus dem offiziellen `node-v22.24.0-win-x64.zip`, einschließlich der Lizenzhinweise der in Node eingebauten Komponenten. Das Installationsskript prüft das Distributionspaket mit der festgelegten SHA-256 `4263b6f7…` (`tools/install.bat`, `tools/check-env.bat`); der Wert stimmt mit der `SHASUMS256.txt` des Upstream überein; die `node.exe` im Paket hat denselben Hash wie die `node.exe` in diesem Verzeichnis (`f691be79…`) |
 | Zweck | Laufzeit für die lokale Bridge und den stdio-MCP-Server |
 
 ## 2. npm-Abhängigkeiten (`vendor/node_modules/`, mit dem vollständigen Release-Paket verteilt)
@@ -51,7 +51,7 @@ Außer den in der Tabelle mit ※ markierten Paketen enthalten alle Paketverzeic
 | jszip | 3.10.1 | MIT OR GPL-3.0-or-later (dieses Projekt nutzt es unter MIT) |
 | lie | 3.3.0 | MIT |
 | lop | 0.4.2 | BSD-2-Clause |
-| mammoth | 1.12.1 | BSD-2-Clause |
+| mammoth | 1.12.3 | BSD-2-Clause |
 | option | 0.2.4 | BSD-2-Clause |
 | pako | 1.0.11 | MIT AND Zlib ※ (das Paket enthält nur den MIT-Text, der vollständige Zlib-Text steht im Anhang) |
 | path-is-absolute | 1.0.1 | MIT |

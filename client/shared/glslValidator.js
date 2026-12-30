@@ -61,6 +61,22 @@
       'uniform vec3 uLightDir[8];\n' +
       'uniform vec3 uLightColor[8];\n' +
       'uniform vec4 uLightParams[8];\n' +
+      // 蒙版数据内置（与宿主 renderer.cpp 同步）：iMask 为当前层蒙版合成后的覆盖度；
+      // uMask* 为几何/参数（至多 4 个蒙版、每蒙版 32 顶点）。面板无 AE 蒙版，预览里
+      // iMask 恒 1、uMaskCount 恒 0。
+      'uniform sampler2D iMask;\n' +
+      'uniform float uMaskCount;\n' +
+      'uniform float uMaskTruncated;\n' +
+      'uniform float uMaskMode[4];\n' +
+      'uniform float uMaskInverted[4];\n' +
+      'uniform float uMaskOpacity[4];\n' +
+      'uniform vec2 uMaskFeather[4];\n' +
+      'uniform float uMaskExpansion[4];\n' +
+      'uniform float uMaskClosed[4];\n' +
+      'uniform float uMaskVertexCount[4];\n' +
+      'uniform vec2 uMaskVertices[128];\n' +
+      'uniform vec2 uMaskInTangent[128];\n' +
+      'uniform vec2 uMaskOutTangent[128];\n' +
       // 迭代趟内置（与宿主 renderer.cpp buildFragmentSource 同步）：
       // 帧内多趟 ping-pong 迭代。iPrev = 上一趟输出（第 0 趟 = 输入图层）；
       // uIter = 当前趟号（0 基；主趟取趟数本身）；uIterCount = 本帧总趟数。

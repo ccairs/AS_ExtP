@@ -509,11 +509,10 @@
         } catch (_) { return false; }
     }
 
-    // 转码缓存体积（AEFS.listFilesWithSize 只走 Bridge；不可用返回 null）。
-    // 只统计 tc_*.webm 产物，与清缓存按钮的过滤口径一致。
     function _queryCacheSize(dir) {
         var AEFS = global.AEFS;
-        if (!AEFS || typeof AEFS.listFilesWithSize !== 'function') return Promise.resolve(null);
+        var cacheMatch = global.AETempSweep && global.AETempSweep.TRANSCODE_MATCH;
+        if (!cacheMatch || !AEFS || typeof AEFS.listFilesWithSize !== 'function') return Promise.resolve(null);
         var outDir = String(dir || '').replace(/[\\\/]+$/, '') + '/temp/transcoded';
         return Promise.resolve(AEFS.listFilesWithSize(outDir)).then(function (list) {
             if (!Array.isArray(list)) return null;
@@ -521,7 +520,7 @@
             for (var i = 0; i < list.length; i++) {
                 var e = list[i];
                 if (!e || typeof e.name !== 'string') continue;
-                if (e.name.indexOf('tc_') !== 0 || !/\.webm$/i.test(e.name)) continue;
+                if (!cacheMatch.test(e.name)) continue;
                 bytes += Number(e.size) || 0;
                 count++;
             }

@@ -47,7 +47,7 @@
     //（该件现在是源头分叉，见下）。
     // 本表另承载**外接专属的作用域限定**（记忆六个入口，见下 MEMORY_SCOPE_NOTE）：
     // 它不是「两侧行为不同」，而是「只对外接成立」——外接 Agent 常身处本扩展代码库，面板侧
-    // Agent 不会。放这里而非 L1 的原因：instructions 已 1781/2048，且这条是工具级作用域契约
+    // Agent 不会。放这里而非 L1 的原因：共享说明须控制在 950 字符内，且这条是工具级作用域契约
     //（同层已有 type 枚举等「怎么用这个工具」的约定）。
     // **追加语义**（只追加、不覆写正文），故对 JSON 定义的工具同样有效——如
     // client/seed/ae-tools/ae_tools.json 的 getPreviewFrame 承载不了 buildDescription 函数。
@@ -71,7 +71,7 @@
     var MEMORY_SCOPE_NOTE = '注意：本记忆库属 AS_ExtP（AE 扩展面板），只记本 AE 工程的约定与进展、本扩展工具的实测与踩坑、用户对本扩展与 AE 工作流的偏好；本扩展代码库的开发规范归用户规则或仓库文档，通用编程经验不记。';
 
     var EXTERNAL_DESC_NOTES = {
-        getPreviewFrame: '注意：截图随结果一并送达为图像块（传 region/zoom 时送达的是裁切放大图，整帧路径在 fullFramePath 或 frames[].filePath），见结果里的 imageAttached 字段；imageAttached=false 表示图片未送达，此时需自行读取 filePath 指向的 PNG。',
+        getPreviewFrame: '截图随结果一并送达为图像块。启用裁切或网格时，filePath 指向处理后的预览图，原帧保留在 fullFramePath 或 frames[].filePath。imageAttached=false 表示图片未送达，此时需自行读取 filePath 指向的 PNG。',
         analyzeImage: '注意：传 filePath 时只返回指标、结果不含图像块；不传 filePath（抓帧模式）时结果含图像块，见 imageAttached 字段，指标在 analysis 字段。',
         getShaderPreview: '注意：结果含图像数据可直接分析；图片可能已被转为 JPEG 并按 4096×2160 等比缩小，见结果中的 imageTranscoded 字段。',
         get_render_error: '注意：该结果只反映 AE 宿主的渲染日志（effects/error.log），不反映提交时的编译校验结果；日志为空也可能是尚未触发渲染。',
@@ -111,7 +111,21 @@
     // 超限时截断并标注原长度（不静默），且**先给尾部注记留位**——注记是指路句，丢了就等于把模型
     // 指去不存在的地方。
     var EXTERNAL_DESC_MAX = 2048;
-    function toToolDef(tool) {
+
+    function getServerGuide() {
+        if (global.AEExternalGuidelines
+                && typeof global.AEExternalGuidelines.getInstructions === 'function') {
+            try {
+                return global.AEExternalGuidelines.getInstructions() || '';
+            } catch (e) {
+                console.warn('[extTools] 无法读取服务器指引: '
+                    + (e && e.message ? e.message : e));
+            }
+        }
+        return '';
+    }
+
+    function toToolDef(tool, serverGuide) {
         var desc = tool.description || '';
         var descBuildFailed = false;
         if (typeof tool.buildDescription === 'function') {
@@ -130,6 +144,7 @@
             desc = desc ? (desc + '\n' + caution) : caution;
         }
         var note = EXTERNAL_DESC_NOTES[tool.name];
+        if (serverGuide) note = note ? (note + '\n' + serverGuide) : serverGuide;
         var budget = EXTERNAL_DESC_MAX - (note ? note.length + 1 : 0);
         if (desc.length > budget) {
             var originalLen = desc.length;
@@ -139,10 +154,13 @@
                 + tool.name + '（原 ' + originalLen + ' 字符）');
         }
         if (note) desc = desc ? (desc + '\n' + note) : note;
+        var registry = getRegistry();
+        var schema = registry && typeof registry.getLlmInputSchema === 'function'
+            ? registry.getLlmInputSchema(tool) : tool.input_schema;
         return {
             name: tool.name,
             description: desc,
-            inputSchema: tool.input_schema || { type: 'object', properties: {} }
+            inputSchema: schema || { type: 'object', properties: {} }
         };
     }
 
@@ -244,7 +262,7 @@
         var policy = global.AEExternal && global.AEExternal.policy;
         if (!registry || !policy) return [];
 
-        var defs = [];
+        var exposed = [];
         var groupIds = Object.keys(policy.TOOL_GROUPS);
 
         for (var i = 0; i < groupIds.length; i++) {
@@ -259,7 +277,7 @@
                     var t = all[k];
                     if (t.source !== 'mcp' || t.name.indexOf('mcp_') !== 0) continue;
                     if (!isToolExposed(t.name).exposed) continue;
-                    defs.push(toToolDef(registry.get(t.name) || t));
+                    exposed.push(registry.get(t.name) || t);
                 }
             } else if (group.dynamic) {
                 // 自定义 AE 工具：按 source 动态投影。归属/去重/元工具排除全部由
@@ -267,7 +285,7 @@
                 var members = listDynamicGroupTools(groupId);
                 for (var m = 0; m < members.length; m++) {
                     if (!isToolExposed(members[m].name).exposed) continue;
-                    defs.push(toToolDef(members[m]));
+                    exposed.push(members[m]);
                 }
             } else {
                 for (var j = 0; j < group.fixed.length; j++) {
@@ -275,9 +293,43 @@
                     // 未注册/被禁用/被外接开关或 scope 拒绝：静默跳过（清单收缩，与既有语义一致）
                     if (!registry.get(name)) continue;
                     if (!isToolExposed(name).exposed) continue;
-                    defs.push(toToolDef(registry.get(name)));
+                    exposed.push(registry.get(name));
                 }
             }
+        }
+
+        if (!exposed.length) return [];
+        var serverGuide = getServerGuide();
+        var defs = [];
+        if (!serverGuide) {
+            for (var e = 0; e < exposed.length; e++) defs.push(toToolDef(exposed[e], ''));
+            return defs;
+        }
+
+        // 服务器级指引在 tools/list 中只出现一次；优先 queryProject，其次 guide，最后选描述最短的
+        // 可见工具，任一工具被隐藏时不会连带丢掉整份指引。
+        var carrierIndex = -1;
+        var scan;
+        for (scan = 0; scan < exposed.length; scan++) {
+            if (exposed[scan].name === 'queryProject') { carrierIndex = scan; break; }
+        }
+        if (carrierIndex < 0) {
+            for (scan = 0; scan < exposed.length; scan++) {
+                if (exposed[scan].name === 'guide') { carrierIndex = scan; break; }
+            }
+        }
+        if (carrierIndex < 0) {
+            var shortestLength = Infinity;
+            for (scan = 0; scan < exposed.length; scan++) {
+                var candidateLength = toToolDef(exposed[scan], '').description.length;
+                if (candidateLength < shortestLength) {
+                    shortestLength = candidateLength;
+                    carrierIndex = scan;
+                }
+            }
+        }
+        for (scan = 0; scan < exposed.length; scan++) {
+            defs.push(toToolDef(exposed[scan], scan === carrierIndex ? serverGuide : ''));
         }
         return defs;
     }

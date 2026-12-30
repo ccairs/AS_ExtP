@@ -3,6 +3,7 @@
     'use strict';
 
     var _controller = null;
+    var _bootstrapPromise = null;
     var _settings = null;  // 提到 IIFE 顶层，_onSettingsReady 可访问
     var _easterEgg = null;  // 彩蛋实例，enableDeepseekPet=true 时 destroy 卸载
 
@@ -17,7 +18,7 @@
             if (global.AEAppContainer && typeof global.AEAppContainer.getContext === 'function') {
                 var ctx = global.AEAppContainer.getContext();
                 if (ctx && ctx.settingsStore && typeof ctx.settingsStore.getGlobalSettings === 'function') {
-                    ctx.settingsStore.getGlobalSettings({ enableDeepseekPet: false }).then(function (s) {
+                    _bootstrapPromise = ctx.settingsStore.getGlobalSettings({ enableDeepseekPet: false }).then(function (s) {
                         _settings = s || {};
                         _onSettingsReady();
                     }).catch(function (e) {
@@ -104,8 +105,26 @@
         return false;
     }
 
+    async function flushForMigration() {
+        var timer;
+        try {
+            var timeout = new Promise(function (resolve) {
+                timer = setTimeout(function () { resolve(false); }, 10000);
+            });
+            if (await Promise.race([_bootstrapPromise, timeout]) === false) return false;
+            if (!_controller) return true;
+            return await _controller.flushForMigration(timeout);
+        } catch (e) {
+            console.warn('[DeepseekPet] migration flush failed: ' + (e && e.message ? e.message : e));
+            return false;
+        } finally {
+            clearTimeout(timer);
+        }
+    }
+
     global.AEDeepseekPet = global.AEDeepseekPet || {};
     global.AEDeepseekPet.bootstrap = bootstrap;
     global.AEDeepseekPet.getController = function () { return _controller; };
     global.AEDeepseekPet.flush = flush;
+    global.AEDeepseekPet.flushForMigration = flushForMigration;
 })(window);

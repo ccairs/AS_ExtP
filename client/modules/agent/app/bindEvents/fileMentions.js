@@ -191,7 +191,9 @@
             var parsed = parseMentionInput(agentInput.value, caret);
             hide();
             if (!parsed) return false;
-            return insertToken(name, { start: parsed.start, end: caret }) !== false;
+            var inserted = insertToken(name, { start: parsed.start, end: caret }) !== false;
+            if (inserted && typeof global.aeBeep === 'function') global.aeBeep('select');
+            return inserted;
         }
 
         // 输入变化后重算候选。返回是否开着列表（供调用方决定 / 命令列表要不要让位）。

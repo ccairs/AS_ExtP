@@ -22,13 +22,13 @@ AS_ExtP は MIT ライセンスでリリースされています（[LICENSE](../
 
 > 本プロジェクトはこのバイナリの配布に関与せず、その GPL 配布義務を負いません。スクリプトによるインストールが成功すると GPL の注意を 1 行表示し、アップストリームのライセンステキストを `vendor/ffmpeg/` に残します。ffmpeg を含むディレクトリを再配布する場合は、GPL-3.0-or-later の義務（ライセンスの添付、対応するソースの提供）を自身で満たす必要があります。
 
-### Node.js 22.23.2 — MIT
+### Node.js 22.24.0 — MIT
 
 | 項目 | 説明 |
 | --- | --- |
 | 配布方法 | Release 完全パッケージに同梱して配布します（ソースリポジトリには含まれません。ソースのクローンでは Node ≥ 20.18 を自身でインストールしてください） |
 | 位置 | `vendor/node/node.exe` |
-| ライセンス全文 | `vendor/node/LICENSE` —— 公式の `node-v22.23.2-win-x64.zip` 内の原本で、Node に組み込まれた各コンポーネントのライセンス表示を含みます。インストールスクリプトは固定の SHA-256 `1177b413…` でこの配布パッケージを検証し（`tools/install.bat`、`tools/check-env.bat`）、その値はアップストリームの `SHASUMS256.txt` と一致します。パッケージ内の `node.exe` と本ディレクトリの `node.exe` のハッシュは一致します（`0d0f5e39…`） |
+| ライセンス全文 | `vendor/node/LICENSE` —— 公式の `node-v22.24.0-win-x64.zip` 内の原本で、Node に組み込まれた各コンポーネントのライセンス表示を含みます。インストールスクリプトは固定の SHA-256 `4263b6f7…` でこの配布パッケージを検証し（`tools/install.bat`、`tools/check-env.bat`）、その値はアップストリームの `SHASUMS256.txt` と一致します。パッケージ内の `node.exe` と本ディレクトリの `node.exe` のハッシュは一致します（`f691be79…`） |
 | 用途 | ローカル Bridge と stdio MCP サーバーのランタイム |
 
 ## 2. npm 依存関係（`vendor/node_modules/`、Release 完全パッケージに同梱して配布）
@@ -51,7 +51,7 @@ AS_ExtP は MIT ライセンスでリリースされています（[LICENSE](../
 | jszip | 3.10.1 | MIT OR GPL-3.0-or-later（本プロジェクトは MIT として使用） |
 | lie | 3.3.0 | MIT |
 | lop | 0.4.2 | BSD-2-Clause |
-| mammoth | 1.12.1 | BSD-2-Clause |
+| mammoth | 1.12.3 | BSD-2-Clause |
 | option | 0.2.4 | BSD-2-Clause |
 | pako | 1.0.11 | MIT AND Zlib ※（パッケージ内には MIT のテキストのみ、Zlib の全文は付録を参照） |
 | path-is-absolute | 1.0.1 | MIT |

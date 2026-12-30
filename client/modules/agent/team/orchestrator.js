@@ -422,10 +422,10 @@
             // 「父停 → 后代全停」）。同样只在停止真的发生之后级联——失败体说明这条 lane 没被停，
             // 顺手把它的子 Agent 停掉就是「点了个不存在的 lane，别处的活被砍了」。
             var subagentsStopped = _stopSubagentsForLane(id);
-            // 排队中的 AE 调用：requestStop 只停本轮，已入 AE 串行队列的调用
-            // 仍会按 FIFO 依次下发——用户点了「停止」，那条 lane 排着的脚本仍会改工程。这里把
-            // 它**尚未下发**的等待项取消（工具面当场失败）；队头已下发、evalScript 不可取消，
-            // 由队列契约保证不碰。
+            // requestStop 会取消当前请求，通道停止还会清理该通道其余排队的调用。
+            // 已经交给 evalScript 的调用仍由 AE 处理。
+
+
             var queueCancelled = _cancelQueueForLane(id);
             // 清理在**停止之后**发生（顺序要紧）：级联停子 Agent 与 requestStop 复位 busy 都会同步
             // 触发「状态卡片」的注入，那些条目正是在这条已停的 lane 上入队的（见下面那个函数）。

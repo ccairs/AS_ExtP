@@ -59,6 +59,39 @@
             return convertPngToJpegViaCanvasFallback(pngDataUrl);
         }
 
+        // 预览帧已在裁切或拼表时标注，只有磁盘图片需要在转码时绘制。
+        async function prepareVisionImage(dataUrl, source, payload, purpose) {
+            var image = {
+                hint: source === 'read_image' ? '用户读取的图片' : 'AE 合成截图',
+                purpose: purpose, gridNote: ''
+            };
+            if (source === 'read_image' && payload.grid === true) {
+                image.gridNote = '坐标网格未生效，图片无附加标注。';
+                var tx = global.AEImageTranscode;
+                if (tx && typeof tx.transcodeDetailed === 'function') {
+                    var result = await tx.transcodeDetailed(dataUrl, payload.gridSize);
+                    if (result.converted && result.sourceWidth) {
+                        image.gridNote = '网格标注原图 ' + result.sourceWidth + '×' + result.sourceHeight
+                            + ' 的像素坐标，左上角为原点，X 向右、Y 向下。过密时仅显示部分刻度。';
+                    }
+                    image.url = result.url;
+                    return image;
+                }
+            } else if (source === 'getPreviewFrame' && payload.grid === true) {
+                image.gridNote = '网格标注原合成像素坐标，左上角为原点，X 向右、Y 向下。过密时仅显示部分刻度。';
+            }
+            image.url = await convertPngToJpegViaCanvas(dataUrl);
+            return image;
+        }
+
+        function gridNotes(images) {
+            var text = '';
+            images.forEach(function (image, i) {
+                if (image.gridNote) text += '\n第 ' + (i + 1) + ' 张图的' + image.gridNote;
+            });
+            return text;
+        }
+
         // 轮询休眠（裸 setTimeout：测试环境可替换整个沙箱的 setTimeout 替身加速）
         function _sleep(ms) {
             return new Promise(function (r) { setTimeout(r, ms); });
@@ -318,7 +351,11 @@
             });
         }
 
-        return { convertPngToJpegViaCanvas: convertPngToJpegViaCanvas, readImageStable: readImageStable, readVideoStable: readVideoStable };
+        return {
+            convertPngToJpegViaCanvas: convertPngToJpegViaCanvas,
+            prepareVisionImage: prepareVisionImage, gridNotes: gridNotes,
+            readImageStable: readImageStable, readVideoStable: readVideoStable
+        };
     }
     global.AEEngine = global.AEEngine || {};
     global.AEEngine.createMediaReaders = createMediaReaders;

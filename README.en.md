@@ -4,13 +4,23 @@
 
 > A multi-module extension platform (CEP) that brings AI into After Effects.
 >
-> Version: v1.0.7
+> Version: v1.1.0
 
 AS_ExtP is an AI extension platform for After Effects — a CEP panel plus two native AE plug-ins (a GLSL effect host and the AE Hotbox). The panel consists of several modules: **Agent** (conversational control through large language models), **ComfyUI** (AI image / video generation), **Asset Library** (project assets and presets), and **MCP / Skill / Memory / Model management** (capability extension and configuration).
 
 The **Agent** module is the core: describe what you want in a single Chinese sentence and the AI calls built-in AE automation tools on its own — create comps, add layers, set keyframes, apply effects, render output — with no hand-written code. It also generates and validates ExtendScript for execution, and can generate GLSL / linear JS pixel effects that run live in After Effects.
 
 The Agent module's **external access** mode serves the same AE operations to external agent software as a standard **MCP Server** — ask "create a comp in AE for me" from Claude Code / Cursor without switching to the extension panel. See [External access](#external-access).
+
+## What’s new in 1.1.0
+
+[Download for Windows x64](https://github.com/ccairs/AS_ExtP/releases/download/v1.1.0/AS_ExtP-1.1.0-win64.zip) · [Release notes and checksum](https://github.com/ccairs/AS_ExtP/releases/tag/v1.1.0)
+
+- Under **Global Settings → Interface and sound → Transition Style**, choose **Card expansion** or **Section slide**. To disable animations, set **Module Transitions** to **Off**.
+- In single-agent mode, open **Execution history** on the right to review tool calls by turn and see which project operations still lack confirmation. Use the floating input bar to switch models across providers.
+- In **Asset Library**, enable **Show missing assets only**, select multiple entries, right-click the selection, choose **Relink Missing Assets…**, then choose the folder containing your files. After exporting a project, check the report for assets that still use their original paths.
+- Batch different queries in one `queryDetails` call. Add `"grid": true, "gridSize": 100` to `read_image` to overlay pixel coordinates for the vision model without changing the source image.
+- GLSL shaders can read layer masks. With `@maskSource`, a shader can draw across the whole layer when AE requests the full layer at full resolution and the input is nonempty.
 
 ---
 
@@ -191,7 +201,7 @@ If a client does **not support confirmation** (Claude Desktop, Cline, or the HTT
 | Symptom / error code | Cause and action |
 | --- | --- |
 | `PANEL_OFFLINE` | The Bridge is running but the panel connection dropped — open the AS_ExtP panel |
-| `BRIDGE_OFFLINE` | The Bridge is down (AE not started / panel never opened) — open the panel so the host starts the Bridge, or run `node client/shared/ae-bridge.js` manually |
+| `BRIDGE_OFFLINE` | The Bridge is down (AE not started / panel never opened) — open the panel so the host starts the Bridge |
 | `EXTERNAL_MODE_OFF` | The external access authorization switch is off (switching to the External tier is not an authorization; flip the switch on the status card); it blocks tool execution only — `tools/list` still works |
 | `CONFIRM_REQUIRED` | The operation needs confirmation but the client cannot prompt — change client or switch to the "Auto" tier |
 | `CONFIRM_TIMEOUT` | No answer to the confirmation prompt within 60 seconds; nothing ran |
@@ -200,7 +210,7 @@ If a client does **not support confirmation** (Claude Desktop, Cline, or the HTT
 | `QUEUE_FULL` | Queue limit is 32 — retry later |
 | `RELAY_TIMEOUT` / `EXT_TIMEOUT` | The panel did not reply in time — relative gate 90 s (100 s on the stdio side); the panel's `ext_progress` heartbeat keeps renewing it. The call may still be running: check the call log before retrying |
 | `EXT_TASK_PENDING` | The panel has been executing for more than 30 minutes (hard limit, heartbeat does not extend it) — the error text carries `taskId`; the underlying call keeps running, query it with `ext_task_get` (the task table is cleared when the panel reloads) |
-| HTTP endpoint returns 503 | The Bridge has not mounted the endpoint — make sure the Bridge was started by the panel (or `node client/shared/ae-bridge.js`) |
+| HTTP endpoint returns 503 | The Bridge has not mounted the endpoint — make sure the Bridge was started by the panel |
 | Cannot connect to 9877 | The port was taken and the Bridge moved on — probe `http://127.0.0.1:9877-9886/health` one by one |
 
 ---

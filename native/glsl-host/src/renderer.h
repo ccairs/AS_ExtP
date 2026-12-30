@@ -9,6 +9,7 @@
 #include "uniformParser.h"
 #include "aeCamera.h"
 #include "aeLights.h"
+#include "aeMasks.h"
 #include "pixelDepth.h"
 #include <vector>
 
@@ -34,6 +35,7 @@ namespace host {
 //   兜底，行为与无相机一致。调用方在渲染回调内经 queryCameraUniforms 查询。
 // lights：L3 灯光快照（aeLights.h）。null 或未声明的 uniform → 跳过/全零兜底，
 //   行为与「无灯合成」一致。调用方在渲染回调内经 queryLightUniforms 查询。
+// masks：本层蒙版快照（aeMasks.h）。null/未声明 → 跳过；iMask 为未启用蒙版时的白兜底。
 // solveGeneration：「重算代数」隐藏参数值（params.h kIdxSolveGen）。**由调用方读好
 //   传入**——Render 回调 params 有效可直接读，SmartRender 回调 params 不可靠须用
 //   PF_CHECKOUT_PARAM 检出（与 userValues 同纪律）。它混进结算参数指纹：值一变即
@@ -65,7 +67,8 @@ PF_Err renderFrame(PF_InData* in_data, PF_OutData* out_data,
                    int historyCount = 0,
                    double solveGeneration = 0.0,
                    uint64_t instanceInstanceId = 0,
-                   bool inputSolid = false);
+                   bool inputSolid = false,
+                   const MaskUniforms* masks = nullptr);
 
 // —— 映射图层 checkout 守卫 ——
 // checkout() 仅检出 channelsUsed 声明的 channel（PF_CHECKOUT_PARAM → 该图层
@@ -165,6 +168,11 @@ CameraUniforms queryCameraUniforms(PF_InData* in_data);
 // 不影响渲染。灯型/基向量经节流日志（lt-* 前缀）落盘，**供方向语义实测定标**——
 // 灯光发光轴与符号在 SDK 中无明文，见 aeLights.h 的未定标警告。
 LightUniforms queryLightUniforms(PF_InData* in_data);
+
+// —— 本图层蒙版数据查询（实现见 aeMasks.cpp）——
+// 只在 shader 源码使用蒙版内置时调用；wantCoverage=false 时只读几何/参数，不建覆盖度世界。
+// 任何 AEGP/流/世界失败都返回默认/部分值，不抛错、不影响渲染。
+MaskUniforms queryMaskUniforms(PF_InData* in_data, bool wantCoverage);
 
 // —— AEGP plugin id 共享注册入口（实现见 aeCamera.cpp）——
 // queryCameraUniforms / queryLightUniforms 共用同一 id 与失败短路标志，避免两条

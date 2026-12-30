@@ -38,6 +38,7 @@
               p = /^\\\\/.test(p) ? '\\\\' + p.replace(/^\\+/, '').replace(/\\+/g, '\\')
                                   : p.replace(/\\+/g, '\\');
               _userDataDir = p.replace(/\\+$/, '') + '\\Adobe\\CEP\\extensions\\AS_ExtP';
+              if (global.AEFS && AEFS.setDefaultUncRoot) AEFS.setDefaultUncRoot(_userDataDir);
               console.log('[DataDir] initDataDir cleaned: ' + _userDataDir);
               return resolve(_userDataDir);
             }
@@ -70,6 +71,7 @@
               rp = /^\\\\/.test(rp) ? '\\\\' + rp.replace(/^\\+/, '').replace(/\\+/g, '\\')
                                     : rp.replace(/\\+/g, '\\');
               _userDataDir = rp.replace(/\\+$/, '') + '\\Adobe\\CEP\\extensions\\AS_ExtP';
+              if (global.AEFS && AEFS.setDefaultUncRoot) AEFS.setDefaultUncRoot(_userDataDir);
               console.log('[DataDir] ExtendScript APPDATA: ' + _userDataDir);
             } else {
               console.warn('[DataDir] ExtendScript APPDATA 返回空');
@@ -137,46 +139,57 @@
     return '';
   }
 
-  // 把「实际生效数据根」通知 bridge（既有 /api/set-data-dir 通道）：bridge 是独立进程，
-  // safePath 的 UNC 白名单只随该同步更新（未同步=fail-closed 拒所有 UNC）。成功后
-  // 记录去重值，失败不记录（bridge 未就绪时后续解析可重试补同步）。仅当 fetch 存在
-  // （面板环境；单测沙箱无 fetch 时跳过）。
-  // force=true：Bridge 崩溃后被心跳/自愈链重启（或断线页重连成功）时调用——新进程的
-  // _allowedUncRoot 是内存态、必然为空，同值去重会把这次重登记挡掉（面板以为已同步，
-  // UNC 数据根下 /fs/* 全被 4xx 拒且 AEFS 对 Bridge 4xx 不回退，全链路静默失效）。
-  // 非 2xx 与 fetch 异常同样按失败处理：不记为已同步、清掉同值旧标记（允许后续解析
-  // 重试补同步）并如实告警——不能因为「上次成功过」就继续假装新进程已同步。
+  // Bridge 只在内存中登记活动根，重连时强制重发。只有当前登记得到确认才返回 true。
+  // 启动时读取网络数据之前须等待此同步，避免 Bridge 先拒绝数据目录下的读取。
   var _bridgeSyncedDir = '';
+  var _bridgeSyncPending = null;
   function _syncDataDirToBridge(dir, force) {
-    if (!dir || typeof fetch !== 'function') return;
+    if (!dir || typeof fetch !== 'function') return Promise.resolve(false);
     var normalized = String(dir).replace(/\//g, '\\').replace(/\\+$/, '');
-    if (!force && _bridgeSyncedDir && normalized.toLowerCase() === _bridgeSyncedDir.toLowerCase()) return;
-    // 失败时清掉「同值已同步」标记：后续 resolveDataDir 可重试（幂等重发无害），
-    // 否则强制重同步失败后标记仍指向同值，重试链被去重永久挡住
+    var key = normalized.toLowerCase();
+    if (!force && _bridgeSyncedDir === key) return Promise.resolve(true);
+    var previous = _bridgeSyncPending;
+    if (!force && previous && previous.key === key) return previous.promise;
+    // 服务端收到请求即切换目录。串行发送，等待期间被替换的目录无需提交。
+    var pending = { key: key };
+    _bridgeSyncPending = pending;
+    _bridgeSyncedDir = '';
     var markSyncFailed = function (why) {
-      if (_bridgeSyncedDir && normalized.toLowerCase() === _bridgeSyncedDir.toLowerCase()) {
-        _bridgeSyncedDir = '';
-      }
-      console.warn('[DataDir] 同步数据根到 Bridge 失败（' + why + '）: ' + normalized);
+      if (_bridgeSyncPending === pending) console.warn('[DataDir] 同步数据根到 Bridge 失败（' + why + '）: ' + normalized);
+      return false;
     };
-    try {
-      var url = (global.Bridge && typeof global.Bridge.getBridgeUrl === 'function')
-        ? global.Bridge.getBridgeUrl() : 'http://127.0.0.1:9877';
-      fetch(url + '/api/set-data-dir', {
-        method: 'POST',
-        headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify({ dataDir: normalized })
-      }).then(function (res) {
-        if (res && res.ok) {
-          _bridgeSyncedDir = normalized;
-          return;
-        }
-        // 非 2xx（如 Bridge 尚未就绪的 4xx/5xx）：纳入失败语义，不冒充已同步
-        markSyncFailed('HTTP ' + ((res && res.status) || '?'));
-      }).catch(function (e) {
-        markSyncFailed((e && e.message) || '网络异常');
-      });
-    } catch (_) {}
+    pending.promise = (async function () {
+      var timer;
+      try {
+        if (previous) await previous.promise;
+        if (_bridgeSyncPending !== pending) return false;
+        var url = (global.Bridge && typeof global.Bridge.getBridgeUrl === 'function')
+          ? global.Bridge.getBridgeUrl() : 'http://127.0.0.1:9877';
+        var ctrl = typeof AbortController === 'function' ? new AbortController() : null;
+        var timeout = new Promise(function (resolve) {
+          timer = setTimeout(function () {
+            resolve(null);
+            if (ctrl) ctrl.abort();
+          }, 4000);
+        });
+        var res = await Promise.race([fetch(url + '/api/set-data-dir', {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify({ dataDir: normalized }),
+          signal: ctrl ? ctrl.signal : undefined
+        }), timeout]);
+        if (_bridgeSyncPending !== pending) return false;
+        if (!res || !res.ok) return markSyncFailed(res ? 'HTTP ' + (res.status || '?') : '超时');
+        _bridgeSyncedDir = key;
+        return true;
+      } catch (e) {
+        return markSyncFailed((e && e.message) || '网络异常');
+      } finally {
+        if (timer !== undefined) clearTimeout(timer);
+        if (_bridgeSyncPending === pending) _bridgeSyncPending = null;
+      }
+    })();
+    return pending.promise;
   }
 
   // Bridge 恢复/重连后强制重同步当前实际数据根（忽略同值去重）。主面板在
@@ -185,75 +198,49 @@
     var dir = '';
     try { dir = (getDataDir() || {}).dir || ''; } catch (_) {}
     if (!dir) dir = _getUserDataDir();
-    if (dir) _syncDataDirToBridge(dir, true);
+    return _syncDataDirToBridge(dir, true);
+  }
+
+  function _probeWrite(dir, prefix, otherDir) {
+    var nonce = Date.now().toString(36) + '_' + Math.random().toString(36).slice(2);
+    var name = '\\temp\\' + prefix + nonce + '.tmp';
+    var opts = { probe: true };
+    if (otherDir) opts.peer = otherDir.replace(/\\+$/, '') + name;
+    try { return AEFS.writeFileSync(dir.replace(/\\+$/, '') + name, nonce, opts) === true; }
+    catch (_) { return false; }
+  }
+
+  // 启动时可沿用存在但暂不能排他探测的目录。迁移目标必须实际写入成功。
+  function _probeUnverified(dir) {
+    try {
+      var bridge = global.Bridge;
+      var unavailable = !bridge || !bridge.isAvailable || !bridge.isAvailable() ||
+        (bridge.isSyncSafe && !bridge.isSyncSafe());
+      var rejection = !unavailable && bridge.getLastSyncRejection && bridge.getLastSyncRejection();
+      var unsupported = rejection && rejection.method === 'write' && rejection.status === 400;
+      return !!((unavailable || unsupported || /^\\\\/.test(dir)) && AEFS.existsSync && AEFS.existsSync(dir));
+    } catch (_) { return false; }
+  }
+
+  // 每次同步 401 都有独立记录。未经过 Bridge 的调用不能沿用上一次的失败。
+  function _syncAuthFailure() {
+    var bridge = global.Bridge;
+    var failure = bridge && bridge.getLastSyncUnauthorized && bridge.getLastSyncUnauthorized();
+    return failure && failure.status === 401 ? failure : null;
+  }
+
+  function _checkWritable(dir, startup) {
+    if (!dir || typeof AEFS === 'undefined' || !AEFS.isDataDirSafe || !AEFS.isDataDirSafe(dir)) return false;
+    var before = _syncAuthFailure();
+    if (_probeWrite(dir, '_rw_test_')) return true;
+    var failure = _syncAuthFailure();
+    if (failure && failure !== before) return false;
+    return !!startup && _probeUnverified(dir);
   }
 
   /**
-   * 验证目录是否可写（写测试文件）
-   * 前置 AEFS.isDataDirSafe 校验：危险路径（系统目录/盘根/系统盘depth1）直接返 false，不写测试文件。
-   */
-  function _checkWritable(dir) {
-    if (!dir) return false;
-    // 数据层自校验（对齐删类最严标准）：不依赖 UI 拦截，防 localStorage 篡改绕过
-    if (typeof AEFS === 'undefined' || typeof AEFS.isDataDirSafe !== 'function') return false;
-    if (!AEFS.isDataDirSafe(dir)) {
-      console.warn('[DataDir] _checkWritable 拒危险/浅层路径: ' + dir);
-      return false;
-    }
-    // 确保目标目录已存在：wrapped（custom\AS_ExtP）首次创建时父目录可能不存在，
-    // cep.fs 回退通道的 mkdir 只建单层，直接写 /temp/ 会误判不可写
-    if (typeof AEFS.mkdirSync === 'function') {
-      try { AEFS.mkdirSync(dir); } catch (_) {}
-    }
-    // 写到 /temp/ 子路径，确保 _safeForDelete 能清理
-    var testPath = dir.replace(/\\/g, '/').replace(/\/$/, '') + '/temp/_rw_test.tmp';
-    // 探测会顺手把 <dir>\temp 建出来（writeFileSync 会补建父目录）。temp 自 
-    // 现在不再是迁移排除项 ⇒ 空的新目录会带着这个 temp 被 inspectTargetData 判成
-    // 「目标已有数据」→ 换新目录每次都弹「将先删除目标数据」的破坏性确认（纯误报）。
-    // 只清「我们来之前不存在、此刻应为空」的那个 temp：rmdir 对非空目录必然失败，
-    // 不碰用户有内容的 temp；探测通道故障时按「可能本来就存在」保守不动。
-    var tempDir = dir.replace(/\\/g, '/').replace(/\/$/, '') + '/temp';
-    var tempPreexisting = true;
-    if (typeof AEFS.existsSync === 'function') {
-      try { tempPreexisting = !!AEFS.existsSync(tempDir); } catch (_) { tempPreexisting = true; }
-    }
-    if (AEFS.writeFileSync(testPath, 'ok')) {
-      AEFS.deleteFileSync(testPath);
-      if (!tempPreexisting && typeof AEFS.rmdirSync === 'function') {
-        try { AEFS.rmdirSync(tempDir); } catch (_) {}
-      }
-      return true;
-    }
-    // Bridge 4xx 真拒绝不回退 cep.fs（aefs.js），但 bridge 的 UNC 白名单随
-    // /api/set-data-dir 同步、首次解析新 UNC 根时同步尚未发出 → AEFS.writeFileSync 被
-    // bridge 400 拒成 false，会把可写的网络数据目录误判成不可写。此处对固定测试路径
-    // 直接补一次 cep.fs 写探测（该目录已过 isDataDirSafe：系统目录/共享根黑名单 +
-    // UNC 登记；路径固定 temp/_rw_test.tmp，写完即删，不解锁其它路径）。
-    var cepFs = (typeof window !== 'undefined' && window.cep && window.cep.fs) || null;
-    if (cepFs && typeof cepFs.writeFile === 'function') {
-      var winTest = testPath.replace(/\//g, '\\');
-      try {
-        var enc = (window.cep.encoding && window.cep.encoding.UTF8 !== undefined) ? window.cep.encoding.UTF8 : 0;
-        var wr = cepFs.writeFile(winTest, 'ok', enc);
-        if (wr && (wr.err === undefined || wr.err === 0)) {
-          if (typeof cepFs.deleteFile === 'function') { try { cepFs.deleteFile(winTest); } catch (_) {} }
-          return true;
-        }
-      } catch (_) {}
-    }
-    return false;
-  }
-
-  /**
- * 数据根可用性探测：面板启动后调用一次，回答「当前生效的数据根能不能被数据层读写」。
-   * 存在一类机器会让**整条数据根路径**命中 aefs._checkPath 的字符黑名单（最典型：Windows
-   * 账户名含单引号，如 `C:\Users\O'Brien\...`；`%` 同理）→ 每一次读写都被入口拒绝、各模块
-   * 各自降级为空数据（记忆/技能/素材/会话/画布全空），而全链只有 console.warn，**面板看起来
-   * 能用、数据层整体是死的且没有任何面向用户的解释**。这里把结论变成一条可操作的事实：
-   * 探测即一次真实写+删（<root>\temp\_probe_write.tmp，temp 在安全命名空间内），
-   * 失败时带上数据层最后一条错误原因（AEFS.lastError）。
-   * 只读不写；不改变任何语义（调用方仅据此提示）。
-   * @returns {{ok: boolean, reason: string}}
+   * 启动时由 Bridge 独占创建并校验探测文件，检查当前数据目录能否读写。
+   * @returns {{ok:boolean, reason:string, unverified?:boolean}}
    */
   function probeDataRoot(dir) {
     dir = String(dir == null ? '' : dir).replace(/\//g, '\\').replace(/\\+$/, '');
@@ -261,23 +248,10 @@
     if (typeof AEFS === 'undefined' || typeof AEFS.writeFileSync !== 'function') {
       return { ok: false, reason: AEI18n.t('数据层缺少写入能力') };
     }
-    var tempDir = dir + '\\temp';
-    var tempPreexisting = true;
-    if (typeof AEFS.existsSync === 'function') {
-      try { tempPreexisting = !!AEFS.existsSync(tempDir); } catch (_) { tempPreexisting = true; }
-    }
-    var probePath = tempDir + '\\_probe_write.tmp';
-    var ok = false;
-    try { ok = AEFS.writeFileSync(probePath, 'ok') === true; } catch (_) { ok = false; }
-    if (ok) {
-      try { if (typeof AEFS.deleteFileSync === 'function') AEFS.deleteFileSync(probePath); } catch (_) {}
-      if (!tempPreexisting && typeof AEFS.rmdirSync === 'function') {
-        try { AEFS.rmdirSync(tempDir); } catch (_) {}
-      }
-      return { ok: true, reason: '' };
-    }
+    if (_probeWrite(dir, '_probe_write_')) return { ok: true, reason: '' };
     var why = '';
     try { if (typeof AEFS.lastError === 'function') why = String(AEFS.lastError() || ''); } catch (_) {}
+    if (_probeUnverified(dir)) return { ok: false, unverified: true, reason: why };
     return { ok: false, reason: why || AEI18n.t('数据根不可写（路径字符/权限/磁盘）') };
   }
 
@@ -287,43 +261,40 @@
    * @returns {{ dir: string, fallback: boolean, uncRoot: string }}
    *   uncRoot = 当前登记的 UNC 白名单根（AEFS 规范化形态；盘符数据根为 ''）
    */
-  function resolveDataDir(userSetting) {
+  function resolveDataDir(userSetting, opts) {
+    var preview = !!(opts && opts.preview);
     var def = _getUserDataDir();
     var result;
     if (!userSetting || !userSetting.trim()) {
-      // 默认根（可能是被域重定向的 UNC）登记为允许根；盘符则清空白名单
-      _registerAllowedUncRoot(def);
+      if (!preview) _registerAllowedUncRoot(def);
       result = { dir: def, fallback: false };
     } else {
       var custom = userSetting.trim().replace(/\//g, '\\');
-      // 候选登记必须先于 isDataDirSafe：UNC 自定义路径本身要能过 aefs._checkPath
-      // （白名单外一律「拒绝非绝对路径」）。失败回退时重登记默认根——放行面始终
-      // 等于「当前实际生效数据根」。
-      _registerAllowedUncRoot(custom);
+      // 预检不改当前访问范围，网络目标由迁移调用方临时登记。
+      if (!preview) _registerAllowedUncRoot(custom);
       // 数据层自校验（对齐删类最严标准）：危险路径直接回退默认，不依赖 UI 拦截。
       // 防 localStorage 篡改 dataDirSetting 成系统目录后，模块 getDataDir() 仍返回安全默认值。
       if (typeof AEFS !== 'undefined' && typeof AEFS.isDataDirSafe === 'function' && !AEFS.isDataDirSafe(custom)) {
         console.warn('[DataDir] resolveDataDir 拒危险/浅层路径，回退默认: ' + custom);
-        _registerAllowedUncRoot(def);
+        if (!preview) _registerAllowedUncRoot(def);
         result = { dir: def, fallback: true };
       } else {
-        // 自定义目录统一包一层 AS_ExtP，避免 skills/memories 等文件夹散落在用户目录根下。
-        // 校验实际数据根（wrapped），而非外层 custom——两者不一致时可能误判可写
-        // （如 custom 可写但 AS_ExtP 子目录被占/无权限），测试文件 _rw_test.tmp 也随之写到 wrapped 下。
-        // 注意：白名单保持登记 custom（wrapped 是其子路径，天然在内）——main.js 保存链
-        // 随后会对原始输入 rawSetting 再调 isDataDirSafe，若改成只登记 wrapped 会被误判危险。
+        // 预览只计算目标路径。确认迁移后再创建目录并测试写入。
         var wrapped = custom.replace(/\\+$/, '') + '\\AS_ExtP';
-        if (_checkWritable(wrapped)) {
+        var before = _syncAuthFailure();
+        if (preview || _checkWritable(wrapped, true)) {
           result = { dir: wrapped, fallback: false };
         } else {
-          _registerAllowedUncRoot(def);
+          if (!preview) _registerAllowedUncRoot(def);
           result = { dir: def, fallback: true };
+          var failure = _syncAuthFailure();
+          if (failure && failure !== before) result.unauthorized = true;
         }
       }
     }
     result.uncRoot = getAllowedUncRoot();
     // 实际生效数据根通知 bridge（UNC 白名单随该同步更新；盘符=清空白名单）
-    _syncDataDirToBridge(result.dir);
+    if (!preview && !result.unauthorized) _syncDataDirToBridge(result.dir);
     return result;
   }
 
@@ -349,29 +320,50 @@
     return result;
   }
 
-  /** 清除缓存 + 同步全局设置（设置保存后调用） */
-  function syncDataDirSetting(newSetting) {
-    try { global.AE_LLM.dataDirSetting = newSetting || ''; } catch (_) {}
+  // 迁移提交使用已验证的目标，避免再次探测时回退到不同目录。
+  function syncDataDirSetting(newSetting, verifiedDir, startup) {
+    var setting = newSetting || '';
+    if (verifiedDir) {
+      var target = resolveDataDir(setting, { preview: true });
+      if (target.fallback || classifyDataDirMove(target.dir, verifiedDir).kind !== 'same') return false;
+    }
+    try { global.AE_LLM.dataDirSetting = setting; } catch (_) {}
     _cached = null;
-    // 设置变化后立即把新数据根目录写入宿主指针文件，保证 AE 原生插件随目录迁移
+    if (verifiedDir) {
+      _registerAllowedUncRoot(setting || verifiedDir);
+      _cached = { input: setting, base: _userDataDir,
+        result: { dir: verifiedDir, fallback: false, uncRoot: getAllowedUncRoot() } };
+      _syncDataDirToBridge(verifiedDir, true);
+      return true;
+    }
     var r = getDataDir();
-    if (r && r.dir) writeDataDirPointer(r.dir);
+    // 探测被拒时保留宿主原指针，等启动调用方完成刷新再重新解析目录。
+    if (r.unauthorized) {
+      if (startup) startup.unauthorized = true;
+      return false;
+    }
+    var before = _syncAuthFailure();
+    var ok = !!r.dir && writeDataDirPointer(r.dir, null, startup);
+    if (startup) {
+      var failure = _syncAuthFailure();
+      startup.unauthorized = !ok && !!failure && failure !== before;
+    }
+    return ok;
   }
 
-  // 同步原子写助手（对齐 memoryStore.js 的 .tmp → renameFileSync 模式）——
-  // data-dir.txt/theme.json/hotkey-request.json 直写时，写盘窗口内进程中断留下
-  // 半截文件（data-dir.txt 半截致原生宿主定位失败回退默认目录；hotkey-request.json
-  // 半截致 AEGP 解析失败）。.tmp 与正式文件同目录（同白名单段，rename 也是同目录
-  // 原子替换）；renameFileSync 不可用（AEFS 旧版/测试 mock）时回退直写（等同
-  // 前行为），rename 失败时回退直写并清理 .tmp
-  function _atomicWriteAefs(filePath, content) {
-    if (typeof AEFS.renameFileSync !== 'function') return AEFS.writeFileSync(filePath, content);
-    var tmpPath = filePath + '.tmp';
-    if (!AEFS.writeFileSync(tmpPath, content)) return false;
-    if (AEFS.renameFileSync(tmpPath, filePath)) return true;
-    var directOk = AEFS.writeFileSync(filePath, content);
-    try { if (AEFS.deleteFileSync) AEFS.deleteFileSync(tmpPath); } catch (_) {}
-    return directOk;
+  function readDataDirPointer() {
+    try {
+      var saved = AEFS.readFileSync(_getUserDataDir() + '\\data-dir.txt', { quietNotFound: true });
+      return typeof saved === 'string' ? saved.trim() : '';
+    } catch (_) { return ''; }
+  }
+
+  function verifyDataDirPointer(dir, guard) {
+    return !!dir && writeDataDirPointer(dir, guard) && readDataDirPointer() === dir;
+  }
+
+  function _atomicWriteAefs(filePath, content, options) {
+    return AEFS.writeFileSync(filePath, content, Object.assign({ atomic: true }, options)) === true;
   }
 
   // ── 数据目录相对路径 ────────────────────────────
@@ -421,6 +413,11 @@
     return fromDataRelPath(d && d.dir, p);
   }
 
+  async function _indexDigest(text) {
+    var bytes = await global.crypto.subtle.digest('SHA-256', new TextEncoder().encode(text));
+    return Array.from(new Uint8Array(bytes), function (b) { return b.toString(16).padStart(2, '0'); }).join('');
+  }
+
   // ---- 迁移收尾：库索引里的绝对路径重写 ----
   // 数据目录迁移是「整份复制」，而库索引（<数据目录>\assets\<库>\index.json 这类文件）里
   // 存的是**绝对路径**：复制过来的索引仍指向旧根 → 面板在新根启动时，磁盘扫描会把新根下的
@@ -449,7 +446,7 @@
     return out;
   }
 
-  function rebaseLibraryIndexPaths(oldDir, newDir) {
+  function rebaseLibraryIndexPaths(oldDir, newDir, stage, expectedIndexes) {
     if (typeof AEFS === 'undefined'
         || typeof AEFS.readFileSync !== 'function' || typeof AEFS.writeFileSync !== 'function'
         || typeof AEFS.listDirsResult !== 'function' || typeof AEFS.listFilesResult !== 'function') {
@@ -461,7 +458,7 @@
     // 会拼出重复分隔符（`data\\assets`）。导出函数自己做归一，不依赖调用方。
     var oldFwd = String(oldDir).replace(/\\/g, '/').replace(/\/+$/, '').toLowerCase();
     var newFwd = String(newDir).replace(/\\/g, '/').replace(/\/+$/, '');
-    var assetsDir = newFwd.replace(/\//g, '\\') + '\\assets';
+    var assetsDir = (stage || newFwd).replace(/\//g, '\\') + '\\assets';
     return AEFS.listDirsResult(assetsDir).then(function (dr) {
       // 三态口径（与全仓读盘纪律一致）：只有 NOT_FOUND 才算「真没有库」；
       // 通道故障/被拒**不得折叠成空**——否则重写会静默不发生（索引停在旧根 → 又翻倍），
@@ -492,7 +489,7 @@
           enumFailed.push(lib + '/ (清单异常: ' + c + ')');
           return [];
         });
-      })).then(function (lists) {
+      })).then(async function (lists) {
         var files = [];
         lists.forEach(function (l) { files = files.concat(l); });
         if (!files.length) {
@@ -501,18 +498,26 @@
         }
         var rewritten = 0;
         var failed = [];
-        files.forEach(function (f) {
-          var raw = null;
-          try { raw = AEFS.readFileSync(f.path, { quietNotFound: true }); } catch (_) { raw = null; }
-          if (typeof raw !== 'string' || !raw) return;
+        for (var f of files) {
+          var raw = null, observed;
+          try {
+            observed = await AEFS.realpathAsync(f.path, { fileVersion: true });
+            if (typeof observed === 'string' && observed) raw = AEFS.readFileSync(f.path, { quietNotFound: true });
+          } catch (_) { raw = null; }
+          if (typeof raw !== 'string' || !raw) { failed.push(f.name); continue; }
+          var key = 'assets/' + f.name.toLowerCase();
+          if (expectedIndexes && expectedIndexes.get(key) !== await _indexDigest(raw)) {
+            failed.push(f.name);
+            continue;
+          }
           var data = null;
-          try { data = JSON.parse(raw); } catch (_) { return; }   // 非 JSON 不动（损坏件另有 .corrupt.bak 流程）
+          try { data = JSON.parse(raw); } catch (_) { continue; }   // 非 JSON 不动（损坏件另有 .corrupt.bak 流程）
           var changed = 0;
           (function walk(node) {
             if (!node || typeof node !== 'object') return;
-            if (Array.isArray(node)) { for (var i = 0; i < node.length; i++) walk(node[i]); return; }
             for (var k in node) {
               if (!Object.prototype.hasOwnProperty.call(node, k)) continue;
+              if (['notes', 'tags', 'name', 'layerName', 'propertyPath'].includes(k)) continue;
               var v = node[k];
               if (typeof v === 'string') {
                 var nv = _rebaseStrUnderRoot(v, oldFwd, newFwd);
@@ -520,17 +525,19 @@
               } else if (v && typeof v === 'object') walk(v);
             }
           })(data);
-          if (!changed) return;
+          if (!changed) continue;
           var ok = false;
-          try { ok = _atomicWriteAefs(f.path, JSON.stringify(data, null, 2)) === true; } catch (_) { ok = false; }
+          var output = JSON.stringify(data, null, 2);
+          try { ok = _atomicWriteAefs(f.path, output, { expectedContent: raw, expectedVersion: observed }) === true; } catch (_) { ok = false; }
           if (ok) {
+            if (expectedIndexes) expectedIndexes.set(key, await _indexDigest(output));
             rewritten += changed;
             console.log('[DataDir] 库索引路径重写: ' + f.name + '（' + changed + ' 处旧根 → 新根）');
           } else {
             failed.push(f.name);
             console.warn('[DataDir] 库索引路径重写失败: ' + f.name);
           }
-        });
+        }
         return { ok: failed.length === 0 && enumFailed.length === 0, files: files.length, rewritten: rewritten, failed: failed.concat(enumFailed) };
       });
     }, function (e) {
@@ -547,13 +554,32 @@
    * 的指针文件获知自定义数据目录，据此定位 effects/ 等目录。内容为数据根目录，
    * 为空/缺失 = 宿主回退默认 APPDATA 目录。
    */
-  function writeDataDirPointer(dataRootDir) {
+  function writeDataDirPointer(dataRootDir, guard, startup) {
     try {
       var base = _getUserDataDir();
       if (!base || typeof AEFS === 'undefined' || typeof AEFS.writeFileSync !== 'function') return false;
-      // 目标路径为 <extensions>\AS_ExtP\data-dir.txt，含 as_extp 白名单段（SAFE_NAMESPACES），
-      // 故 AEFS.writeFileSync 的 _safeForDelete 校验可放行。
-      return _atomicWriteAefs(base + '\\data-dir.txt', dataRootDir || '');
+      var file = base + '\\data-dir.txt';
+      var before = _syncAuthFailure();
+      var raw = AEFS.readFileSync ? AEFS.readFileSync(file, { quietNotFound: true }) : null;
+      var failure = _syncAuthFailure();
+      if (failure && failure !== before) return false;
+      var current = typeof raw === 'string' ? raw.trim() : '';
+      // 刷新期间其他面板可能已经更新指针。只允许重试相同目标和原文的条件写入。
+      if (startup && startup.snapshot && current !== dataRootDir &&
+          (startup.snapshot.raw !== raw || startup.snapshot.dir !== dataRootDir)) {
+        startup.conflict = true;
+        return false;
+      }
+      if (current && (!_isAbsFsPath(current) || /[\x00-\x1f]/.test(current) || !/[\\/]AS_ExtP[\\/]*$/i.test(current))) return false;
+      if (guard && current !== guard.expected) return false;
+      if (current && current === dataRootDir) return true;
+      if (startup) startup.snapshot = { raw: raw, dir: dataRootDir };
+      var options = typeof raw === 'string' ? { expectedContent: raw } : { exclusive: true };
+      if (guard) {
+        if (guard.expectedVersion !== undefined) options.expectedVersion = guard.expectedVersion;
+        if (guard.onPublished) options.onPublished = guard.onPublished;
+      }
+      return _atomicWriteAefs(file, dataRootDir || '', options);
     } catch (e) {
       console.warn('[DataDir] writeDataDirPointer 失败: ' + (e && e.message || e));
       return false;
@@ -564,7 +590,7 @@
   // 宿主启动链在 temp/handoff 写 ae_extp_multi_instance.json（内容 {ts, iso, selfPid, pids}；
   // 数据目录不可用时按 token/vbs 同款回退落 %TEMP%\AS_ExtP\handoff，见 host.jsx）。
   // 面板在「候选端口全鉴权不符（401/403）/ bridge 反复断线」时读取：新鲜（≤10 分钟）
-  // → 多实例冲突态（明示不支持多实例，重试不 restartBridge）；过期 → 忽略并清理。
+  // → 多实例冲突态（明示不支持多实例，重试不 restartBridge）；过期 → 忽略。
   // 读取走 AEFS（Bridge→cep.fs→ExtendScript 三级回退，bridge 死亡时仍可读）。
   var MULTI_INSTANCE_MARKER_NAME = 'ae_extp_multi_instance.json';
   var MULTI_INSTANCE_MARKER_FRESH_MS = 10 * 60 * 1000;
@@ -589,65 +615,67 @@
     return paths;
   }
 
-  // 读取第一个可解析的标记（不做新鲜度判断），无则 null；返回 { marker, path }
+  // 标记由宿主维护。面板只记住本次复核已解除的原文，路径或内容变化即重新判定。
+  var _dismissedMarkers = Object.create(null);
+
+  function _readInstanceMarker(path) {
+    try {
+      var raw = AEFS.readFileSync(path, { quietNotFound: true });
+      if (!raw || raw.length > 4096 || raw === _dismissedMarkers[path]) return null;
+      // 与 host.jsx 的 _isInstanceMarker 使用相同的时间和字段约定。
+      var body = raw.replace(/ +$/, '');
+      if (!/^\{"ts":[1-9]\d{12},"iso":"\d{4}-\d\d-\d\dT\d\d:\d\d:\d\dZ?","selfPid":\d{1,10},"pids":\[[1-9]\d{0,9}(,[1-9]\d{0,9})*\]\}$/.test(body)) return null;
+      var m = JSON.parse(body);
+      var d = new Date(m.ts);
+      var iso = d.toISOString().slice(0, 19) + 'Z';
+      if (m.iso !== iso && m.iso !== new Date(m.ts - d.getTimezoneOffset() * 60000).toISOString().slice(0, 19)) return null;
+      return { marker: m, raw: raw };
+    } catch (_) { return null; }
+  }
+
   function readMultiInstanceMarkerSync() {
-    if (typeof AEFS === 'undefined' || typeof AEFS.readFileSync !== 'function') return null;
     var paths = getMultiInstanceMarkerPaths();
     for (var i = 0; i < paths.length; i++) {
-      var raw = null;
-      // 探测**可选**标记——「文件不存在」是常态（单实例时恒不存在），不记 WARN
-      try { raw = AEFS.readFileSync(paths[i], { quietNotFound: true }); } catch (_) { raw = null; }
-      if (!raw) continue;
-      var m = null;
-      try { m = JSON.parse(raw); } catch (_) { m = null; }
-      if (!m || typeof m !== 'object' || typeof m.ts !== 'number' || !(m.ts > 0)) continue;
-      return { marker: m, path: paths[i] };
+      var item = _readInstanceMarker(paths[i]);
+      if (item) return { marker: item.marker, path: paths[i] };
     }
     return null;
   }
 
-  // 读取「新鲜」标记（ts 在 windowMs 内）；过期条目清理后忽略。
-  // 时间戳不可解析/缺失的条目一律忽略且不删（可能是半截写入，宁留不误删）；
-  // 无 Date 时钟的异常环境按新鲜返回（不因拿不到时钟误判过期）。
+  // 两处候选中取最新的有效标记，过期或不可识别的内容原样保留。
   function readFreshMultiInstanceMarkerSync(windowMs) {
-    if (typeof AEFS === 'undefined' || typeof AEFS.readFileSync !== 'function') return null;
     var win = (typeof windowMs === 'number' && windowMs > 0) ? windowMs : MULTI_INSTANCE_MARKER_FRESH_MS;
-    var nowMs = (typeof Date !== 'undefined' && typeof Date.now === 'function') ? Date.now() : 0;
     var paths = getMultiInstanceMarkerPaths();
     var best = null;
     for (var i = 0; i < paths.length; i++) {
-      var raw = null;
-      // 探测**可选**标记——「文件不存在」是常态（单实例时恒不存在），不记 WARN
-      try { raw = AEFS.readFileSync(paths[i], { quietNotFound: true }); } catch (_) { raw = null; }
-      if (!raw) continue;
-      var m = null;
-      try { m = JSON.parse(raw); } catch (_) { m = null; }
-      if (!m || typeof m !== 'object' || typeof m.ts !== 'number' || !(m.ts > 0)) continue;
-      if (nowMs && (nowMs - m.ts) > win) {
-        // 过期：忽略并清理（清理失败静默——下次仍按过期忽略，不阻断冲突判定）
-        try {
-          if (typeof AEFS.deleteFileSync === 'function') AEFS.deleteFileSync(paths[i]);
-        } catch (_) {}
-        continue;
-      }
-      if (!best || m.ts > best.marker.ts) best = { marker: m, path: paths[i] };
+      var item = _readInstanceMarker(paths[i]);
+      if (!item) continue;
+      var age = Date.now() - item.marker.ts;
+      if (age < 0 || age > win) continue;
+      if (!best || item.marker.ts > best.ts) best = item.marker;
     }
-    return best ? best.marker : null;
+    return best;
   }
 
-  // 清除全部候选路径上的标记（宿主复核确认已只剩一个实例时由 bridge 层调用）
-  function clearMultiInstanceMarkerSync() {
-    var removed = 0;
-    if (typeof AEFS === 'undefined' || typeof AEFS.deleteFileSync !== 'function') return 0;
+  function prepareMultiInstanceMarkerClearSync() {
+    var io = global.AEFS;
     var paths = getMultiInstanceMarkerPaths();
-    for (var i = 0; i < paths.length; i++) {
-      try {
-        if (AEFS.readFileSync && AEFS.readFileSync(paths[i], { quietNotFound: true })) {
-          if (AEFS.deleteFileSync(paths[i])) removed++;
+    var snapshot = paths.map(_readInstanceMarker);
+    return function () {
+      if (io !== global.AEFS) return 0;
+      var cleared = 0;
+      for (var i = 0; i < paths.length; i++) {
+        if (snapshot[i]) {
+          _dismissedMarkers[paths[i]] = snapshot[i].raw;
+          cleared++;
         }
-      } catch (_) {}
-    }
-    return removed;
+      }
+      return cleared;
+    };
+  }
+
+  function clearMultiInstanceMarkerSync() {
+    return prepareMultiInstanceMarkerClearSync()();
   }
 
   // 迁移排除清单（根级条目，按名称匹配；运行时枚举后过滤）。
@@ -681,7 +709,8 @@
   // 扩展根）下应用本体被当用户数据整份拷贝。判定用 toLowerCase 折叠；excluded
   // 清单仍按磁盘原名如实列出（用户看到的就是盘上真实名字）。
   function _isMigrateExcluded(n) {
-    return typeof n === 'string' && MIGRATE_EXCLUDED.indexOf(n.toLowerCase()) >= 0;
+    return typeof n === 'string' && (MIGRATE_EXCLUDED.indexOf(n.toLowerCase()) >= 0 ||
+      /^\.asextp-(?:stage|backup)-[a-z0-9]+_[a-z0-9]+$/i.test(n));
   }
 
   // ---- 目录身份判定 -------------------------------------------
@@ -739,96 +768,57 @@
     };
   }
 
-  // 物理同目录的**正面证明**（字符串判定拦不住的别名：junction/symlink/8.3 短名/映射盘）：
-  // 往 <newDir>\temp\ 写一个带时间戳的标记文件，再读 <oldDir>\temp 的清单看它是否出现
-  // ——同一个物理目录才会互相看见。只用既有能力（写 + 清单），不依赖 bridge 新端点。
-  // 判据三态（与全仓读盘纪律一致）：清单 NOT_FOUND = 两边不同目录（新根 temp 是刚建出来的，
-  // 若同目录则旧根 temp 必然也在）→ false；通道故障 = 探不到 → 放行既有流程（fail-open，
-  // 字符串判定已挡住常见形态）；标记写入失败 = 放行。无论结论如何都清理标记文件。
+  // 由持有探测文件句柄的 Bridge 比较另一条路径的文件标识。
   function _proveSameDirPhysical(oldDir, newDir) {
-    if (typeof AEFS === 'undefined' || typeof AEFS.writeFileSync !== 'function' || typeof AEFS.listFilesResult !== 'function') {
-      return Promise.resolve(false);
-    }
-    var markerName = '_migrate_identity_probe.tmp';
-    var markerNew = newDir + '\\temp\\' + markerName;
-    try {
-      if (!AEFS.writeFileSync(markerNew, String(Date.now()))) return Promise.resolve(false);
-    } catch (_) { return Promise.resolve(false); }
-    var cleanup = function () { try { if (typeof AEFS.deleteFileSync === 'function') AEFS.deleteFileSync(markerNew); } catch (_) {} };
-    return AEFS.listFilesResult(oldDir + '\\temp').then(function (fr) {
-      cleanup();
-      if (!fr || fr.ok !== true) return false;                     // NOT_FOUND/通道故障 → 不阻断
-      var names = Array.isArray(fr.data) ? fr.data : [];
-      for (var i = 0; i < names.length; i++) {
-        if (String(names[i]).toLowerCase() === markerName) return true;
-      }
-      return false;
-    }, function () { cleanup(); return false; });
+    return _probeWrite(newDir, '_migrate_identity_probe_', oldDir);
   }
 
-  // 真实路径探测（失败一律 null → 调用方放行既有流程）
-  function _probeRealPath(p) {
+  // 只有 Bridge 能提供根目录及其祖先的磁盘标识。未确认时不能启动复制或删除。
+  function _probeRealPath(p, inventory, signal) {
     if (typeof AEFS === 'undefined' || typeof AEFS.realpathAsync !== 'function') return Promise.resolve(null);
     try {
-      return AEFS.realpathAsync(p).then(function (rp) { return rp || null; }, function () { return null; });
+      var options = { migration: true, signal: signal };
+      if (inventory) options.inventory = inventory;
+      return AEFS.realpathAsync(p, options).then(function (rp) {
+        if (!rp || !rp.realpath || !Array.isArray(rp.ancestry) || !rp.ancestry.length) return null;
+        if (inventory && (typeof rp.inventory !== 'string' || !rp.inventory)) return null;
+        if (inventory && inventory.peer && typeof rp.peerFound !== 'boolean') return null;
+        if (rp.links && rp.links.some(function (name) { return !_isMigrateExcluded(name); })) return null;
+        return rp.ancestry.every(function (id) { return typeof id === 'string' && id.length; }) ? rp : null;
+      }, function () { return null; });
     } catch (_) { return Promise.resolve(null); }
   }
 
-  // 逐项迁移包装：目录拷贝沿用 _copyDirAefs（目标已存在则内部逐文件跳过不覆盖）
-  // 拷贝前做**源目录存在性三态探测**。没有它时会踩一个谎言：源目录在拷贝那一刻
-  // 已不存在（被判为同一目录的别名、枚举后被并发删除等）时，桥侧 copyDirChunked 对
-  // 缺失源直接 continue → 返回 {copied:0,failed:0}，而面板 aefs.js 把 failed===0 判为
-  // **成功**（空源也算成功，见 aefs.js copyDir 注释）——「一个文件都没拷」被计成
-  // 「已迁移」，面板据此引导用户删旧目录。NOT_FOUND（真不在）如实失败；通道故障
-  // （拿不到判定）照常尝试拷贝，保持 fail-safe 不因探测能力缺失而漏迁。
-  function _migrateDirAefs(srcDir, dstDir) {
-    var srcProbe = (typeof AEFS !== 'undefined' && typeof AEFS.listDirsResult === 'function')
-      ? AEFS.listDirsResult(srcDir).then(function (r) {
-          if (r && r.ok === false && r.error && r.error.code === 'NOT_FOUND') return { missing: true };
-          return { missing: false };
-        }, function () { return { missing: false }; })
-      : Promise.resolve({ missing: false });
-    return srcProbe.then(function (p) {
-      if (p.missing) {
-        console.warn('[DataDir] migrateData 源目录已不存在，如实失败（不计数为已迁移）: ' + srcDir);
-        return { ok: false, skipped: false, missingSource: true };
-      }
-      return _copyDirAefs(srcDir, dstDir).then(function (ok) {
-        return { ok: !!ok, skipped: false };
-      });
-    });
+  // 逐项迁移包装。迁移只接受完整复制，目标并发出现同名项时不能沿用补种的跳过语义。
+  async function _migrateDirAefs(srcDir, dstDir, opts) {
+    return { ok: await AEFS.copyDir(srcDir, dstDir, { strict: true, signal: opts.signal }) === true };
   }
 
-  // 逐项迁移包装：根级文件。目标已存在则跳过不覆盖（与 copyDir 既有语义一致），
-  // 且如实标记 skipped——跳过项不计入「已迁移」，否则用户按计数删旧目录会丢该文件。
-  // 存在性判定走 existsResult 三态：ok:true → 跳过；NOT_FOUND → 拷；通道故障/
-  // 拒绝（无法判定）→ 仍执行拷贝（fail-safe：宁可覆盖也不静默漏件，copy 失败会
-  // 进 failed 如实报错，不会出现「完整拷贝」式断言）
-  function _migrateFileAefs(srcFile, dstFile) {
-    var existsProbe = (typeof AEFS !== 'undefined' && typeof AEFS.existsResult === 'function')
-      ? AEFS.existsResult(dstFile)
-      : Promise.resolve({ ok: false, error: { code: 'NOT_FOUND' } });
-    return existsProbe.then(function (probe) {
-      if (probe && probe.ok === true) {
-        console.log('[DataDir] migrateData 跳过已存在文件（不覆盖）: ' + dstFile);
-        return { ok: true, skipped: true };
-      }
-      return AEFS.copyFile(srcFile, dstFile).then(function (ok) {
-        console.log('[DataDir] migrateData 文件: ' + srcFile + ' → ' + dstFile + ' ok=' + !!ok);
-        return { ok: !!ok, skipped: false };
-      });
-    });
+  async function _migrateFileAefs(srcFile, dstFile, opts) {
+    var probe = await AEFS.existsResult(dstFile);
+    if (probe && probe.ok) return { ok: false, skipped: true };
+    if (!probe || !probe.error || probe.error.code !== 'NOT_FOUND') return { ok: false };
+    if (opts.cancelled && opts.cancelled()) return { ok: false };
+    return { ok: await AEFS.copyFile(srcFile, dstFile, { strict: true, signal: opts.signal }) === true };
   }
 
-  /**
- * 目标数据根探测（覆盖确认前置）：目标是否已含 AS_ExtP 数据（非排除项条目）。
-   * 三态语义：ok:true = 读得（含两侧 NOT_FOUND → hasData:false）；ok:false = 通道故障/
-   * 能力缺失（调用方必须按「可能已有数据」保守处理：弹覆盖确认或拒绝切换，绝不静默
- * 走跳过语义——那正是的丢改机制）。
-   * @param {string} targetDir — 目标数据根（已包 AS_ExtP 层的绝对路径）
-   * @returns {Promise<{ok: boolean, hasData: boolean, entries: string[], dirEntries: string[], fileEntries: string[], error?: string}>}
-   */
-  function inspectTargetData(targetDir) {
+  function _classifyPhysical(source, target) {
+    var paths = classifyDataDirMove(source.realpath, target.realpath);
+    if (paths.kind !== 'migrate') return paths;
+    if (source.ancestry[0] === target.ancestry[0]) return { kind: 'same' };
+    if (source.ancestry.includes(target.ancestry[0])) return { kind: 'nested', side: 'old-in-new' };
+    if (target.ancestry.includes(source.ancestry[0])) return { kind: 'nested', side: 'new-in-old' };
+    return paths;
+  }
+
+  function _filesOnly(entries, dirs) {
+    // CEP 的 readdir 返回文件与目录的混合清单。
+    var directoryNames = new Set(dirs);
+    return entries.filter(function (name) { return !directoryNames.has(name); });
+  }
+
+  // 目标目录无法枚举时，不能视为空目录。
+  function inspectTargetData(targetDir, peer) {
     targetDir = (targetDir || '').replace(/\//g, '\\');
     if (!targetDir) return Promise.resolve({ ok: false, hasData: false, entries: [], dirEntries: [], fileEntries: [], error: AEI18n.t('目标目录为空') });
     if (typeof AEFS === 'undefined'
@@ -836,53 +826,47 @@
       return Promise.resolve({ ok: false, hasData: false, entries: [], dirEntries: [], fileEntries: [], error: AEI18n.t('数据层缺少运行时枚举能力') });
     }
     var isExcluded = _isMigrateExcluded;
-    return Promise.all([AEFS.listDirsResult(targetDir), AEFS.listFilesResult(targetDir)]).then(function (lists) {
+    return Promise.all([AEFS.listDirsResult(targetDir), AEFS.listFilesResult(targetDir, { migration: true })]).then(async function (lists) {
       var dirsRes = lists[0];
       var filesRes = lists[1];
       var codeOf = function (r) { return (r && r.ok === false && r.error && r.error.code) ? r.error.code : ''; };
       if (codeOf(dirsRes) === 'NOT_FOUND' && codeOf(filesRes) === 'NOT_FOUND') {
         return { ok: true, hasData: false, entries: [], dirEntries: [], fileEntries: [] };
       }
-      if (!dirsRes || dirsRes.ok !== true || !filesRes || filesRes.ok !== true) {
+      if (!dirsRes || dirsRes.ok !== true || !filesRes || filesRes.ok !== true || !Array.isArray(dirsRes.data) || !Array.isArray(filesRes.data)) {
         return { ok: false, hasData: false, entries: [], dirEntries: [], fileEntries: [],
           error: AEI18n.t('目标目录清单读取失败 (') + (codeOf(dirsRes) || codeOf(filesRes) || AEI18n.t('未知')) + ')' };
       }
-      var dirEntries = (Array.isArray(dirsRes.data) ? dirsRes.data : []).filter(function (n) { return !isExcluded(n); });
-      var fileEntries = (Array.isArray(filesRes.data) ? filesRes.data : []).filter(function (n) { return !isExcluded(n); });
-      return { ok: true, hasData: (dirEntries.length + fileEntries.length) > 0,
-        entries: dirEntries.concat(fileEntries), dirEntries: dirEntries, fileEntries: fileEntries };
+      var dirEntries = dirsRes.data.filter(function (n) { return !isExcluded(n); });
+      var fileEntries = _filesOnly(filesRes.data, dirEntries).filter(function (n) { return !isExcluded(n); });
+      var entries = dirEntries.concat(fileEntries);
+      var result = { ok: true, hasData: entries.length > 0, entries: entries, dirEntries: dirEntries, fileEntries: fileEntries };
+      if (result.hasData || peer) {
+        var root = await _probeRealPath(targetDir, { dirs: dirEntries, files: fileEntries, complete: true, root: true, peer: peer });
+        if (!root) return { ok: false, error: AEI18n.t('无法确认源目录和目标目录是否独立，已中止覆盖。') };
+        result.inventory = root.inventory;
+        result.identity = root.ancestry[0];
+        result.peerFound = root.peerFound;
+      }
+      return result;
     });
   }
 
-  /**
-   * 迁移数据：运行时枚举旧数据根下的实际条目（子目录 + 根级文件）逐个复制到新目录，
-   * 排除瞬态/指针项（MIGRATE_EXCLUDED）；成功后旧目录保留、由用户手动删除。
-   * 语义：目标已存在则跳过不覆盖；逐项失败不阻塞其它项，但任一项失败整体 ok:false；
-   * 旧目录不存在（NOT_FOUND）视为无可迁移内容（ok:true, 0 项）；枚举通道故障时
-   * 中止迁移（ok:false）——拿不到清单绝不假装迁完。
-   * @param {string} oldDir — 当前数据目录
-   * @param {string} newDir — 目标数据目录
-  * @param {{overwrite?: boolean}} [opts] — 目标已含数据时
-   *   不再静默跳过。overwrite:true（面板已获用户覆盖确认）→ 先删除目标数据区（排除项
-   *   不动）再整份复制（镜像语义）；未传/false → 拒绝迁移并返回 code:'TARGET_HAS_DATA'
-   *   （面板据此弹「是否覆盖」确认后重试）。
-   * @returns {{ ok: boolean, error?: string, code?: string, migrated?: number, replaced?: number, failed?: string[], excluded?: string[], skipped?: string[] }}
-   */
-  // 安全发射进度事件（回调异常绝不影响迁移本体）
   function _emitProgress(cb, ev) { try { if (typeof cb === 'function') cb(ev); } catch (_) {} }
 
+  // deferCommit 仅准备独立副本。调用方在写设置前等待 publish，提交失败时等待 rollback。
   function migrateData(oldDir, newDir, opts) {
     opts = opts || {};
     var onProgress = (typeof opts.onProgress === 'function') ? opts.onProgress : null;
     oldDir = (oldDir || '').replace(/\//g, '\\');
     newDir = (newDir || '').replace(/\//g, '\\');
-    if (!oldDir || !newDir) return Promise.resolve({ ok: true, migrated: 0, failed: [], excluded: [], skipped: [] });
+    if (!oldDir || !newDir) return Promise.resolve({ ok: false, error: AEI18n.t('数据根为空') });
     // 目录身份判定（归一化比较，见 classifyDataDirMove 注释）。字符串全等在 Windows
     // 判不了「同一个目录」；互为父子的迁移会互删/递归拷贝（真机复现）。
     var _moveKind = classifyDataDirMove(oldDir, newDir);
     if (_moveKind.kind === 'same') {
       console.warn('[DataDir] migrateData 跳过：新旧数据目录为同一目录（书写差异）: ' + oldDir);
-      return Promise.resolve({ ok: true, migrated: 0, failed: [], excluded: [], skipped: [],
+      return Promise.resolve({ samePhysical: true, ok: true, migrated: 0, failed: [], excluded: [], skipped: [],
         note: AEI18n.t('目标与当前数据目录为同一目录（仅书写差异），未做迁移') });
     }
     if (_moveKind.kind === 'nested') return Promise.resolve(_nestedRefusal(_moveKind, oldDir, newDir));
@@ -897,225 +881,232 @@
     // 绝不用静态清单冒充满迁移（宁可失败让用户重试）
     if (typeof AEFS === 'undefined'
         || typeof AEFS.listDirsResult !== 'function' || typeof AEFS.listFilesResult !== 'function'
-        || typeof AEFS.copyDir !== 'function' || typeof AEFS.copyFile !== 'function') {
+        || typeof AEFS.copyDir !== 'function' || typeof AEFS.copyFile !== 'function' || typeof AEFS.existsResult !== 'function') {
       console.warn('[DataDir] migrateData 中止：数据层缺少运行时枚举/逐项拷贝能力');
       return Promise.resolve({ ok: false, error: AEI18n.t('数据层缺少运行时枚举能力，已中止迁移以避免漏件') });
     }
 
-    // AEFS.listDirsResult/listFilesResult 三态：ok(data)=读得（含空目录）；
-    // NOT_FOUND=目录不存在（权威）；CHANNEL_FAILURE/REJECTED=拿不到/被拒。
-    // 第三项是的物理身份正面证明（标记文件互见）——与旧根枚举同批发起，
-    // 结论 true 时直接按「同一目录」返回，不进入 inspectTargetData/删除阶段。
-    // 第四/五项是真实路径探测（bridge 只读 /fs/realpath，探不到 = null 放行）。
-    return Promise.all([AEFS.listDirsResult(oldDir), AEFS.listFilesResult(oldDir), _proveSameDirPhysical(oldDir, newDir),
-      _probeRealPath(oldDir), _probeRealPath(newDir)]).then(function (lists) {
+    // 标记互见可直接确认同一目录，未互见仍需检查目录标识和祖先关系。
+    return Promise.all([AEFS.listDirsResult(oldDir), AEFS.listFilesResult(oldDir, { migration: true }), _proveSameDirPhysical(oldDir, newDir)]).then(async function (lists) {
       if (lists[2] === true) {
         console.warn('[DataDir] migrateData 跳过：物理身份探测确认新旧为同一目录: ' + oldDir + ' ↔ ' + newDir);
-        return { ok: true, migrated: 0, failed: [], excluded: [], skipped: [],
+        return { samePhysical: true, ok: true, migrated: 0, failed: [], excluded: [], skipped: [],
           note: AEI18n.t('目标与当前数据目录是同一个目录（物理身份探测确认），未做迁移') };
-      }
-      // 真实路径复核——上面那条「标记互见」只能证明同一目录，证明不了
-      // **物理嵌套**（junction/symlink/映射盘让「新根」实际落在旧根子树内 → 拷贝阶段会往源子树
-      // 里递归写，真机到 MAX_PATH 才停）。这里对两个根各求一次真实路径（bridge 只读
-      // /fs/realpath），探得到就再判一次 same/nested；探不到（旧桥/通道故障/根还不存在）放行。
-      var _rpOld = lists[3];
-      var _rpNew = lists[4];
-      if (_rpOld && _rpNew) {
-        var _physMove = classifyDataDirMove(_rpOld, _rpNew);
-        if (_physMove.kind === 'same') {
-          console.warn('[DataDir] migrateData 跳过：真实路径复核确认新旧为同一目录: ' + _rpOld);
-          return { ok: true, migrated: 0, failed: [], excluded: [], skipped: [],
-            note: AEI18n.t('目标与当前数据目录是同一个目录（真实路径复核确认），未做迁移') };
-        }
-        if (_physMove.kind === 'nested') {
-          console.warn('[DataDir] migrateData 拒迁移：真实路径复核发现物理嵌套（' + _rpOld + ' ↔ ' + _rpNew + '）');
-          return { ok: false, code: 'TARGET_NESTED', side: _physMove.side, physical: true,
-            error: AEI18n.t('目标目录与当前数据目录在磁盘上互为父子（经 junction/符号链接/映射盘解析后确认：')
-              + (_physMove.side === 'new-in-old' ? AEI18n.t('目标在数据目录内部') : AEI18n.t('数据目录在目标内部'))
-              + AEI18n.t('），迁移会往源目录里递归拷贝，已拒绝。请选择独立的目录') };
-        }
       }
       var dirsRes = lists[0];
       var filesRes = lists[1];
       var codeOf = function (r) { return (r && r.ok === false && r.error && r.error.code) ? r.error.code : ''; };
       var dirsCode = codeOf(dirsRes);
       var filesCode = codeOf(filesRes);
-      // 旧目录不存在（首次设置自定义目录等）：无可迁移内容，按成功返回 0 项
-      if (dirsCode === 'NOT_FOUND' && filesCode === 'NOT_FOUND') {
-        console.log('[DataDir] migrateData: 旧目录不存在，无可迁移内容: ' + oldDir);
-        return { ok: true, migrated: 0, failed: [], excluded: [], skipped: [] };
-      }
-      // 枚举失败（非真不存在）→ 中止，不得当空目录假成功
-      if (!dirsRes || dirsRes.ok !== true || !filesRes || filesRes.ok !== true) {
+      // 已启用的根不存在可能是盘符离线。只有成功枚举的空目录才允许按零项处理。
+      if (!dirsRes || dirsRes.ok !== true || !Array.isArray(dirsRes.data) ||
+          !filesRes || filesRes.ok !== true || !Array.isArray(filesRes.data)) {
         var why = dirsCode || filesCode || '未知';
         console.warn('[DataDir] migrateData 中止：旧目录清单读取失败 (' + why + '): ' + oldDir);
         // 带 code——面板据此给对症文案（而非一律"请检查路径是否存在、是否可写"）
         return { ok: false, code: 'SOURCE_UNREADABLE', error: AEI18n.t('无法读取旧目录内容清单（') + why + AEI18n.t('），已中止迁移以避免漏件') };
       }
 
-      var allDirs = Array.isArray(dirsRes.data) ? dirsRes.data : [];
-      var allFiles = Array.isArray(filesRes.data) ? filesRes.data : [];
+      var allDirs = dirsRes.data;
+      var allFiles = _filesOnly(filesRes.data, allDirs);
       var isExcluded = _isMigrateExcluded;
       // 实际存在且被排除的条目如实计入未迁移清单（临时/指针项用户不必惊慌，但必须可见）
       var excluded = allDirs.concat(allFiles).filter(isExcluded);
       var dirs = allDirs.filter(function (n) { return !isExcluded(n); });
       var files = allFiles.filter(function (n) { return !isExcluded(n); });
 
-      // ── 目标目录冲突处理——不再静默跳过 ──────────
-      // 旧语义「目标已存在则跳过不覆盖」在「切回旧数据目录」场景会静默丢改：新目录
-      // 期间写进同名文件的内容（工具库/记忆与会话索引/provider 配置等单文件库全族）
-      // 全被跳过，回执仍报「已迁移」。新语义：目标已含数据时由面板弹覆盖确认
-      // （opts.overwrite === true）——先删除目标数据区（排除项不动）再整份复制
-      //（镜像语义，目标独有条目也清掉，新目录期间的删除不再复活）；未获确认则拒绝
-      // 迁移（code=TARGET_HAS_DATA），绝不静默跳过。源目录无数据条目时无可替换内容
-      // → 不删目标（否则「切回有数据的目录」会把目标清空且什么都不拷）。
-      return inspectTargetData(newDir).then(function (tp) {
-        if (!tp || tp.ok !== true) {
-          console.warn('[DataDir] migrateData 中止：目标目录清单读取失败 (' + (tp && tp.error ? tp.error : '未知') + ')');
-          return { ok: false, code: 'TARGET_UNREADABLE', error: AEI18n.t('无法读取目标目录内容清单（') + (tp && tp.error ? tp.error : AEI18n.t('未知')) + AEI18n.t('），已中止迁移（未拷贝、未删除）') };
+      // 在覆盖前完成源子目录枚举，任一目录失联都保留目标原件。
+      var unreadable = (await Promise.all(dirs.map(async function (sub) {
+        var probe = await AEFS.listDirsResult(oldDir + '\\' + sub);
+        return probe && probe.ok && Array.isArray(probe.data) ? null : sub;
+      }))).filter(Boolean);
+      if (unreadable.length) {
+        return { ok: false, code: 'SOURCE_UNREADABLE', failed: unreadable, migrated: 0,
+          error: AEI18n.t('无法读取旧目录内容清单（') + unreadable.join(', ') + AEI18n.t('），已中止迁移以避免漏件') };
+      }
+      var names = dirs.concat(files);
+      if (new Set(names.map(function (n) { return n.toLowerCase(); })).size !== names.length) {
+        return { ok: false, code: 'SOURCE_UNREADABLE', error: AEI18n.t('迁移失败: ') + names.join(', ') };
+      }
+      var roots = await Promise.all([_probeRealPath(oldDir), _probeRealPath(newDir)]);
+      var unavailable = { ok: false, code: 'TARGET_UNREADABLE',
+        error: AEI18n.t('无法确认源目录和目标目录是否独立，已中止覆盖。') };
+      if (!roots[0] || !roots[1]) return unavailable;
+      var sourceId = roots[0].ancestry[0], targetId = roots[1].ancestry[0];
+      var _physMove = _classifyPhysical(roots[0], roots[1]);
+      if (_physMove.kind === 'same') {
+        return { samePhysical: true, ok: true, migrated: 0, failed: [], excluded: [], skipped: [],
+          note: AEI18n.t('目标与当前数据目录是同一个目录（真实路径复核确认），未做迁移') };
+      }
+      if (_physMove.kind === 'nested') {
+        return { ok: false, code: 'TARGET_NESTED', side: _physMove.side, physical: true,
+          error: AEI18n.t('目标目录与当前数据目录在磁盘上互为父子（经 junction/符号链接/映射盘解析后确认：')
+            + (_physMove.side === 'new-in-old' ? AEI18n.t('目标在数据目录内部') : AEI18n.t('数据目录在目标内部'))
+            + AEI18n.t('），迁移会往源目录里递归拷贝，已拒绝。请选择独立的目录') };
+      }
+      // 共享边界可能截断父链，两个方向的子树都要核对另一端的根标识。
+      var sourceItems = { dirs: dirs, files: files, complete: true, root: true, live: true, peer: targetId };
+      var source = await _probeRealPath(oldDir, sourceItems);
+      if (!source || source.ancestry[0] !== sourceId || !Number.isInteger(source.fileCount)) return unavailable;
+      var tp = await inspectTargetData(newDir, sourceId);
+      if (!tp.ok || tp.identity !== targetId) return unavailable;
+      if (source.peerFound || tp.peerFound) {
+        return _nestedRefusal({ side: source.peerFound ? 'new-in-old' : 'old-in-new' }, oldDir, newDir);
+      }
+      if (tp.hasData && opts.overwrite !== true) {
+        return { ok: false, code: 'TARGET_HAS_DATA',
+          error: AEI18n.t('目标目录已存在 AS_ExtP 数据（') + tp.entries.length + AEI18n.t(' 项），需确认覆盖后才能继续'),
+          targetEntries: tp.entries };
+      }
+      if (typeof opts.beforeWrite === 'function' && opts.beforeWrite(tp) === false) return { ok: false, cancelled: true };
+      var changing = { ok: false, code: 'COPY_FAILED', error: AEI18n.t('迁移期间有新数据写入，仍使用原目录，请重新迁移。') };
+      var nonce = Date.now().toString(36) + '_' + Math.random().toString(36).slice(2);
+      var stage = newDir + '\\.asextp-stage-' + nonce;
+      var plan = null;
+      var state = 'ready';
+      var result = { ok: true, migrated: 0, failed: [], excluded: excluded, skipped: [], replaced: 0,
+        publish: publish, rollback: rollback };
+      if ((tp.hasData && !source.fileCount) || !names.length) {
+        result.note = AEI18n.t('源目录无数据条目，未删除目标目录内容');
+      } else {
+        if (typeof AEFS.swapDataDir !== 'function') {
+          return { ok: false, code: 'NO_SWAP_CAPABILITY', error: AEI18n.t('数据层缺少运行时枚举能力') };
         }
-        if (!tp.hasData) return runCopyPhase(0);
-        if (opts.overwrite !== true) {
-          console.warn('[DataDir] migrateData 拒绝：目标目录已含 AS_ExtP 数据且未确认覆盖（' + tp.entries.length + ' 项）: ' + newDir);
-          return {
-            ok: false, code: 'TARGET_HAS_DATA',
-            error: AEI18n.t('目标目录已存在 AS_ExtP 数据（') + tp.entries.length + AEI18n.t(' 项），需确认覆盖后才能继续'),
-            targetEntries: tp.entries
-          };
+        if (opts.cancelled && opts.cancelled()) return { ok: false, cancelled: true };
+        if (!AEFS.mkdirSync(stage)) return unavailable;
+        var stageRoot = await _probeRealPath(stage);
+        if (!stageRoot || stageRoot.ancestry[1] !== targetId) return unavailable;
+        var stageId = stageRoot.ancestry[0];
+        var copied = await runCopyPhase();
+        if (opts.cancelled && opts.cancelled()) return { ok: false, cancelled: true };
+        if (!copied.ok) return copied;
+        _emitProgress(onProgress, { phase: 'verify', done: 0, total: 0 });
+        var incoming = { dirs: dirs, files: files, complete: true, verify: true, splitIndexes: true };
+        var verifySource = Object.assign({}, sourceItems, { verify: true, splitIndexes: true });
+        var verified = await scanCopies();
+        if (opts.cancelled && opts.cancelled()) return { ok: false, cancelled: true };
+        if (!sameSource(verified[0]) || !verified[1] || verified[1].ancestry[0] !== stageId || verified[1].ancestry[1] !== targetId ||
+            !verified[0].content || verified[0].content !== verified[1].content ||
+            !Array.isArray(verified[0].indexes) || JSON.stringify(verified[0].indexes) !== JSON.stringify(verified[1].indexes)) return changing;
+        // 仅用源索引及计划写入的文本计算预期摘要，副本本身不作为基准。
+        var expectedIndexes = new Map(verified[0].indexes);
+        var rb = await rebaseLibraryIndexPaths(oldDir, newDir, verified[1].realpath, expectedIndexes);
+        if (!rb.ok) {
+          return { ok: false, code: 'COPY_FAILED', indexRebase: rb,
+            error: AEI18n.t('迁移失败: ') + rb.failed.join(', ') };
         }
-        if (dirs.length + files.length === 0) {
-          console.log('[DataDir] migrateData 覆盖模式：源目录无数据条目，不删除目标内容: ' + newDir);
-          return { ok: true, migrated: 0, failed: [], excluded: excluded, skipped: [], replaced: 0,
-            note: AEI18n.t('源目录无数据条目，未删除目标目录内容') };
-        }
-        return runDeletePhase(tp);
-      });
+        var ready = await _probeRealPath(stage, incoming, opts.signal);
+        if (!ready || !ready.tree || ready.ancestry[0] !== stageId || ready.ancestry[1] !== targetId ||
+            ready.content !== verified[0].content || rb.files !== expectedIndexes.size ||
+            JSON.stringify(ready.indexes) !== JSON.stringify(Array.from(expectedIndexes))) return changing;
+        plan = { nonce: nonce, rootId: targetId, stageId: stageId,
+          previous: { dirs: tp.dirEntries, files: tp.fileEntries, inventory: tp.inventory },
+          incoming: { dirs: dirs, files: files, inventory: ready.inventory } };
+        result.indexRebase = rb;
+        result.migrated = names.length;
+        result.replaced = tp.entries.length;
+        if (result.replaced) result.backup = newDir + '\\.asextp-backup-' + nonce;
+      }
+      if (opts.deferCommit) return result;
+      if (await publish()) return result;
+      var restored = await rollback();
+      return { ok: false, code: 'SWAP_FAILED', restored: restored, backup: result.backup,
+        error: result.blocked || AEI18n.t('未能验证或切换目标目录，仍使用原目录。') };
 
-      // 覆盖删除阶段（仅 overwrite 且目标有数据时进入）：删除目标非排除项条目——
-      // 目录走 removeDirRecursive（{preConfirmed:true}：优先回收站，用户已在覆盖确认
-      // 弹窗中获知「无法回收则永久删除」），散文件走 deleteFile。任一删除失败 → 中止
-      // 且不开始拷贝（源目录未动；重试保存会先补齐删除再拷贝，收敛不重复）。
-      // （temp 不再是排除项，随其余条目一体删除；原「temp\bg-overlay
-      //  单独删、失败仅告警」的特例已一并移除。）
-      function runDeletePhase(tp) {
-        if (typeof AEFS.removeDirRecursive !== 'function' || typeof AEFS.deleteFile !== 'function') {
-          console.warn('[DataDir] migrateData 中止：数据层缺少删除能力，覆盖无法安全执行');
-          return Promise.resolve({ ok: false, code: 'NO_DELETE_CAPABILITY', error: AEI18n.t('数据层缺少删除能力，已中止覆盖（未改动任何数据）') });
-        }
-        var delTasks = [];
-        var delNames = [];
-        (tp.dirEntries || []).forEach(function (sub) {
-          delNames.push(sub);
-          delTasks.push(AEFS.removeDirRecursive(newDir + '\\' + sub, { preConfirmed: true }).then(
-            function (ok) { return { ok: !!ok }; },
-            function (e) { console.warn('[DataDir] 覆盖删除异常: ' + sub + ' — ' + (e && (e.code || e.message) || e)); return { ok: false }; }
-          ));
-        });
-        // 散文件先走**回收站通道**
-        // （AEFS.deleteFileToRecycle → 桥侧 Shell COM，与目录同源）；回收站不可用/失败时
-        // 退回 AEFS.deleteFile（永久删）——与覆盖确认弹窗已明示的「优先移入回收站；
-        // 无法移入时将永久删除」完全一致（永久删除不再是未告知的默认行为）。
-        var _recycleFn = (typeof AEFS.deleteFileToRecycle === 'function')
-          ? function (p) {
-              return AEFS.deleteFileToRecycle(p).then(function (r) {
-                if (r && r.ok) return { ok: true, method: r.method || 'recyclebin' };
-                return AEFS.deleteFile(p).then(function (ok) { return { ok: !!ok, method: 'permanent' }; });
-              }, function () {
-                return AEFS.deleteFile(p).then(function (ok) { return { ok: !!ok, method: 'permanent' }; });
-              });
-            }
-          : function (p) {
-              return AEFS.deleteFile(p).then(function (ok) { return { ok: !!ok, method: 'permanent' }; });
-            };
-        (tp.fileEntries || []).forEach(function (file) {
-          delNames.push(file);
-          delTasks.push(_recycleFn(newDir + '\\' + file).then(
-            function (r) { return { ok: !!(r && r.ok), method: r && r.method }; },
-            function (e) { console.warn('[DataDir] 覆盖删除异常: ' + file + ' — ' + (e && (e.code || e.message) || e)); return { ok: false }; }
-          ));
-        });
-        if (delNames.length > 0) _emitProgress(onProgress, { phase: 'delete', done: 0, total: delNames.length });
-        var delDone = 0;
-        function _tickDelete() {
-          delDone++;
-          _emitProgress(onProgress, { phase: 'delete', done: delDone, total: delNames.length });
-        }
-        delTasks.forEach(function (tk) {
-          tk.then(_tickDelete, _tickDelete);
-        });
-        return Promise.all(delTasks).then(function (results) {
-          var delFailed = [];
-          var replaced = 0;
-          for (var i = 0; i < results.length; i++) {
-            if (results[i] && results[i].ok === true) replaced++;
-            else delFailed.push(delNames[i]);
-          }
-          if (delFailed.length > 0) {
-            console.warn('[DataDir] migrateData 覆盖删除失败: ' + delFailed.join(', ') + '（中止，未开始拷贝）');
-            return { ok: false, code: 'DELETE_FAILED', error: AEI18n.t('覆盖失败：无法删除目标目录中的 ') + delFailed.join((typeof AEI18n !== 'undefined' && AEI18n.punct ? AEI18n.punct('、', ', ', '、') : '、')) + AEI18n.t('（源目录未动；可重试保存继续）'), replaced: replaced, failed: delFailed };
-          }
-          // 整份迁移 temp 后：目标 temp 已是普通删除项，随上面 dirEntries
-          // 一体删除（原「单独删 bg-overlay、失败仅告警」的特例已移除）
-          return runCopyPhase(replaced);
-        });
+      function scanCopies() {
+        return Promise.all([
+          _probeRealPath(oldDir, verifySource, opts.signal),
+          _probeRealPath(stage, incoming, opts.signal)
+        ]);
       }
 
-      // 拷贝阶段（既有逐项拷贝语义：目录内逐文件「目标已存在则跳过不覆盖」；删除阶段
-      // 之后目标为空，跳过分支仅兜底并发新出现的文件）。replaced = 删除阶段已删条目数。
-      function runCopyPhase(replaced) {
-        var copyTargets = [];
-        var names = [];
-        dirs.forEach(function (sub) {
-          copyTargets.push(_migrateDirAefs(oldDir + '\\' + sub, newDir + '\\' + sub));
-          names.push(sub);
-        });
-        files.forEach(function (file) {
-          copyTargets.push(_migrateFileAefs(oldDir + '\\' + file, newDir + '\\' + file));
-          names.push(file);
-        });
+      function sameSource(current) {
+        return current && current.ancestry[0] === sourceId && !current.peerFound && current.inventory === source.inventory;
+      }
 
-        // 整份迁移 temp 后：temp 已是普通目录项，随上面 dirs 循环一体拷贝；
-        // 原「temp\bg-overlay 三态探测后单独迁」的特例已移除（那次三态复核要解决的问题
-        // ——通道故障把目录静默漏迁——对普通目录项同样由 copyDir 的失败进 failed 列表兜住）。
-        if (copyTargets.length > 0) _emitProgress(onProgress, { phase: 'copy', done: 0, total: copyTargets.length });
-        var copyDone = 0;
-        function _tickCopy() {
-          copyDone++;
-          _emitProgress(onProgress, { phase: 'copy', done: copyDone, total: copyTargets.length });
-        }
-        copyTargets.forEach(function (cp) { cp.then(_tickCopy, _tickCopy); });
-        return Promise.all(copyTargets).then(function (results) {
-            var migrated = 0;
-            var failed = [];
-            var skipped = [];
-            for (var i = 0; i < results.length; i++) {
-              var r = results[i];
-              if (!r || r.ok !== true) failed.push(names[i]);
-              else if (r.skipped) skipped.push(names[i]);
-              else migrated++;
-            }
-            if (failed.length > 0) {
-              console.warn('[DataDir] migrateData 部分失败: ' + failed.join(', ') + '（目标残留请手动清理）');
-              return { ok: false, code: 'COPY_FAILED', error: AEI18n.t('迁移失败: ') + failed.join(', ')
-                + (replaced > 0 ? AEI18n.t('（覆盖模式：目标目录已先删除 ') + replaced + AEI18n.t(' 项，源目录未动，可重试保存）') : ''),
-                migrated: migrated, failed: failed, excluded: excluded, skipped: skipped, replaced: replaced };
-            }
-            // 不在代码里自动删旧目录（太危险），用户确认后手动清理
-            console.log('[DataDir] migrateData 完成 ' + migrated + ' 项，未迁移 ' + (excluded.length + skipped.length) + ' 项'
-              + (excluded.length + skipped.length ? ': ' + excluded.concat(skipped).join(', ') : '')
-              + (replaced > 0 ? '，覆盖前删除目标 ' + replaced + ' 项' : '') + '，旧目录保留（请手动删除）: ' + oldDir);
-            // 迁移收尾把复制过来的库索引里的旧根路径改写成新根——
-            // 这是「换数据目录 → 条目翻倍」的唯一预防点（见 rebaseLibraryIndexPaths 注释）。
-            // 重写失败不阻断迁移（数据已复制完成），但如实回执，由面板提示用户核对。
-            return rebaseLibraryIndexPaths(oldDir, newDir).then(function (rb) {
-              var res = { ok: true, migrated: migrated, failed: [], excluded: excluded, skipped: skipped, replaced: replaced, indexRebase: rb };
-              if (rb && rb.ok === false) {
-                res.warn = '库索引路径重写失败（' + (rb.failed || []).join((typeof AEI18n !== 'undefined' && AEI18n.punct ? AEI18n.punct('、', ', ', '、') : '、')) + '）：换目录后这些库可能出现重复条目，重载后请核对或重建索引';
-                console.warn('[DataDir] ' + res.warn);
+      // 等待解除占用期间，源索引和已改写的副本索引分别对照各自的摘要。
+      async function prepareRetry() {
+        if (state !== 'blocked') return false;
+        state = 'checking';
+        result.blocked = null;
+        _emitProgress(onProgress, { phase: 'verify', done: 0, total: 0 });
+        var current = await scanCopies();
+        var copy = current[1];
+        if (state !== 'checking' || (opts.cancelled && opts.cancelled()) ||
+            !sameSource(current[0]) || current[0].content !== verified[0].content ||
+            JSON.stringify(current[0].indexes) !== JSON.stringify(verified[0].indexes) ||
+            !copy || copy.ancestry[0] !== stageId || copy.ancestry[1] !== targetId ||
+            copy.inventory !== ready.inventory || copy.content !== ready.content ||
+            JSON.stringify(copy.indexes) !== JSON.stringify(ready.indexes)) return false;
+        state = 'ready';
+        return true;
+      }
+
+      // 设置序列化完成后才能发布。回执丢失也按可能已发布处理。
+      async function publish() {
+        if (state !== 'ready') return false;
+        state = 'checking';
+        if (!sameSource(await _probeRealPath(oldDir, sourceItems))) return false;
+        if (opts.validate) opts.validate();
+        if (plan) {
+          _emitProgress(onProgress, { phase: 'publish', done: 0, total: 1 });
+          state = 'uncertain';
+          var applied = await AEFS.swapDataDir(newDir, plan);
+          if (!applied || !applied.ok) {
+            if (applied && applied.restored === true) {
+              state = 'restored';
+              if (tp.entries.includes(applied.blockedEntry) && ['EPERM', 'EBUSY', 'EACCES'].includes(applied.errno)) {
+                state = 'blocked';
+                result.blocked = AEI18n.t('无法备份「{path}」（{code}）。请关闭正在浏览该位置或其子目录的资源管理器标签页，解除文件占用，并检查移动权限。', {
+                  path: newDir + '\\' + applied.blockedEntry, code: applied.errno
+                });
+                result.prepareRetry = prepareRetry;
               }
-              return res;
-            });
-        });
+            }
+            return false;
+          }
+          state = 'published';
+          _emitProgress(onProgress, { phase: 'publish', done: 1, total: 1 });
+        } else {
+          var target = await inspectTargetData(newDir, sourceId);
+          if (!target.ok || target.peerFound || target.inventory !== tp.inventory) return false;
+        }
+        if (!sameSource(await _probeRealPath(oldDir, sourceItems))) return false;
+        var after = await _probeRealPath(newDir, plan ? { dirs: dirs, files: files, root: true, complete: true } : null);
+        return !!after && after.ancestry[0] === targetId && (!plan || (after.tree === ready.tree && after.fileCount === ready.fileCount));
+      }
+
+      async function rollback() {
+        if (state === 'blocked' || state === 'checking' || state === 'ready') state = 'restored';
+        if (state !== 'published' && state !== 'uncertain') return true;
+        var reverted = await AEFS.swapDataDir(newDir, Object.assign({}, plan, { undo: true }));
+        if (!reverted || !reverted.ok) return false;
+        state = 'restored';
+        return true;
+      }
+
+      async function runCopyPhase() {
+        var done = 0;
+        function progress() { _emitProgress(onProgress, { phase: 'copy', done: done, total: names.length }); }
+        progress();
+        var outcomes = [], next = 0;
+        async function worker() {
+          while (next < names.length && !(opts.cancelled && opts.cancelled())) {
+            var index = next++, name = names[index];
+            var copy = index < dirs.length ? _migrateDirAefs : _migrateFileAefs;
+            try { outcomes[index] = await copy(oldDir + '\\' + name, stage + '\\' + name, opts); }
+            catch (_) { outcomes[index] = { ok: false }; }
+            done++;
+            progress();
+          }
+        }
+        await Promise.all([worker(), worker()]);
+        if (done < names.length) return { ok: false, cancelled: true };
+        var failed = names.filter(function (_, i) { return !outcomes[i].ok; });
+        if (!failed.length) return { ok: true };
+        return { ok: false, code: 'COPY_FAILED', error: AEI18n.t('迁移失败: ') + failed.join(', '),
+          migrated: 0, failed: failed, skipped: names.filter(function (_, i) { return outcomes[i].skipped; }),
+          excluded: excluded, replaced: 0 };
       }
     });
   }
@@ -1345,6 +1336,8 @@
   global.AEShared.resolveDataDir = resolveDataDir;
   global.AEShared.getDataDir = getDataDir;
   global.AEShared.syncDataDirSetting = syncDataDirSetting;
+  global.AEShared.readDataDirPointer = readDataDirPointer;
+  global.AEShared.verifyDataDirPointer = verifyDataDirPointer;
   // Bridge 恢复/重连后强制重同步数据根（同值也重发；见 _syncDataDirToBridge force）
   global.AEShared.resyncDataDirToBridge = resyncDataDirToBridge;
   global.AEShared.migrateData = migrateData;
@@ -1375,6 +1368,7 @@
   global.AEShared.getMultiInstanceMarkerPaths = getMultiInstanceMarkerPaths;
   global.AEShared.readMultiInstanceMarkerSync = readMultiInstanceMarkerSync;
   global.AEShared.readFreshMultiInstanceMarkerSync = readFreshMultiInstanceMarkerSync;
+  global.AEShared.prepareMultiInstanceMarkerClearSync = prepareMultiInstanceMarkerClearSync;
   global.AEShared.clearMultiInstanceMarkerSync = clearMultiInstanceMarkerSync;
 })(window);
 

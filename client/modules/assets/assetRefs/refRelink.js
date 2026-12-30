@@ -151,7 +151,7 @@
     function matchListing(items, entries, opts) {
         opts = opts || {};
         var claimed = opts.claimed || {};
-        var byName = {};
+        var byName = Object.create(null);
         var list = Array.isArray(entries) ? entries : [];
         for (var i = 0; i < list.length; i++) {
             var ent = list[i];
@@ -163,39 +163,50 @@
         }
         var matches = [];
         var ambiguous = [];
-        var itemsArr = Array.isArray(items) ? items : [];
-        for (var j = 0; j < itemsArr.length; j++) {
-            var it = itemsArr[j];
-            if (!it || !it.originalPath) continue;
-            var nameKey = _lower(fileName(it.originalPath));
-            var pool = byName[nameKey];
-            if (!pool || !pool.length) continue;
-            var cands = [];
-            for (var k = 0; k < pool.length; k++) {
-                if (!claimed[_lower(pool[k].path)]) cands.push(pool[k]);
+        var unmatched = [];
+        // 双向唯一才自动关联。每个候选的最高分由全部同名条目共同决定。
+        var leaders = new Map();
+        var rows = [];
+        (Array.isArray(items) ? items : []).forEach(function (it) {
+            if (!it) return;
+            var pool = it.originalPath && byName[_lower(fileName(it.originalPath))];
+            if (!pool) {
+                unmatched.push({ item: it, reason: 'not-found' });
+                return;
             }
-            if (!cands.length) continue;
-            var best = null;
-            var bestScore = -1;
-            var bestCount = 0;
-            for (var c = 0; c < cands.length; c++) {
-                var sc = _candidateScore(it, cands[c]);
-                if (sc > bestScore) {
-                    bestScore = sc;
-                    best = cands[c];
-                    bestCount = 1;
-                } else if (sc === bestScore) {
-                    bestCount++;
-                }
+            var scored = [];
+            pool.forEach(function (entry) {
+                var key = _lower(entry.path);
+                if (claimed[key]) return;
+                var score = _candidateScore(it, entry);
+                var leader = leaders.get(key);
+                if (!leader || score > leader.score) leaders.set(key, { item: it, score: score });
+                else if (score === leader.score) leader.item = null;
+                scored.push({ path: entry.path, size: entry.size, score: score });
+            });
+            scored.sort(function (x, y) {
+                return y.score - x.score || y.size - x.size || (x.path < y.path ? -1 : (x.path > y.path ? 1 : 0));
+            });
+            rows.push({ item: it, candidates: scored });
+        });
+        var pending = [];
+        rows.forEach(function (row) {
+            var first = row.candidates[0];
+            var second = row.candidates[1];
+            if (opts.reviewOnly || !first || (second && second.score === first.score)
+                    || leaders.get(_lower(first.path)).item !== row.item) {
+                pending.push(row);
+                return;
             }
-            if (!best || bestCount !== 1) {
-                ambiguous.push({ item: it, count: cands.length });
-                continue;
-            }
-            matches.push({ item: it, path: best.path, size: best.size, how: 'name' });
-            claimed[_lower(best.path)] = true;
-        }
-        return { matches: matches, ambiguous: ambiguous };
+            matches.push({ item: row.item, path: first.path, size: first.size, how: 'name' });
+            claimed[_lower(first.path)] = true;
+        });
+        pending.forEach(function (row) {
+            var free = row.candidates.filter(function (c) { return !claimed[_lower(c.path)]; });
+            if (!free.length) unmatched.push({ item: row.item, reason: 'claimed' });
+            else ambiguous.push({ item: row.item, count: free.length, candidates: free });
+        });
+        return { matches: matches, ambiguous: ambiguous, unmatched: unmatched };
     }
 
     function _toEntry(name, size) {
@@ -315,6 +326,7 @@
         var rootDir = _normalizeDir(root);
         var result = { entries: [], dirs: 0, truncated: false, cancelled: false, errors: 0 };
         if (!rootDir) { result.errors = 1; return Promise.resolve(result); }
+        var head = 0;
         var queue = [{ dir: rootDir, depth: 0 }];
         var visited = {};
         var stopped = false;   // 仅在显式上限/安全护栏触发时停止
@@ -358,8 +370,9 @@
             if (_stop()) return result;
             return _wait().then(function () {
                 if (_cancel()) { result.cancelled = true; return result; }
-                if (!queue.length) return result;
-                var node = queue.shift();
+                if (head >= queue.length) return result;
+                var node = queue[head];
+                queue[head++] = null;
                 return _nodeKey(node).then(function (nodeKey) {
                     if (visited[nodeKey]) return step();
                     visited[nodeKey] = true;
@@ -415,39 +428,26 @@
         return _listFiles(AEFS, dir).catch(function () { return []; });
     }
 
-    // 存在性校验：批量接口优先，失败或缺失时逐条 exists；无通道按不存在处理（不落假成功）。
-    function _existsAll(AEFS, paths) {
-        if (!Array.isArray(paths) || !paths.length) return Promise.resolve([]);
-        if (AEFS && typeof AEFS.existsBatch === 'function') {
-            var p = null;
-            try { p = AEFS.existsBatch(paths); } catch (_) { p = null; }
-            if (p && typeof p.then === 'function') {
-                return p.then(function (arr) {
-                    if (!Array.isArray(arr) || arr.length !== paths.length) throw new Error('existsBatch 返回长度不符');
-                    var out = [];
-                    for (var i = 0; i < arr.length; i++) out.push(!!arr[i]);
-                    return out;
-                }).catch(function () { return _existsEach(AEFS, paths); });
-            }
+    // 未核验的路径不可参与同名补齐。
+    async function _existsAll(AEFS, paths) {
+        if (!paths.length || !AEFS) return [];
+        if (typeof AEFS.existsBatch === 'function') {
+            try {
+                var arr = await AEFS.existsBatch(paths, { preserveUnknown: true });
+                return Array.isArray(arr) ? arr : [];
+            } catch (_) { return []; }
         }
-        return _existsEach(AEFS, paths);
-    }
-
-    function _existsEach(AEFS, paths) {
-        if (!AEFS || typeof AEFS.exists !== 'function') {
-            var none = [];
-            for (var i = 0; i < paths.length; i++) none.push(false);
-            return Promise.resolve(none);
+        var out = [];
+        for (var i = 0; i < paths.length; i++) {
+            try {
+                if (typeof AEFS.existsResult === 'function') {
+                    var r = await AEFS.existsResult(paths[i]);
+                    if (r.ok) out[i] = true;
+                    else if (r.error && r.error.code === 'NOT_FOUND') out[i] = false;
+                } else if (typeof AEFS.exists === 'function' && await AEFS.exists(paths[i])) out[i] = true;
+            } catch (_) { out[i] = null; }
         }
-        var out = new Array(paths.length);
-        var chain = Promise.resolve();
-        paths.forEach(function (path, idx) {
-            chain = chain.then(function () {
-                return Promise.resolve().then(function () { return AEFS.exists(path); })
-                    .then(function (ok) { out[idx] = !!ok; }, function () { out[idx] = false; });
-            });
-        });
-        return chain.then(function () { return out; });
+        return out;
     }
 
     function createRefRelinker(opts) {
@@ -466,26 +466,43 @@
                 var matches = [];
                 var claimed = {};
                 var probeIdx = 0;
+                var mappedFailed = {};
+                var unknown = [];
+                var used = {};
                 for (var m = 0; m < mapped.length; m++) {
                     var cand = mapped[m];
                     var ok = cand.forced;
-                    if (!cand.forced) { ok = !!oks[probeIdx]; probeIdx++; }
-                    if (!ok) continue;
+                    if (!cand.forced) ok = oks[probeIdx++];
+                    if (typeof ok !== 'boolean') {
+                        used[cand.item.id] = true;
+                        unknown.push({ item: cand.item, reason: 'unverified', expectedPath: cand.path });
+                        continue;
+                    }
+                    if (!ok) {
+                        if (cand.item && cand.item.id != null) mappedFailed[String(cand.item.id)] = cand.path;
+                        continue;
+                    }
                     matches.push({ item: cand.item, path: cand.path, how: cand.forced ? 'anchor' : 'dir' });
                     claimed[_lower(cand.path)] = true;
                 }
-                var used = {};
                 matches.forEach(function (x) { used[x.item.id] = true; });
                 var rest = [];
                 var all = Array.isArray(items) ? items : [];
                 for (var r = 0; r < all.length; r++) {
-                    if (!used[all[r].id]) rest.push(all[r]);
+                    if (all[r] && !used[all[r].id]) rest.push(all[r]);
                 }
                 return _listOneDir(AEFS, dirName(newPath)).then(function (entries) {
                     var scan = matchListing(rest, entries, { claimed: claimed });
                     var merged = matches.concat(scan.matches);
                     var finalAmbiguous = scan.ambiguous;
-                    return { matches: merged, ambiguous: finalAmbiguous, cancelled: false, truncated: false };
+                    var unmatched = (scan.unmatched || []).map(function (u) {
+                        var key = u.item && u.item.id != null ? String(u.item.id) : '';
+                        if (key && mappedFailed[key]) {
+                            return { item: u.item, reason: 'mapped-missing', expectedPath: mappedFailed[key] };
+                        }
+                        return u;
+                    });
+                    return { matches: merged, ambiguous: finalAmbiguous, unmatched: unknown.concat(unmatched), cancelled: false, truncated: false };
                 });
             });
         }
@@ -509,10 +526,11 @@
                 if (scan.cancelled) {
                     return { matches: [], ambiguous: [], cancelled: true, truncated: scan.truncated };
                 }
-                var r = matchListing(items, scan.entries, {});
+                var r = matchListing(items, scan.entries, { reviewOnly: !!(scan.errors || scan.truncated) });
                 return {
                     matches: r.matches,
                     ambiguous: r.ambiguous,
+                    unmatched: r.unmatched || [],
                     cancelled: false,
                     truncated: !!scan.truncated,
                     errors: scan.errors,

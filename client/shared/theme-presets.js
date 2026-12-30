@@ -29,7 +29,7 @@
             // 暗金底 + 金描边 + 奶油字签名配色。
             // 之所以单列成键而不是写死在 CSS：custom 档要能跟着自定义 accent 走（不然白主题下
             // 还是金按钮），而「没改 accent」时又必须与默认档逐字一致。
-            // 内置三档用各自原本的按钮配色，custom 改过 accent 时由 themeApplier.deriveRunColors 派生。
+            // 内置主题各自定义按钮配色，custom 改过 accent 时由 themeApplier.deriveRunColors 派生。
             runBg: '#6a4a20',
             runBorder: '#d4a844',
             runText: '#fef3c7',
@@ -43,7 +43,7 @@
             // --- 语义状态色扩展：各模块分散定义的同义色，
             //     danger/#ef4444/#f85149/#ff6b6b … 一共 35 个红、21 个橙、15 个绿。
             //     这里按「角色」归一：值取该族里出现最多的那支，多数站点换上去像素不变。
-            //     内置三档用同一组值（这些硬编码本来就是不分档位的）。
+            //     各内置配色共用以下状态色。
             dangerVivid: '#ef4444',
             dangerDeep: '#991b1b',
             warningVivid: '#f0b429',
@@ -74,127 +74,83 @@
         },
 
         eva01: {
-            // --- 紫色主调表面色（提亮 + 降饱和，降低视觉疲劳）---
-            appBg: '#181424',
-            surface1: '#1C1826',
-            surface2: '#201C2C',
-            surface3: '#282038',
-            border: '#6A5290',
-            textMain: '#EEE3F7',
-            textMuted: '#AA92C0',
-            inputBg: '#2A2440',
-            btnBg: '#3a2818',
-            btnBorder: '#f8a409',
-            btnText: '#e8c8a0',
-            btnHoverBg: '#4a3220',
-
-            // --- 主按钮（.btn.run）：沿用本档原本的按钮配色（见 default 档同名注释）---
-            runBg: '#3a2818',
-            runBorder: '#f8a409',
-            runText: '#e8c8a0',
-            runHoverBg: '#4a3220',
-
-            // --- 主强调色：初号机眼睛荧光绿（中等饱和）---
-            accent: '#4dd947',
-
-            // --- 次要强调色：插入栓橙（中等饱和）---
-            accent2: '#f8a409',
-
-            // --- 紫色点缀：仅用于激活/选中态边框（提亮 + 降饱和）---
-            accentPurple: '#A48CDA',
-
-            // --- 状态色 ---
-            danger: '#e85a5a',
-            dangerSoft: 'rgba(232,90,90,.15)',
-            signalGreen: '#4dd947',
-            warning: '#d97028',
-
-            // --- 语义状态色扩展：与 default 同值（这些硬编码本来就不分档位）---
-            dangerVivid: '#ef4444',
-            dangerDeep: '#991b1b',
-            warningVivid: '#f0b429',
-            link: '#58a6ff',
-            reason: '#b388ff',
-            drag: '#54a8b8',
-
-            // --- 视觉代理高亮（亮蓝紫，与紫色主调区分于绿色强调）---
-            visionProxy: '#8f9bff',
-
-            // --- 管理面板/弹窗/Agent顶栏表面色（紫色主调，同步提亮降饱和）---
-            borderRgb: '106,82,144',
-            surfacePanel: 'rgba(32,28,44,0.7)',
-            surfaceBar: 'rgba(28,24,38,0.8)',
-            surfaceTableWrap: 'rgba(40,32,56,0.6)',
-            surfaceModal: 'rgba(28,24,38,0.96)',
-            surfaceCard: '#1C1826',
-            borderModal: 'rgba(106,82,144,0.2)',
-            borderModalLight: 'rgba(106,82,144,0.15)',
-            agentTopbarBg: 'linear-gradient(135deg, rgba(28,24,38,0.9), rgba(32,28,44,0.85))',
-            agentTopbarHighlightBg: 'linear-gradient(135deg, rgba(32,28,44,0.9), rgba(28,24,38,0.85))',
-            agentTopbarHighlightShadow: '0 0 0 1px rgba(77,217,71,0.5), 0 0 20px rgba(77,217,71,0.2)'
+            appBg: '#101113', surface1: '#161719', surface2: '#1e2023', surface3: '#26282c',
+            inputBg: '#131416', border: '#303236', borderRgb: '48,50,54',
+            textMain: '#f3f4f6', textMuted: '#a3a7ae',
+            btnBg: '#26282c', btnBorder: '#3b3e44', btnText: '#d4d7dd', btnHoverBg: '#36393f',
+            runBg: '#e4e7ec', runBorder: '#eef1f5', runText: '#16171a', runHoverBg: '#ffffff',
+            accent: '#c4cbd5', accent2: '#b2bccb', accentPurple: '#767e8d',
+            danger: '#ea9191', dangerSoft: 'rgba(234,145,145,.15)',
+            signalGreen: '#76c49a', warning: '#e2b780', visionProxy: '#8eb8e6',
+            dangerVivid: '#ef4444', dangerDeep: '#991b1b', warningVivid: '#f0b429',
+            link: '#58a6ff', reason: '#b388ff', drag: '#54a8b8',
+            surfacePanel: 'rgba(30,32,35,0.7)', surfaceBar: 'rgba(22,23,25,0.8)',
+            surfaceTableWrap: 'rgba(38,40,44,0.6)', surfaceModal: 'rgba(22,23,25,0.96)',
+            surfaceCard: '#1a1c1f',
+            borderModal: 'rgba(48,50,54,0.38)', borderModalLight: 'rgba(48,50,54,0.25)',
+            agentTopbarBg: 'linear-gradient(135deg, rgba(22,23,25,0.9), rgba(30,32,35,0.85))',
+            agentTopbarHighlightBg: 'linear-gradient(135deg, rgba(38,40,44,0.9), rgba(30,32,35,0.85))',
+            agentTopbarHighlightShadow: '0 0 0 1px rgba(196,203,213,0.32), 0 0 12px rgba(196,203,213,0.09)'
         },
 
         eva02: {
-            // --- 表面色：利用全部深色档位拉开层级（armor-black -> bg -> bg-sec -> panel -> surface -> border）---
-            appBg: '#111111',
-            surface1: '#1C1316',
-            surface2: '#281B1D',
-            surface3: '#322124',
-            border: '#534246',
-            textMain: '#F3F1ED',
-            textMuted: '#9D8F88',
-            inputBg: '#1E1518',
+            appBg: '#191817', surface1: '#24211f', surface2: '#292725', surface3: '#36312d',
+            inputBg: '#151312', border: '#3b3733', borderRgb: '59,55,51',
+            textMain: '#f6eee4', textMuted: '#bdb2a6',
+            btnBg: '#201f1d', btnBorder: '#49433d', btnText: '#dbd3c8', btnHoverBg: '#39342f',
+            runBg: '#ffa45f', runBorder: '#ffb476', runText: '#2a180c', runHoverBg: '#ffbb84',
+            accent: '#f7ae76', accent2: '#e5c29b', accentPurple: '#a7724c',
+            danger: '#ed958b', dangerSoft: 'rgba(237,149,139,.15)',
+            signalGreen: '#9acb93', warning: '#f4bf72', visionProxy: '#80c6ce',
+            dangerVivid: '#ef4444', dangerDeep: '#991b1b', warningVivid: '#f0b429',
+            link: '#58a6ff', reason: '#b388ff', drag: '#54a8b8',
+            surfacePanel: 'rgba(41,39,37,0.7)', surfaceBar: 'rgba(36,33,31,0.8)',
+            surfaceTableWrap: 'rgba(54,49,45,0.6)', surfaceModal: 'rgba(36,33,31,0.96)',
+            surfaceCard: '#252220',
+            borderModal: 'rgba(59,55,51,0.38)', borderModalLight: 'rgba(59,55,51,0.25)',
+            agentTopbarBg: 'linear-gradient(135deg, rgba(36,33,31,0.9), rgba(41,39,37,0.85))',
+            agentTopbarHighlightBg: 'linear-gradient(135deg, rgba(54,49,45,0.9), rgba(41,39,37,0.85))',
+            agentTopbarHighlightShadow: '0 0 0 1px rgba(247,174,118,0.32), 0 0 12px rgba(247,174,118,0.09)'
+        },
 
-            // --- 按钮：暗橙底 + 亮橙描边/文字 ---
-            btnBg: '#3A1C08',
-            btnBorder: '#D87A15',
-            btnText: '#D87A15',
-            btnHoverBg: '#4A240C',
+        eva03: {
+            appBg: '#191f29', surface1: '#141a24', surface2: '#222b39', surface3: '#2d3848',
+            inputBg: '#111823', border: '#364254', borderRgb: '54,66,84',
+            textMain: '#f1f5fc', textMuted: '#a9b8cc',
+            btnBg: '#2c3747', btnBorder: '#405067', btnText: '#dce4f1', btnHoverBg: '#3b4a60',
+            runBg: '#3d6ce3', runBorder: '#739bfb', runText: '#ffffff', runHoverBg: '#2f5ccc',
+            accent: '#83b8ff', accent2: '#a0c8fb', accentPurple: '#5080c5',
+            danger: '#ffa09f', dangerSoft: 'rgba(255,160,159,.15)',
+            signalGreen: '#6ed7b9', warning: '#efc080', visionProxy: '#8cbaff',
+            dangerVivid: '#ef4444', dangerDeep: '#991b1b', warningVivid: '#f0b429',
+            link: '#58a6ff', reason: '#b388ff', drag: '#54a8b8',
+            surfacePanel: 'rgba(34,43,57,0.7)', surfaceBar: 'rgba(20,26,36,0.8)',
+            surfaceTableWrap: 'rgba(45,56,72,0.6)', surfaceModal: 'rgba(20,26,36,0.96)',
+            surfaceCard: '#1f2733',
+            borderModal: 'rgba(54,66,84,0.38)', borderModalLight: 'rgba(54,66,84,0.25)',
+            agentTopbarBg: 'linear-gradient(135deg, rgba(20,26,36,0.9), rgba(34,43,57,0.85))',
+            agentTopbarHighlightBg: 'linear-gradient(135deg, rgba(45,56,72,0.9), rgba(34,43,57,0.85))',
+            agentTopbarHighlightShadow: '0 0 0 1px rgba(131,184,255,0.32), 0 0 12px rgba(131,184,255,0.09)'
+        },
 
-            // --- 主按钮（.btn.run）：沿用本档原本的按钮配色（见 default 档同名注释）---
-            runBg: '#3A1C08',
-            runBorder: '#D87A15',
-            runText: '#D87A15',
-            runHoverBg: '#4A240C',
-
-            // --- 主强调色：鲜红 #D62828（装甲红，交互/hover/focus）---
-            accent: '#D62828',
-
-            // --- 次要强调色：橙色 #F68A1F（选中态/按钮边框）---
-            accent2: '#F68A1F',
-
-            // --- 点缀色：鲜红（复选框/开关）---
-            accentPurple: '#D62828',
-
-            // --- 状态色 ---
-            danger: '#E34848',
-            dangerSoft: 'rgba(227,72,72,.15)',
-            signalGreen: '#5BD36D',
-            warning: '#FFD54A',
-
-            // --- 语义状态色扩展：与 default 同值（这些硬编码本来就不分档位）---
-            dangerVivid: '#ef4444',
-            dangerDeep: '#991b1b',
-            warningVivid: '#f0b429',
-            link: '#58a6ff',
-            reason: '#b388ff',
-            drag: '#54a8b8',
-
-            // --- 视觉代理高亮（亮天蓝，与红/橙主色形成对比）---
-            visionProxy: '#4dc3ff',
-
-            // --- 管理面板/弹窗/Agent顶栏表面色（与主表面对齐）---
-            borderRgb: '83,66,70',
-            surfacePanel: 'rgba(36,23,25,0.7)',
-            surfaceBar: 'rgba(24,16,18,0.8)',
-            surfaceTableWrap: 'rgba(45,29,32,0.6)',
-            surfaceModal: 'rgba(45,29,32,0.96)',
-            surfaceCard: '#181012',
-            borderModal: 'rgba(83,66,70,0.2)',
-            borderModalLight: 'rgba(83,66,70,0.15)',
-            agentTopbarBg: 'linear-gradient(135deg, rgba(24,16,18,0.9), rgba(36,23,25,0.85))',
-            agentTopbarHighlightBg: 'linear-gradient(135deg, rgba(36,23,25,0.9), rgba(24,16,18,0.85))',
-            agentTopbarHighlightShadow: '0 0 0 1px rgba(214,40,40,0.5), 0 0 20px rgba(214,40,40,0.2)'
+        eva04: {
+            appBg: '#100f19', surface1: '#191827', surface2: '#211f32', surface3: '#2e2c41',
+            inputBg: '#14131f', border: '#353147', borderRgb: '53,49,71',
+            textMain: '#edeef8', textMuted: '#b3adc7',
+            btnBg: '#2c2b3c', btnBorder: '#454259', btnText: '#d7d5e8', btnHoverBg: '#3d394f',
+            runBg: '#74dbc2', runBorder: '#8ee7cf', runText: '#0b2824', runHoverBg: '#99ebd7',
+            accent: '#81d8c5', accent2: '#b9adf6', accentPurple: '#8071bf',
+            danger: '#f39baf', dangerSoft: 'rgba(243,155,175,.15)',
+            signalGreen: '#7cdbb4', warning: '#f1c385', visionProxy: '#8fbdf5',
+            dangerVivid: '#ef4444', dangerDeep: '#991b1b', warningVivid: '#f0b429',
+            link: '#58a6ff', reason: '#b388ff', drag: '#54a8b8',
+            surfacePanel: 'rgba(33,31,50,0.7)', surfaceBar: 'rgba(25,24,39,0.8)',
+            surfaceTableWrap: 'rgba(46,44,65,0.6)', surfaceModal: 'rgba(25,24,39,0.96)',
+            surfaceCard: '#1c1b2a',
+            borderModal: 'rgba(53,49,71,0.38)', borderModalLight: 'rgba(53,49,71,0.25)',
+            agentTopbarBg: 'linear-gradient(135deg, rgba(25,24,39,0.9), rgba(33,31,50,0.85))',
+            agentTopbarHighlightBg: 'linear-gradient(135deg, rgba(46,44,65,0.9), rgba(33,31,50,0.85))',
+            agentTopbarHighlightShadow: '0 0 0 1px rgba(129,216,197,0.32), 0 0 12px rgba(129,216,197,0.09)'
         }
     };
 
@@ -203,8 +159,10 @@
     // 取值为 getter：本文件在模块装载期求值，直接调 AEI18n.t 会让无 AEI18n 的裸沙箱装载即抛。
     var THEME_PRESET_LABELS = {
         get default() { return AEI18n.t('默认'); },
-        get eva01() { return AEI18n.t('初号机'); },
-        get eva02() { return AEI18n.t('二号机'); },
+        get eva01() { return AEI18n.t('石墨'); },
+        get eva02() { return AEI18n.t('暗房'); },
+        get eva03() { return AEI18n.t('蓝图'); },
+        get eva04() { return AEI18n.t('极光'); },
         get custom() { return AEI18n.t('自定义'); }
     };
 

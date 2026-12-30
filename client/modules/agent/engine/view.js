@@ -238,7 +238,23 @@
             if (!_isCurrentLaneFn) return true;
             try { return !!_isCurrentLaneFn(); } catch (_) { return true; }
         }
+        function _setStatusReading(reading) {
+            var bar = global.AEAgentApp && global.AEAgentApp.statusBar;
+            if (bar && typeof bar.setReading === 'function') bar.setReading(reading);
+        }
+        function _syncStatusFold(newMessage) {
+            var bar = global.AEAgentApp && global.AEAgentApp.statusBar;
+            if (bar && typeof bar.syncFold === 'function') bar.syncFold(newMessage);
+        }
         var _renderedCount = 0;
+        var history = opts.getHistorySession && global.AEEngine.createExecutionHistory
+            ? global.AEEngine.createExecutionHistory({
+                getSession: opts.getHistorySession,
+                stripContext: stripContextBlock,
+                openDrawer: function () {
+                    if (global.AEAgent && global.AEAgent.openExecutionHistory) global.AEAgent.openExecutionHistory();
+                }
+            }) : null;
         var _renderBatchToken = 0;  // 分批渲染版本号：新渲染请求使旧批次作废
         // 分批渲染进行态（有续帧排队未完成）。分批期间 appendToken /
         // appendReasoningToken / appendLocalMessage 插入的元素比「尚未渲染的历史」
@@ -399,22 +415,10 @@
             return true;
         }
 
-        // ── 窗口化挂载（大会话性能根因修复）──
-        // 实测（CDP 二分实验）：列表全量挂载 375 个子块（消息/工具组/推理组，约 5800 节点）时，
-        // 面板 resize 每帧的重排/绘制调度仍要遍历全部挂载元素，CEF 软件渲染下拖拽卡顿秒级；
-        // content-visibility 只优化离屏内容，救不了"挂载总量"。只挂载最近 _MOUNT_CAP 个子元素，
-        // 更早的 display:none（DOM 保留，不重渲染）；触顶时按批恢复并锚定滚动位置。
-        // 状态挂列表元素上（__mountFloor），跨 view 实例（模块重进）保持一致。
-        // CAP 取 150（80 → 150）。a11y 序列化主根因已由 manifest
-        // --disable-renderer-accessibility 消除，残留成本只剩纯布局/绘制遍历；
-        // 全量挂载在超长会话（数百块）下仍有可感知顿挫（实测确认），故保留窗口化。
-        // CAP 放宽到 150（一屏约 5-8 条，≈ 20+ 屏连续阅读），实测 300 仍会顿挫。
-        // 注：resize 卡顿的大头是拖选代码激活 a11y 树所致（18k 节点全树序列化
-        // ~1.5s/次），与挂载量无关，已另行根治。
+        // 可见窗口由首块下标和固定容量确定，窗口两端按相邻的小批移动。
         var _MOUNT_CAP = 150;
-        var _MOUNT_BATCH = 50;
-        var _MOUNT_TOP_THRESHOLD = 24;  // scrollTop 视为"触顶"的阈值(px)
-
+        var _MOUNT_BATCH = 12;
+        var _MOUNT_EDGE = 160;
         // ── 自动跟随底部（唯一实现）──
         // 若每条会写 DOM 的路径（renderMessages / appendToken / flush* / 工具卡 /
         // 本地消息…）各自在插入**前**测一次 (scrollHeight - scrollTop - clientHeight) < 30，
@@ -454,21 +458,17 @@
             var dist = _distToBottom(el);
             if (st < _lastScrollTop - 1) {
                 if (dist > _FOLLOW_THRESHOLD) _followBottom = false;
+                if (dist > 1 && _statusWritable()) _setStatusReading(true);
             } else if (st > _lastScrollTop + 1) {
-                if (dist <= _FOLLOW_THRESHOLD) _followBottom = true;
+                if (dist <= _FOLLOW_THRESHOLD && (el.__mountFloor || 0) + _MOUNT_CAP >= el.children.length) _followBottom = true;
+                if (_statusWritable()) _setStatusReading(false);
             }
+            if (st !== _lastScrollTop) _rememberReading(el);
             _lastScrollTop = st;
             return _followBottom;
         }
 
-        // scroll 事件入口：同步状态 + 判断是否改走触顶/收窗。
-        function _noteScroll(el) {
-            _syncFollow(el);
-        }
-
-        // 滚到底（含窗口化挂载的窗口推进）。follow 状态由调用方决定，本函数只执行动作：
-        // 历史浏览模式下尾部 CAP 外的块 display:none，scrollHeight 只反映挂载窗口——直接
-        // scrollTop = scrollHeight 会停在窗口底而非会话底，故先推进窗口到最新 CAP 条。
+        // 跨窗口回底时先排版末尾消息，再取真实的底部位置。
         function _scrollPin(listEl, smooth) {
             var kids = listEl.children;
             var n = kids.length;
@@ -476,19 +476,11 @@
             if (n > _MOUNT_CAP) {
                 var target = n - _MOUNT_CAP;
                 if ((listEl.__mountFloor || 0) < target) {
-                    listEl.__topRevealUntil = 0;  // 主动回底，解除触顶静默期
-                    // 作废在途的触顶分帧恢复：它剩余帧还会把 [newFloor, 旧 floor) 的块
-                    // 逐个显示出来，而那些块已被这次推进藏到窗口外（窗口不变量被破坏、
-                    // 挂载量超 CAP，且收窗循环从新 floor 起永远不回收它们）。
-                    _revealFrameToken++;
-                    _revealFrameActive = false;
                     _applyFloor(listEl, target);
                     advanced = true;
                 }
             }
-            // 窗口推进（隐藏头部 → scrollHeight 大幅收缩）后禁用 smooth：CEF 88 的
-            // 平滑动画与布局剧变互相干扰，终点不可控（实测停在半途）。跨窗口大跳
-            // 本就无需动画；仅在已处于尾部窗口时才平滑滚动。
+            // 跨窗口时可见块的实测高度会更新，平滑滚动只用于窗口内移动。
             if (!advanced && smooth && typeof listEl.scrollTo === 'function') {
                 listEl.scrollTo({ top: listEl.scrollHeight, behavior: 'smooth' });
             } else {
@@ -541,143 +533,145 @@
             });
         }
 
-        // 应用挂载窗口：显示 [floor, floor+CAP)，头尾之外全藏。
-        // 旧语义只藏头部（floor 之前），触顶展开后尾部不回收，挂载量会涨破 CAP。
-        function _applyFloor(listEl, floor) {
-            var kids = listEl.children;
-            var ceil = floor + _MOUNT_CAP;
-            for (var i = 0; i < kids.length; i++) {
-                kids[i].style.display = (i >= floor && i < ceil) ? '' : 'none';
+        // 未挂载的消息由列表首尾的伪元素保留行程，直接子节点仍与消息块一一对应。
+        var _rowHeights = new WeakMap();
+        var _historyOffsets = [0];
+        var _historyBefore = 0;
+        var _historyAfter = 0;
+        var _historyGap = 0;
+
+        function _setHistorySpace(el, before, after) {
+            if (el.style && el.style.setProperty) {
+                // 占位自身和相邻消息之间已有一条 flex 间距。
+                el.style.setProperty('--history-before', Math.max(0, before - _historyGap) + 'px');
+                el.style.setProperty('--history-after', Math.max(0, after - _historyGap) + 'px');
+                el.classList.toggle('has-history-before', before > 0);
+                el.classList.toggle('has-history-after', after > 0);
             }
-            listEl.__mountFloor = floor;
+            _historyBefore = before;
+            _historyAfter = after;
         }
 
-        // 收窗：子元素数量超过上限时只保留最近 CAP 个挂载（含触顶展开后的回收）。
-        // 无条件执行——流式期间 tool-group 等会被业务代码重建丢失 display:none，
-        // 靠 MutationObserver 在每次变更后重新校准。
-        function _enforceMountWindow(listEl) {
-            // 触顶恢复静默期：_revealEarlier 刚恢复头部一批后的短时间内不收窗，
-            // 避免恢复引发的 scroll 事件立即把刚恢复的历史块藏回。
-            if (listEl.__topRevealUntil && Date.now() < listEl.__topRevealUntil) return;
-            var kids = listEl.children;
-            var n = kids.length;
-            var floor = listEl.__mountFloor || 0;
-            if (n <= _MOUNT_CAP) {
-                if (floor > 0) _applyFloor(listEl, 0);  // 列表清空/重渲染后归位
+        function _resetHistorySpace(el) {
+            if (el && (_historyBefore || _historyAfter)) _setHistorySpace(el, 0, 0);
+            _rowHeights = new WeakMap();
+            _historyOffsets = [0];
+            _historyGap = 0;
+        }
+
+        function _rowExtent(row) {
+            if (!row.offsetHeight) return 0;
+            var style = getComputedStyle(row);
+            return (parseFloat(style.height) || row.offsetHeight) + (parseFloat(style.marginTop) || 0) +
+                (parseFloat(style.marginBottom) || 0) + _historyGap;
+        }
+
+        function _applyFloor(el, floor) {
+            var from = Math.min(floor, el.__mountFloor || 0);
+            el.__mountFloor = floor;
+            _clampToWindow(el, from, true);
+        }
+
+        function _clampToWindow(el, from, moved) {
+            var kids = el.children;
+            var count = kids.length;
+            var floor = el.__mountFloor || 0;
+            if (floor > Math.max(0, count - _MOUNT_CAP)) {
+                floor = el.__mountFloor = Math.max(0, count - _MOUNT_CAP);
+                from = 0;
+            }
+            var longList = count > _MOUNT_CAP;
+            var measure = longList && el.clientHeight && typeof getComputedStyle === 'function';
+            if (measure && !_historyGap) _historyGap = parseFloat(getComputedStyle(el).rowGap) || 0;
+            var changes = [];
+            for (var i = from; i < count; i++) {
+                var row = kids[i];
+                var hidden = i < floor || i >= floor + _MOUNT_CAP;
+                if (hidden === (row.style.display === 'none')) continue;
+                if (hidden && measure) {
+                    var height = _rowExtent(row);
+                    if (height) _rowHeights.set(row, height);
+                }
+                changes.push(row);
+            }
+            // 批量测量后统一写入，避免逐行触发重新排版。
+            for (var j = 0; j < changes.length; j++) {
+                var node = changes[j];
+                node.style.display = node.style.display === 'none' ? '' : 'none';
+            }
+            if (!longList) {
+                if (_historyOffsets.length > 1) _resetHistorySpace(el);
                 return;
             }
-            var maxFloor = n - _MOUNT_CAP;
-            if (maxFloor <= floor) return;
-            // 只有视口贴近窗口底部才推进。上翻阅读历史期间（floor < maxFloor）绝不能
-            // 收窗：旧保护条件 scrollTop < hiddenH + 200 在 scrollTop 被瞬时高度/
-            // 程序性定位污染时误判，刚恢复的历史被藏回、视口跳变。
-            var nearBottom = (listEl.scrollHeight - listEl.scrollTop - listEl.clientHeight) < 60;
-            if (!nearBottom) return;
-            // 向下推进：与触顶恢复（_revealEarlier）对称的锚定推进，每次只推进一批
-            // （BATCH 个）。绝不能一步跳到 n-CAP：多批触顶恢复后（floor 与 n-CAP 相差
-            // 超 CAP）目标窗口与当前窗口完全不重叠，会把用户正在看的整个旧窗口连同
-            // 视口内容藏掉，且锚定块 kids[target] 处于 display:none（offsetTop=0）、
-            // 补偿失效，视口飞走一整页。分批推进保证 target 恒在当前窗口内（可见），
-            // 锚定测量有效；用户继续下滚到底后再触发下一批，直到会话真正的底部。
-            // 收缩量用首个保留块的 offsetTop 前后差值测量：offsetHeight 不含 margin，
-            // 块间 margin 折叠会让"逐块高度求和"偏差数百 px（实测 408px）。
-            // stBefore 必须在 display 写入前捕获：头部隐藏使 scrollHeight 收缩的瞬间，
-            // 浏览器会把超界的 scrollTop 钳制到新最大值（实测被扣 720px），之后再用
-            // 被污染的当前值做减法会双重扣减。
-            var target = Math.min(floor + _MOUNT_BATCH, maxFloor);
-            var newCeil = target + _MOUNT_CAP;
-            var listTop = listEl.getBoundingClientRect().top;
-            var headSafe = kids[target - 1].getBoundingClientRect().bottom <= listTop + 1;
-            var kept = kids[target];
-            var keptTopBefore = kept.offsetTop;  // 集中在写前读（target 在当前窗口内，必可见）
-            var stBefore = listEl.scrollTop;
-            listEl.__mountFloor = target;
-            if (headSafe) {
-                for (var i2 = floor; i2 < target; i2++) kids[i2].style.display = 'none';
-                for (var j = floor + _MOUNT_CAP; j < newCeil; j++) kids[j].style.display = '';
-                var shrink = keptTopBefore - kept.offsetTop;  // 写后一次读（单次强制布局）
-                if (shrink > 0) listEl.scrollTop = Math.max(0, stBefore - shrink);
+            if (!moved && from && !changes.length && _historyOffsets.length === count + 1) return;
+            // 不可见通道里的块尚无布局高度，首次移出可见窗口时更新为实测值。
+            var offsets = [0];
+            for (var k = 0; k < count; k++) offsets.push(offsets[k] + (_rowHeights.get(kids[k]) || 72));
+            _historyOffsets = offsets;
+            _setHistorySpace(el, offsets[floor], offsets[count] - offsets[Math.min(count, floor + _MOUNT_CAP)]);
+        }
+
+        function _historyIndex(position) {
+            var low = 0;
+            var high = _historyOffsets.length - 1;
+            while (low + 1 < high) {
+                var mid = (low + high) >> 1;
+                if (_historyOffsets[mid] <= position) low = mid;
+                else high = mid;
+            }
+            return low;
+        }
+
+        function _moveHistoryWindow(el) {
+            var max = el.children.length - _MOUNT_CAP;
+            if (max <= 0 || !el.clientHeight) return;
+            // 新消息可能已写入列表，而观察器排队的下一帧还没更新高度索引。
+            if (_historyOffsets.length !== el.children.length + 1) _clampToWindow(el, 0);
+            var floor = el.__mountFloor || 0;
+            var top = el.scrollTop;
+            var bottom = _distToBottom(el);
+            var up = floor > 0 && top < _historyBefore + _MOUNT_EDGE;
+            var down = floor < max && bottom < _historyAfter + _MOUNT_EDGE;
+            if (!up && !down) return;
+
+            if (top <= 1 || bottom <= 1) {
+                var last = top > 1;
+                _applyFloor(el, last ? max : 0);
+                el.scrollTop = last ? el.scrollHeight : 0;
+                _followBottom = last;
             } else {
-                // 罕见：头部块仍与视口相交（窗口整体矮于视口）。只显示尾部、暂不隐藏
-                // 头部，挂载量临时超 CAP；设钳制静默期防止 _clampToWindow 立即把
-                // 视口内的头块藏掉造成跳变，滚动手窗口自然校准。
-                for (var j2 = floor + _MOUNT_CAP; j2 < newCeil; j2++) kids[j2].style.display = '';
-                listEl.__downGuardUntil = Date.now() + 400;
-            }
-        }
-
-        // 触顶加载：滑动窗口——头部恢复一批（BATCH 个）、尾部回收等量块，挂载量恒定 ≤ CAP。
-        // 视口锚定：触顶时用户只是在往上翻消息，恢复的历史块插入视口上方，正在看的
-        // 内容必须原地不动（跳到新批页首 = 视口飞走一整页）。分帧恢复时每帧
-        // 按本帧新增高度补偿 scrollTop，锚定块（旧 floor）始终停在视口顶部。
-        // 注意补偿量只算"本帧新显示块的高度"：尾部回收发生在视口下方，不影响锚定，
-        // 若混入测量（旧两阶段做法）补偿量会被尾部回收量污染（实测偏差 1.4k px）。
-        // 分帧（每帧 3 块）：一次同步恢复 30 块的整批布局+绘制是触顶卡顿主因。
-        var _revealFrameToken = 0;
-        var _revealFrameActive = false;
-        function _revealEarlier(listEl) {
-            var floor = listEl.__mountFloor || 0;
-            if (floor <= 0) return;
-            var kids = listEl.children;
-            var newFloor = Math.max(0, floor - _MOUNT_BATCH);
-            listEl.__mountFloor = newFloor;  // 先记录：分帧期间 clamp/收窗按新窗口计算
-            // 尾部回收同步做：display:none 赋值便宜，且尾部在视口下方不影响锚定
-            var ceil = newFloor + _MOUNT_CAP;
-            for (var i = ceil; i < kids.length; i++) kids[i].style.display = 'none';
-            // 头部分帧恢复 + 逐帧锚定补偿
-            var token = ++_revealFrameToken;
-            var idx = newFloor;
-            _revealFrameActive = true;
-            function step() {
-                if (token !== _revealFrameToken) return;  // 新一批开始/重渲染使旧批次作废
-                var prevH = listEl.scrollHeight;
-                var cnt = 0;
-                while (idx < floor && cnt < 3) {
-                    kids[idx].style.display = '';
-                    idx++; cnt++;
-                }
-                if (cnt > 0) listEl.scrollTop += (listEl.scrollHeight - prevH);
-                if (idx < floor) {
-                    requestAnimationFrame(step);
+                var half = el.clientHeight / 2;
+                var position = up ? top + half : _historyOffsets[el.children.length] - bottom - half;
+                var far = up ? top + half < _historyBefore : bottom + half < _historyAfter;
+                // 远跳按视口中心定位到目标块内部，连续滚动则以两窗口重叠处的块补偿高度差。
+                var index = far ? _historyIndex(position) : (up ? floor : floor + _MOUNT_CAP - 1);
+                var next = far ? index - Math.floor(_MOUNT_CAP / 2) : floor + (up ? -_MOUNT_BATCH : _MOUNT_BATCH);
+                next = Math.max(0, Math.min(max, next));
+                var anchor = el.children[index];
+                // 换窗会更新已测高度，目标块和块内比例必须取自同一份索引。
+                var fraction, before;
+                if (far) {
+                    var span = _historyOffsets[index + 1] - _historyOffsets[index];
+                    fraction = Math.max(0, Math.min(1, (position - _historyOffsets[index]) / span));
                 } else {
-                    _revealFrameActive = false;  // 本批完成，恢复正常钳制
+                    before = anchor.getBoundingClientRect().top;
+                }
+                _applyFloor(el, next);
+                var rect = anchor.getBoundingClientRect();
+                if (far) {
+                    el.scrollTop += rect.top - el.getBoundingClientRect().top + fraction * (rect.height + _historyGap) - half;
+                } else {
+                    el.scrollTop += rect.top - before;
                 }
             }
-            step();
-            // 静默期：见 _enforceMountWindow 入口注释。分帧恢复耗时更长，相应放宽。
-            listEl.__topRevealUntil = Date.now() + 800;
+            _lastScrollTop = el.scrollTop;
+            _rememberReading(el);
         }
 
-        // 窗口钳制：确保 [floor, floor+CAP) 之外的子元素全部隐藏、窗口内全部可见。
-        // 业务代码（工具状态刷新等）会重建 tool-group，新元素不带内联 display:none，
-        // 会以可见状态漏在窗口外（用户看到"只有工具记录没有回复"即此因）。
-        // _enforceMountWindow 在阅读历史模式下会缓一拍不校准，这里无条件兜底。
-        // 分帧恢复期间（_revealFrameActive，见 _revealEarlier）只藏不显：显示由分帧
-        // 步进器逐块执行，这里若把窗口内未恢复块一次性全显会绕过分帧。
-        function _clampToWindow(listEl) {
-            // 向下推进的罕见分支（头部块在视口内，见 _enforceMountWindow）设置的
-            // 钳制静默期：立即钳制会把视口内的头块藏掉造成跳变
-            if (listEl.__downGuardUntil && Date.now() < listEl.__downGuardUntil) return;
-            var floor = listEl.__mountFloor || 0;
-            if (floor <= 0 && listEl.children.length <= _MOUNT_CAP) return;
-            var kids = listEl.children;
-            var ceil = floor + _MOUNT_CAP;
-            for (var i = 0; i < kids.length; i++) {
-                var inWin = i >= floor && i < ceil;
-                if (inWin) {
-                    if (!_revealFrameActive && kids[i].style.display === 'none') kids[i].style.display = '';
-                } else if (kids[i].style.display !== 'none') {
-                    kids[i].style.display = 'none';
-                }
-            }
-        }
-
-        // 回到底部（含窗口推进）：历史浏览模式下尾部 CAP 外的块处于 display:none，
-        // scrollHeight 只反映挂载窗口——直接 scrollTo(scrollHeight) 会停在窗口底
-        // 而非会话底。先推进窗口到最新 CAP 条，再滚到真正的底部。
-        // 挂到列表元素上（__aeScrollToBottom），供"回到最底部"按钮等外部调用。
-        // 显式回底 = 恢复跟随（用户按下按钮/发送消息的语义是「我要看最新」）。
         function scrollListToBottom(listEl, smooth) {
+            if (_statusWritable()) _setStatusReading(false);
+            _restoreResizeRows(null);
+            _readingAnchor = null;
             _followBottom = true;
             _scrollPin(listEl, smooth);
         }
@@ -692,20 +686,119 @@
         var _mountScrollHandler = null;
         var _mountErrorHandler = null;
 
+        // 列表始终填满容器。变宽或变窄时，仅暂缓挂载窗口内、距视口超过一屏的消息换行。
+        var _listWidth = 0;
+        var _resizeRows = [];
+        var _resizeTimer = 0;
+        var _readingAnchor = null;
+
+        // 历史阅读位置取首个可见块及其相对列表顶部的偏移，避免上方换行改变阅读位置。
+        function _rememberReading(el) {
+            _readingAnchor = null;
+            if (_followBottom || !_listWidth || !el.clientHeight || el.children.length <= _MOUNT_BATCH * 2) return;
+            var top = el.getBoundingClientRect().top;
+            var low = el.__mountFloor || 0;
+            var high = Math.min(el.children.length, low + _MOUNT_CAP);
+            while (low < high) {
+                var mid = (low + high) >> 1;
+                var row = el.children[mid];
+                var rect = row.getBoundingClientRect();
+                if (rect.bottom <= top) low = mid + 1;
+                else {
+                    _readingAnchor = { node: row, offset: rect.top - top };
+                    high = mid;
+                }
+            }
+        }
+
+        function _alignReading(el) {
+            var anchor = _readingAnchor;
+            if (!anchor || anchor.node.parentNode !== el) return;
+            var rect = anchor.node.getBoundingClientRect();
+            if (!rect.height) return;
+            var offset = Math.max(anchor.offset, 1 - rect.height);
+            el.scrollTop += rect.top - el.getBoundingClientRect().top - offset;
+            _lastScrollTop = el.scrollTop;
+        }
+
+        function _holdDistantRows(el) {
+            var box = el.getBoundingClientRect();
+            var start = el.__mountFloor || 0;
+            var end = Math.min(el.children.length, start + _MOUNT_CAP);
+            for (var i = start; i < end; i++) {
+                var row = el.children[i];
+                if (row.style.width || row.style.display === 'none') continue;
+                if (!row.classList.contains('ae-agent-message') && !row.classList.contains('ae-agent-tool-group') &&
+                    !row.classList.contains('ae-agent-reasoning-group')) continue;
+                var rect = row.getBoundingClientRect();
+                if (rect.bottom > box.top - box.height && rect.top < box.bottom + box.height) continue;
+                var width = row.offsetWidth;
+                if (width) _resizeRows.push({ node: row, width: width + 'px', above: rect.bottom <= box.top });
+            }
+            // 读完所有几何量再写入；offsetWidth 不含模块入场动画的缩放。
+            _resizeRows.forEach(function (item) { item.node.style.width = item.width; });
+        }
+
+        function _restoreResizeRows(el, gradual) {
+            if (_resizeTimer) clearTimeout(_resizeTimer);
+            _resizeTimer = 0;
+            if (!_resizeRows.length) return;
+            var visible = el && el.clientHeight;
+            if (visible) _syncFollow(el);
+            var count = visible && gradual ? _MOUNT_BATCH : _resizeRows.length;
+            _resizeRows.splice(0, count).forEach(function (item) {
+                if (item.node.style.width === item.width) item.node.style.width = '';
+            });
+            if (visible && _followBottom) _scrollPin(el, false);
+            else if (visible) _alignReading(el);
+            if (_resizeRows.length) _resizeTimer = setTimeout(function () { _restoreResizeRows(el, true); }, 16);
+        }
+
+        function _resizeMessageList(el, entries) {
+            if (el !== _mountListEl) return;
+            if (_followBottom) _followNow(el);
+            if (!entries || !entries.length || !entries[0].contentRect) return;
+            var width = entries[0].contentRect.width;
+            var previous = _listWidth;
+            _listWidth = width;
+            if (!width || !el.clientHeight) { _restoreResizeRows(null); return; }
+            if (!previous || el.children.length <= _MOUNT_BATCH * 2) return;
+            if (previous !== width && !_followBottom) {
+                if (el.scrollTop === _lastScrollTop) _alignReading(el);
+                else _syncFollow(el);
+            }
+            // 窗口大幅拉宽或拉高时，缓冲区可能不足以覆盖新增的可见范围。
+            if (_resizeRows.length) {
+                var box = el.getBoundingClientRect();
+                var split = _resizeRows.findIndex(function (item) { return !item.above; });
+                if (split < 0) split = _resizeRows.length;
+                var above = _resizeRows[split - 1], below = _resizeRows[split];
+                if ((above && above.node.getBoundingClientRect().bottom > box.top) ||
+                    (below && below.node.getBoundingClientRect().top < box.bottom)) _restoreResizeRows(el, false);
+            }
+            if (previous === width) return;
+            if (!_resizeRows.length) _holdDistantRows(el);
+            if (!_resizeRows.length) return;
+            if (_resizeTimer) clearTimeout(_resizeTimer);
+            _resizeTimer = setTimeout(function () { _restoreResizeRows(el, true); }, 120);
+        }
+
         function _bindMountWindow(listEl) {
             if (listEl.__mountObs) return;  // 列表元素常驻 DOM，只绑一次
             _mountListEl = listEl;
             listEl.__aeScrollToBottom = function () { scrollListToBottom(listEl, true); };
             _lastScrollTop = listEl.scrollTop;
             var raf = 0;
-            _mountObs = new MutationObserver(function () {
+            var checked = listEl.children.length;
+            _mountObs = new MutationObserver(function (records) {
+                if (!records || records.some(function (r) { return (r.removedNodes && r.removedNodes.length) || r.nextSibling; })) checked = 0;
                 if (raf) return;
                 raf = requestAnimationFrame(function () {
                     raf = 0;
-                    var el = _byId('listId');
-                    if (el) {
-                        _enforceMountWindow(el);
-                        _clampToWindow(el);  // 兜底：重建的工具组等漏网元素重新收进窗口
+                    var el = _mountListEl;
+                    if (el === listEl) {
+                        _clampToWindow(el, checked);
+                        checked = el.children.length;
                         _scheduleFollow();   // 变更可能让内容长高（如图占位替换），跟随中补一次回底
                     }
                 });
@@ -745,7 +838,9 @@
             // 跟随中要跟到新视口的底部；阅读历史时不动（follow 已关）。
             if (typeof ResizeObserver === 'function') {
                 try {
-                    _mountFollowRO = new ResizeObserver(function () { _scheduleFollow(); });
+                    _mountFollowRO = new ResizeObserver(function (entries) {
+                        _resizeMessageList(listEl, entries);
+                    });
                     listEl.__followRO = _mountFollowRO;
                     _mountFollowRO.observe(listEl);
                 } catch (_) { /* 观察失败不影响显式调用点的回底 */ }
@@ -753,27 +848,27 @@
             _mountScrollHandler = function () {
                 // 先更新跟随状态：程序性回底（scrollTop 变大）不会把 follow 关掉，
                 // 用户上滚（scrollTop 变小且远离底部）才会。
-                _noteScroll(listEl);
-                if (listEl.scrollTop <= _MOUNT_TOP_THRESHOLD) {
-                    _revealEarlier(listEl);
-                } else {
-                    // 离开顶部后回收触顶展开的历史块，挂载量回落到 CAP（带视觉位置补偿）
-                    _enforceMountWindow(listEl);
-                }
+                var moved = listEl.scrollTop !== _lastScrollTop;
+                _syncFollow(listEl);
+                // 先按拖动时的行程定位，再恢复远端消息换行并对齐阅读位置。
+                _moveHistoryWindow(listEl);
+                if (_resizeRows.length && moved) _restoreResizeRows(listEl, false);
             };
-            listEl.addEventListener('scroll', _mountScrollHandler);
+            listEl.addEventListener('scroll', _mountScrollHandler, { passive: true });
         }
 
         // 解绑 _bindMountWindow 绑上去的一切（destroy 的唯一调用点）。幂等。
         function _unbindMountWindow() {
             var listEl = _mountListEl;
+            _restoreResizeRows(null);
+            _readingAnchor = null;
+            _listWidth = 0;
+            _resetHistorySpace(listEl);
             _mountListEl = null;
             if (_followRaf) {
                 try { cancelAnimationFrame(_followRaf); } catch (_) { /* 无 rAF 环境 */ }
                 _followRaf = 0;
             }
-            _revealFrameToken++;   // 作废在途的触顶分帧恢复（回调不再写 DOM）
-            _revealFrameActive = false;
             if (_mountObs) {
                 try { _mountObs.disconnect(); } catch (_) { /* 已断开 */ }
                 _mountObs = null;
@@ -1272,27 +1367,23 @@
             // 全量重置（清空会话、消息数异常减少，或新 view 实例首次渲染）。
             // 新 view 实例 _renderedCount 为 0，但 DOM 可能在 unmount 时未被清理，
             // 此处强制清空，避免重新 mount 后同一批历史消息被重复 append。
-            if (messages.length === 0 || messages.length < _renderedCount || _renderedCount === 0) {
+            var rebuild = messages.length === 0 || messages.length < _renderedCount || _renderedCount === 0;
+            if (history) history.begin(listEl, rebuild);
+            if (rebuild) {
+                _restoreResizeRows(null);
+                _readingAnchor = null;
+                _resetHistorySpace(listEl);
                 listEl.innerHTML = '';
+                _contentStream = _reasoningStream = null;
                 _renderedCount = 0;
                 _lastFinalizedReasoning = null;
-                _revealFrameToken++;       // 使在途分帧恢复作废（kids 引用已失效）
-                _revealFrameActive = false;
-                // 挂载窗口状态一并重置：floor/静默期时间戳挂在 listEl 上跨会话存活，
-                // 不重置时切换后首个 observer 帧若 kids > CAP（单帧渲染大量廉价工具消息），
-                // 陈旧 floor > maxFloor 会让 _enforceMountWindow 直接 return、
-                // _clampToWindow 把窗口外全部块藏掉 → 列表空白；触顶恢复还会对
-                // 越界索引取 kids[idx] 抛 TypeError 且 _revealFrameActive 卡死。
                 listEl.__mountFloor = 0;
-                listEl.__topRevealUntil = 0;
-                listEl.__downGuardUntil = 0;
-                // 重置前的跟随状态测的是旧会话的滚动位置，对新内容无意义：
-                // 上翻历史状态下切换会话应落在最新消息（底部）而非最旧消息（顶部）
                 _followBottom = true;
                 _lastScrollTop = 0;
             }
 
             if (_renderedCount >= messages.length) {
+                if (history) history.finish();
                 // 无新真实消息：保留在途流式占位气泡（它尚未落入 state.messages），仅滚动。
                 // 子 Agent 卡片仍需归位（本分支同样可能紧跟在一次整表重建之后）
                 _reattachSubagentCards(listEl);
@@ -1327,6 +1418,7 @@
             var _frameStart = Date.now();
             while (i < messages.length) {
                 var m = messages[i];
+                if (history) history.consume(m);
 
                 // 隐藏消息（如压缩上下文摘要前缀）：进 contextManager 供 LLM 使用，但 UI 不渲染
                 if (m._hidden) {
@@ -1358,6 +1450,7 @@
                 if (m.role === 'tool-result' || m.role === 'tool') {
                     var toolRun = [];
                     while (i < messages.length && (messages[i].role === 'tool-result' || messages[i].role === 'tool')) {
+                        if (history && toolRun.length) history.consume(messages[i]);
                         toolRun.push(messages[i]);
                         i++;
                     }
@@ -1465,7 +1558,7 @@
                         _groupTailEl = gImgs;
                     }
                     // askUser 的「已回答 / 未回答」结果记录：排在工具调用记录之后
-                    //（提问面在输入区，消息流只留这一行；数据取自工具结果的 detail，整表重建/重载可还原）
+                    // 同步回答由工具结果还原。异步回答随用户消息显示。
                     _appendAskRecords(listEl, toolRun, _groupTailEl);
                     // 确保元素以收起态绘制后再恢复 transition 供后续动画使用（双 rAF 批量恢复，零强制布局）。
                     _deferTransitionRestore(groupBody);
@@ -1645,6 +1738,7 @@
                 if (useRaf && (Date.now() - _frameStart > 8)) break;
             }
             _renderedCount = i;
+            if (history && i >= messages.length) history.finish();
             // 本帧追加的历史消息可能接在分批期间插入的活尾部元素（流式气泡/
             // 本地消息）之后——每帧收尾按 DOM 顺序把活尾部移回列表末尾
             _reorderLiveTail(listEl);
@@ -1752,13 +1846,15 @@
         // 相比每 token 同步拼接（textContent 读写 O(n²)）+ 每 token 读取 scrollHeight（强制 reflow），
         // 批量后每帧最多一次文本写入 + 一次布局判定，长内容不卡主线程。
         var _tokenBuf = [];          // 待追加的 content token
+        var _contentStream = null;
+        var _reasoningStream = null;
         var _tokenFlushRaf = 0;      // content flush rAF 句柄
         function flushContentTokens() {
             _tokenFlushRaf = 0;
             if (!_tokenBuf.length) return;
             var listEl = _byId('listId');
             if (!listEl) { _tokenBuf = []; return; }
-            var streamEl = listEl.querySelector('.ae-agent-message-streaming');
+            var streamEl = _contentStream && _contentStream.parentNode === listEl ? _contentStream : null;
             if (!streamEl) { _tokenBuf = []; return; }  // 占位气泡已被 renderMessages 清理：内容由 state.messages 接管
             var body = streamEl.querySelector('.ae-agent-message-body');
             var text = _tokenBuf.join('');
@@ -1773,8 +1869,8 @@
             var listEl = _byId('listId');
             if (!listEl) return;
             // 进入正式回答流式前，先把在途的思考气泡定形为折叠 details（默认折叠）。
-            finalizeReasoningStream(listEl);
-            var streamEl = listEl.querySelector('.ae-agent-message-streaming');
+            var streamEl = _contentStream && _contentStream.parentNode === listEl ? _contentStream : null;
+            if (!streamEl || _reasoningStream) finalizeReasoningStream(listEl);
             if (!streamEl) {
                 // 流式占位气泡带 .ae-agent-message-streaming 标记，且【不】计入 _renderedCount——
                 // 它代表尚未落入 state.messages 的在途 assistant。
@@ -1792,6 +1888,7 @@
                 var cardAnchor = _subagentAnchor(listEl);
                 if (cardAnchor) listEl.insertBefore(lastMsg, cardAnchor);
                 else listEl.appendChild(lastMsg);
+                _contentStream = lastMsg;
                 // 分批渲染进行中登记为活尾部，防被后续批次帧的历史消息埋进中间
                 if (_batchActive) _registerLiveTail(lastMsg);
                 _followNow(listEl);
@@ -1814,7 +1911,7 @@
             if (!_reasoningBuf.length) return;
             var listEl = _byId('listId');
             if (!listEl) { _reasoningBuf = []; return; }
-            var streamEl = listEl.querySelector('.ae-agent-reasoning-streaming')
+            var streamEl = (_reasoningStream && _reasoningStream.parentNode === listEl && _reasoningStream)
                 || listEl.querySelector('.ae-agent-reasoning-finalized');
             if (!streamEl) { _reasoningBuf = []; return; }  // 气泡已被清理：内容由 state.messages 的 reasoningContent 接管
             var body = streamEl.querySelector('.ae-agent-reasoning-body');
@@ -1832,7 +1929,7 @@
         function appendReasoningToken(token, accumulated) {
             var listEl = _byId('listId');
             if (!listEl) return;
-            var streamEl = listEl.querySelector('.ae-agent-reasoning-streaming');
+            var streamEl = _reasoningStream && _reasoningStream.parentNode === listEl ? _reasoningStream : null;
             if (!streamEl) {
                 // 同一次回答里正式回复先落地、剩余思考随后到达（思考流与内容流在收尾处重叠）：
                 // 上一段已定形但尚未被 renderMessages 认领的思考块仍属这条回答，重新打开它继续追加，
@@ -1883,7 +1980,9 @@
                 if (_batchActive) _registerLiveTail(wrap);
                 _followNow(listEl);
                 bindReasoningToggle(wrap);
+                streamEl = wrap;
             }
+            _reasoningStream = streamEl;
             // token 入缓冲，rAF 帧内批量追加（每帧一次文本写入 + 内外滚动更新）
             _reasoningBuf.push(token);
             if (!_reasoningFlushRaf) {
@@ -1904,6 +2003,7 @@
                 _reasoningFlushRaf = 0;
             }
             flushReasoningTokens();
+            _reasoningStream = null;
             var el = listEl.querySelector('.ae-agent-reasoning-streaming');
             if (!el) return;
             el.classList.remove('ae-agent-reasoning-streaming');
@@ -2309,37 +2409,17 @@
                 settled = true;
                 if (decisionResolve) decisionResolve({ approved: false, skipSession: false });
             }
+            if (typeof global.aeBeep === 'function') global.aeBeep(canRevise ? 'warn' : 'receive');
             return { el: item, decision: decision, invalidate: invalidate };
         }
 
-        // ── 提问工具（askUser）的输入区问答面板 ──────────────
-        // 提问不再画进消息流：问答期间整块替换底部输入区（#aeAgentInputArea 隐藏、
-        // #aeAgentAskPanel 显示），结算后面板收起、输入区恢复。面板是 index.html 的
-        // 静态共享元素（模块 unmount 不销毁），这里只做显隐、内容填充与事件绑定。
-        // 消息流里只留一行「已回答 / 未回答」结果记录，由 renderMessages 按 askUser
-        // 工具结果的 detail 渲染——数据随消息持久化，整表重建/重载后照样还原
-        //（见 _askRecordOf / _appendAskRecords）。
-        var _askPanelEl = null;   // 当前未结算提问的面板节点（单例：同一时刻只允许一条提问）
+        // 各视图共用消息区底部的浮窗，控制器只结算自己持有的提问。
+        var _dismissAsk = null;
         function _askEl(id) { return (typeof document !== 'undefined') ? document.getElementById(id) : null; }
         // 工具名唯一来源见 engine/askUserTool.js；view 先于它加载，故运行时取（同 team/lanes.js）
         function _askToolName() {
             var api = global.AEEngine && global.AEEngine.askUserTool;
             return (api && typeof api.NAME === 'string' && api.NAME) ? api.NAME : 'askUser';
-        }
-        // 面板与普通输入区互斥显隐。hidden 的可见性由 CSS 的 [hidden] 规则兜底
-        //（面板/输入区都是 flex，作者规则会压过 UA 的 [hidden]，见 agent.css）。
-        function _askShowPanel(show) {
-            var panel = _askEl('aeAgentAskPanel');
-            var area = _askEl('aeAgentInputArea');
-            if (panel) panel.hidden = !show;
-            if (area) area.hidden = !!show;
-            // 普通输入区是 200px 定高（agent.css .ae-agent-input-wrap），提问面板按内容高度
-            // 显示（CSS 上限 240px），两者不一致；在场时挂 .has-ask-panel 让输入区按内容
-            // 自适应，面板结算后摘掉即恢复（用户拖出来的内联高度不丢）。
-            var wrap = _askEl('aeAgentInputWrap');
-            if (wrap && wrap.classList) {
-                wrap.classList[show ? 'add' : 'remove']('has-ask-panel');
-            }
         }
         // 清空面板内容（问题/选项/输入/多选态），避免下一条提问看到上一条的残留
         function _askResetPanel() {
@@ -2350,7 +2430,10 @@
             var modeEl = _askEl('aeAgentAskMode');
             if (qEl) qEl.textContent = '';
             if (optsEl) { optsEl.innerHTML = ''; optsEl.hidden = true; }
-            if (input) input.value = '';
+            if (input) {
+                input.value = '';
+                input.style.height = '';
+            }
             if (modeEl) modeEl.hidden = true;
             // 选项画成单选圆点还是多选方框由面板 data-multi 决定（CSS 一处实现）；
             // 清空时回单选默认态，避免下一条单选提问看到上一条的方框。
@@ -2368,7 +2451,7 @@
             var p = payload || {};
             var question = (typeof p.question === 'string') ? p.question : '';
             if (!question) return null;
-            if (_askPanelEl) return null;
+            if (_dismissAsk) return null;
             var panel = _askEl('aeAgentAskPanel');
             var qEl = _askEl('aeAgentAskQuestion');
             var optsEl = _askEl('aeAgentAskOptions');
@@ -2377,7 +2460,14 @@
             var cancelBtn = _askEl('aeAgentAskCancel');
             var modeEl = _askEl('aeAgentAskMode');
             var hintEl = _askEl('aeAgentAskHint');
+            var countEl = _askEl('aeAgentAskCount');
+            var title = _askEl('aeAgentAskTitle');
+            var toggle = _askEl('aeAgentAskToggle');
+            var host = panel && panel.parentNode;
+            var sizeObserver = null;
+            var label = p.async ? AEI18n.t('可稍后回答') : AEI18n.t('需要你的回答');
             if (!panel || !qEl || !optsEl || !input || !submitBtn || !cancelBtn) return null;
+            if (!panel.hidden) return null;
 
             var options = Array.isArray(p.options) ? p.options.slice(0, 6) : [];
             var multi = p.multi === true;
@@ -2387,21 +2477,20 @@
             var decision = new Promise(function (resolve) { resolveDecision = resolve; });
 
             _askResetPanel();
+            panel.setAttribute('data-async', String(!!p.async));
             panel.setAttribute('data-multi', multi ? 'true' : 'false');
-            if (input) {
-                // 快捷键只写进 placeholder/title，面板顶部只留一句操作方式（窄栏不撑爆头部）
-                input.setAttribute('placeholder', options.length
-                    ? (multi ? AEI18n.t('也可补充文字，与勾选项一起提交（Ctrl+Enter）…') : AEI18n.t('也可直接输入回答（Ctrl+Enter 提交）…'))
-                    : AEI18n.t('输入回答（Ctrl+Enter 提交）…'));
-                input.setAttribute('title', AEI18n.t('Ctrl+Enter 提交，Esc 取消'));
-            }
+            input.setAttribute('placeholder', options.length
+                ? (multi ? AEI18n.t('补充说明（可选）…') : AEI18n.t('或输入其他回答…'))
+                : AEI18n.t('输入回答…'));
+            input.setAttribute('title', AEI18n.t('Ctrl+Enter 提交，Esc 取消'));
             qEl.textContent = question;
-            if (modeEl) modeEl.hidden = !multi;
+            if (modeEl) modeEl.hidden = !multi || !options.length;
             if (hintEl) {
-                // 文案里保留「点选项 / 勾选」两类动作词：用户识别与测试断言都按这两句走
+                hintEl.hidden = multi && options.length > 0;
                 hintEl.textContent = !options.length
-                    ? AEI18n.t('输入回答后点「回答」')
+                    ? AEI18n.t('Ctrl+Enter 提交')
                     : (multi ? AEI18n.t('可勾选多个选项，选好后点「回答」') : AEI18n.t('点选项即回答'));
+                if (modeEl) modeEl.title = hintEl.textContent;
             }
             if (options.length) {
                 optsEl.hidden = false;
@@ -2418,6 +2507,7 @@
                             ob.addEventListener('click', function () {
                                 picked[idx] = !picked[idx];
                                 ob.setAttribute('aria-pressed', picked[idx] ? 'true' : 'false');
+                                syncAnswer();
                             });
                         } else {
                             // 单选：点选项即作答（与改造前一致）
@@ -2444,6 +2534,35 @@
                 if (text) answers.push(text);
                 return { answers: answers, indexes: indexes, text: text };
             }
+            function syncAnswer() {
+                var answer = collectAnswer();
+                submitBtn.disabled = !answer.answers.length;
+                if (countEl && multi && options.length) {
+                    var count = answer.indexes.length + ' / ' + options.length;
+                    if (countEl.textContent !== count) countEl.textContent = count;
+                }
+            }
+            function onInput() {
+                syncAnswer();
+                input.style.height = 'auto';
+                input.style.height = (input.scrollHeight + 2) + 'px';
+            }
+            function measure() {
+                if (!host || settled || !panel.offsetHeight) return;
+                host.style.setProperty('--ask-offset', (panel.offsetHeight + 8) + 'px');
+                _scheduleFollow();
+            }
+            function expand(open) {
+                panel.classList.toggle('is-collapsed', !open);
+                if (title) title.textContent = open ? label : question;
+                if (toggle) {
+                    toggle.setAttribute('aria-expanded', String(open));
+                    toggle.title = open ? AEI18n.t('收起问题') : AEI18n.t('展开问题') + ' · ' + question;
+                }
+            }
+            function togglePanel() {
+                expand(panel.classList.contains('is-collapsed'));
+            }
             function submitFromInput() {
                 var c = collectAnswer();
                 if (!c.answers.length) {
@@ -2462,18 +2581,30 @@
             function settle(result) {
                 if (settled) return;
                 settled = true;
-                _askPanelEl = null;
-                _askShowPanel(false);      // 输入区立即恢复（问答结束后用户要能直接输入）
+                submitBtn.removeEventListener('click', submitFromInput);
+                cancelBtn.removeEventListener('click', cancel);
+                input.removeEventListener('input', onInput);
+                panel.removeEventListener('keydown', onKeyDown);
+                if (toggle) toggle.removeEventListener('click', togglePanel);
+                if (sizeObserver) sizeObserver.disconnect();
+                if (host) host.style.removeProperty('--ask-offset');
+                _dismissAsk = null;
+                panel.hidden = true;
+                _scheduleFollow();
                 _askResetPanel();
                 if (resolveDecision) resolveDecision(result);
+                if (typeof global.aeBeep === 'function') {
+                    if (result.answered) global.aeBeep('send');
+                    else if (result.reason === 'user') global.aeBeep('close');
+                }
             }
 
-            submitBtn.addEventListener('click', submitFromInput);
-            cancelBtn.addEventListener('click', function () {
+            function cancel() {
                 settle({ answered: false, reason: 'user' });
-            });
-            input.addEventListener('keydown', function (e) {
-                if (!e) return;
+            }
+            function onKeyDown(e) {
+                if (!e || e.isComposing || e.keyCode === 229) return;
+                if (panel.classList.contains('is-collapsed')) return;
                 var isEnter = (e.key === 'Enter' || e.keyCode === 13);
                 if (isEnter && (e.ctrlKey || e.metaKey)) {
                     if (typeof e.preventDefault === 'function') e.preventDefault();
@@ -2483,30 +2614,40 @@
                 // Esc = 取消提问（与「取消」按钮同义）：问答是阻塞态，键盘要有出口
                 if (e.key === 'Escape' || e.keyCode === 27) {
                     if (typeof e.preventDefault === 'function') e.preventDefault();
-                    settle({ answered: false, reason: 'user' });
+                    cancel();
                 }
-            });
+            }
 
-            _askPanelEl = panel;
-            _askShowPanel(true);
-            // 提问是**阻塞用户**的：焦点落到面板输入框，用户可直接打字回答
-            if (typeof input.focus === 'function') { try { input.focus(); } catch (_) { /* 测试桩无 focus */ } }
+            syncAnswer();
+            submitBtn.addEventListener('click', submitFromInput);
+            cancelBtn.addEventListener('click', cancel);
+            input.addEventListener('input', onInput);
+            panel.addEventListener('keydown', onKeyDown);
+            if (toggle) toggle.addEventListener('click', togglePanel);
+            _dismissAsk = function (reason) { settle({ answered: false, reason: reason || 'cancelled' }); };
+            expand(true);
+            panel.hidden = false;
+            if (host && typeof global.ResizeObserver === 'function') {
+                sizeObserver = new global.ResizeObserver(measure);
+                sizeObserver.observe(panel);
+            }
+            measure();
+            var body = panel.querySelector('.ae-agent-ask-body');
+            if (body) body.scrollTop = 0;
+            if (typeof global.aeBeep === 'function') global.aeBeep('receive');
+            var composer = _askEl('aeAgentInput');
+            if (!p.async && !(composer && composer === document.activeElement && composer.value)) {
+                if (typeof input.focus === 'function') input.focus();
+            }
 
             return {
                 el: panel,
                 decision: decision,
-                invalidate: function (reason) {
-                    settle({ answered: false, reason: reason || 'cancelled' });
-                }
+                invalidate: _dismissAsk
             };
         }
 
-        // ── askUser 结果记录行（消息流里唯一可见的问答痕迹）──────────────────────
-        // 提问面在输入区，消息流只留一行结果：位置在该条工具所在的「工具调用记录」组之后
-        //（结果气泡位于工具记录之后）。数据源是工具结果的
-        // detail（JSON，随消息持久化）⇒ 整表重建、切会话回来、重载都能还原。
-        // 返回 null 表示这条结果不该落记录：没有提问面的 unavailable / invalid_args，
-        // 以及属于旧会话的 session_changed（与改造前「切会话直接摘卡」同口径）。
+        // 同步回答记录紧跟工具组显示。异步 pending 回执没有可显示的答案。
         function _askRecordOf(tr) {
             if (!tr || tr.toolName !== _askToolName()) return null;
             var raw = tr.detail;
@@ -2638,16 +2779,19 @@
             _scheduleFollow();
         }
 
+        // 新任务与切换通道接管共用栏。常规同步保留仍在计时的临时通知。
+        function _dismissNotice(panel) {
+            if (!panel || !panel.classList || !panel.classList.contains('has-notice')) return;
+            var bar = global.AEAgentApp && global.AEAgentApp.statusBar;
+            if (bar && typeof bar.hideStatus === 'function') bar.hideStatus();
+        }
+
         // 忙态落 DOM（**只在允许写共用栏时调用**，见 setBusy 的闸门）
         function _writeBusy(isBusy, text) {
             var status = _byId('statusId');
-            var inlineStatus = _byId('inlineStatusId');
             var statusPanel = _byId('statusPanelId');
-            if (inlineStatus) {
-                inlineStatus.textContent = '';
-                inlineStatus.className = 'ae-agent-inline-status status-inline';
-                inlineStatus.style.display = 'none';
-            }
+            if (!!isBusy !== lastBusy) _setStatusReading(false);
+            if (isBusy && !lastBusy) _dismissNotice(statusPanel);
             if (statusPanel) {
                 if (isBusy) {
                     if (!lastBusy || !statusPanel.classList.contains('is-generating')) {
@@ -2674,7 +2818,7 @@
             }
             if (!status) return;
             if (isBusy) {
-                var msg = text || AEI18n.t('正在处理，请稍候...');
+                var msg = (text || '').trim() || AEI18n.t('正在处理，请稍候...');
                 var toneClass = /停止/.test(msg) ? 'status-tone-warn' : 'status-tone-safe';
                 status.textContent = msg.replace(/\s+/g, ' ').trim();
                 status.title = msg;
@@ -2687,6 +2831,7 @@
                 status.className = 'status-inline';
                 status.style.display = 'none';
             }
+            _syncStatusFold(isBusy && !lastBusy);
             lastBusy = !!isBusy;
         }
 
@@ -2713,6 +2858,7 @@
         function replayBusy() {
             if (!_sharedStatus) { _writeBusy(_laneBusy, _laneBusyText); return; }
             var panel = _byId('statusPanelId');
+            _dismissNotice(panel);
             if (panel && panel.classList) {
                 panel.classList.remove('is-generating');
                 panel.classList.remove('is-highlight');
@@ -2737,7 +2883,7 @@
             if (_flashTimer) { clearTimeout(_flashTimer); _flashTimer = null; }
         }
         function flashStatus(text, ms) {
-            var msg = (text === undefined || text === null) ? '' : String(text);
+            var msg = (text === undefined || text === null) ? '' : String(text).trim();
             if (!msg) return false;
             _clearFlash();
             if (!_statusWritable()) return false;
@@ -2760,14 +2906,10 @@
         //   · 加 `is-hint` + 一次 `is-highlight` 闪烁（换人的可见反馈），文案走中性色（status-tone-hint）；
         //   · 到点由 flashStatus 的定时器调 _writeBusy 回到真实状态（那一步会摘掉 is-hint）。
         function _writeHint(text) {
+            _setStatusReading(false);
             var status = _byId('statusId');
-            var inlineStatus = _byId('inlineStatusId');
             var statusPanel = _byId('statusPanelId');
-            if (inlineStatus) {
-                inlineStatus.textContent = '';
-                inlineStatus.className = 'ae-agent-inline-status status-inline';
-                inlineStatus.style.display = 'none';
-            }
+            _dismissNotice(statusPanel);
             if (statusPanel && statusPanel.classList) {
                 statusPanel.classList.remove('is-generating');
                 statusPanel.classList.remove('is-highlight');
@@ -2784,6 +2926,7 @@
             status.className = 'status-inline info status-tone-hint';
             status.style.display = 'flex';
             status.style.visibility = 'visible';
+            _syncStatusFold(true);
         }
 
         // 清共用栏的文案与脉冲（团队关闭时由 bootstrap 调）。为什么需要：关团队先置
@@ -2791,8 +2934,10 @@
         // 在团队关闭时恒 false ⇒ 各 lane 收尾的 `setBusy(false,…)` 全被挡下，栏上会残留
         // 「上一条 lane 还在跑」的文案与脉冲（用户看到的是一句假事实）。这里无条件清干净。
         function clearStatusChrome() {
+            _setStatusReading(false);
             _clearFlash();   // 提示计时器一并作废（团队关闭后它不该再把栏写回来）
             var panel = _byId('statusPanelId');
+            _dismissNotice(panel);
             if (panel && panel.classList) {
                 panel.classList.remove('is-generating');
                 panel.classList.remove('is-highlight');
@@ -2811,6 +2956,7 @@
                 inlineStatus.className = 'ae-agent-inline-status status-inline';
                 inlineStatus.style.display = 'none';
             }
+            _syncStatusFold(false);
             lastBusy = false;
         }
 
@@ -2822,6 +2968,7 @@
         // total 为 tokenStats.getTotal() 返回值，null 时显示 '--'
         // 数字变化时做 odometer 风格的滚动动画（requestAnimationFrame 插值）
         var _tokenAnimState = {
+            rounds: 0,
             up: 0,            // 当前已渲染的发送 token 数值
             down: 0,          // 当前已渲染的接收 token 数值
             targetUp: 0,      // 目标发送 token 数值
@@ -2832,22 +2979,30 @@
         };
 
         function _formatTokenText(val) {
-            return val > 0 ? String(val) : '--';
+            if (!val) return '--';
+            if (val < 1000) return String(val);
+            var unit = val >= 999950 ? 1000000 : 1000;
+            return Number((val / unit).toFixed(1)) + (unit === 1000 ? 'K' : 'M');
         }
 
+        // 轮次从会话消息计数，每次更新只读一次，动画帧只插值 token 总量。
         function _tokenStatsHtml(upVal, downVal, cacheText) {
-            // 三个 span 作为 flex 直接子元素，中间不加文本节点，
-            // 间距由父级 .ae-agent-token-stats 的 gap 控制
-            return '<span class="ae-agent-token-up">↑' + _formatTokenText(upVal) + '</span>'
-                + '<span class="ae-agent-token-down">↓' + _formatTokenText(downVal) + '</span>'
-                + '<span class="ae-agent-token-cache">' + AEI18n.t('缓存{n}', { n: cacheText }) + '</span>';
+            var steps = Number(_tokenStatsTotal && _tokenStatsTotal.llmCalls) || 0;
+            var count = Number(upVal) + Number(downVal);
+            if (!steps && !count && !_tokenAnimState.rounds) return '';
+            var rate = _fmtTokPerSec(_tokenStatsTotal && _tokenStatsTotal.avgTokPerSec);
+            var rounds = AEI18n.t('{rounds} 轮 {steps} 步', { rounds: _tokenAnimState.rounds, steps: steps });
+            return (_tokenAnimState.rounds || steps ? '<span class="ae-agent-token-steps">' + escapeHtml(rounds) + '</span>' : '')
+                + (rate === '--' ? '' : '<span class="ae-agent-token-speed">' + rate + '</span>')
+                + (count > 0 ? '<span class="ae-agent-token-total">' + _formatTokenText(count) + ' tok</span>' : '')
+                + (cacheText === '--' ? '' : '<span class="ae-agent-token-cache">' + escapeHtml(AEI18n.t('缓存命中 {n}', { n: cacheText })) + '</span>');
         }
 
         function _renderTokenStatsDom(el, upVal, downVal, cacheText) {
             el.innerHTML = _tokenStatsHtml(upVal, downVal, cacheText);
         }
 
-        // ── token 统计 hover 详情浮层（向下弹出）──
+        // ── token 统计 hover 详情浮层──
         // 展示累计 token 明细 + 性能指标：首token平均 / tok/s / LLM 运行时间 / 工具运行时间 / 轮次 / 步数
         var _tokenPopover = null;
         var _tokenPopTimer = null;
@@ -2962,10 +3117,9 @@
             var r = anchor.getBoundingClientRect();
             var pw = pop.offsetWidth || 300;
             var left = r.left + (r.width - pw) / 2;
-            if (left < 8) left = 8;
-            if (left + pw > window.innerWidth - 8) left = window.innerWidth - pw - 8;
-            pop.style.left = left + 'px';
-            pop.style.top = (r.bottom + 6) + 'px';
+            pop.style.left = Math.max(8, Math.min(left, window.innerWidth - pw - 8)) + 'px';
+            pop.style.maxHeight = Math.max(0, r.top - 14) + 'px';
+            pop.style.bottom = (window.innerHeight - r.top + 6) + 'px';
         }
 
         function _showTokenPopover(anchor) {
@@ -3024,6 +3178,11 @@
             if (!el) return;
             _ensureTokenPopover(el);
             _tokenStatsTotal = total;
+            _tokenAnimState.rounds = _getUserRoundCount();
+            if (!total && _tokenAnimState.hasRendered) {
+                refreshTokenStats();
+                return;
+            }
 
             var newUp = total ? (total.promptTokens || 0) : 0;
             var newDown = total ? (total.completionTokens || 0) : 0;
@@ -3104,6 +3263,7 @@
             var el = _byId('tokenStatsId');
             if (!el) return false;
             _ensureTokenPopover(el);
+            _tokenAnimState.rounds = _getUserRoundCount();
             var total = _tokenStatsTotal;
             var up = total ? (total.promptTokens || 0) : 0;
             var down = total ? (total.completionTokens || 0) : 0;
@@ -3231,6 +3391,7 @@
             if (_tokenFlushRaf) { cancelAnimationFrame(_tokenFlushRaf); _tokenFlushRaf = 0; }
             _reasoningBuf = [];
             _tokenBuf = [];
+            _contentStream = _reasoningStream = null;
             // 取消在途的分批渲染（token 失效后 rAF 回调直接 return）
             _renderBatchToken++;
             // 分批进行态与活尾部登记一并复位（批次已取消，登记失效）
@@ -3292,6 +3453,8 @@
         // 只解绑**本实例**绑的事件/观察者/浮层，不销毁 index.html 的静态共享元素（模块 unmount
         // 规则：列表/状态栏/顶栏节点属于骨架，删了重进模块就永久丢失）。
         function destroy() {
+            if (_dismissAsk) _dismissAsk('session_changed');
+            if (history) history.destroy();
             _unbindMountWindow();
             unbindTokenPopover();
             _msgActionHandlers = null;
@@ -3309,6 +3472,7 @@
             }
             _reasoningBuf = [];
             _tokenBuf = [];
+            _contentStream = _reasoningStream = null;
             if (_tokenAnimState.rafId !== null) {
                 try { cancelAnimationFrame(_tokenAnimState.rafId); } catch (_) { /* 无 rAF 环境 */ }
                 _tokenAnimState.rafId = null;
@@ -3333,6 +3497,7 @@
             // 拆除：解绑 scroll / 媒体 / ResizeObserver / 挂载窗口 / 消息动作 / token 浮层
             destroy: destroy,
             renderMessages: renderMessages,
+            openExecutionHistory: function () { if (history) history.open(); },
             setBusy: setBusy,
             replayBusy: replayBusy,
             clearStatusChrome: clearStatusChrome,
@@ -3359,7 +3524,7 @@
             replaceToolProgressWithResult: replaceToolProgressWithResult,
             removeToolProgress: removeToolProgress,
             appendToolConfirm: appendToolConfirm,
-            // 提问工具（askUser）的输入区问答面板（结算/恢复输入区在 settle 内完成）
+            // 消息区底部的提问浮窗
             appendAskUser: appendAskUser,
             markToolProgressRunning: markToolProgressRunning,
             markToolRejected: markToolRejected,

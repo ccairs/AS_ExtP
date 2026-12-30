@@ -4,13 +4,23 @@
 
 > Une plateforme d’extension multi-modules (CEP) qui intègre l’IA à After Effects.
 >
-> Version : v1.0.7
+> Version : v1.1.0
 
 AS_ExtP est une plateforme d’extension IA pour After Effects — un panneau CEP et deux greffons natifs AE (l’hôte d’effets GLSL et le Hotbox AE). Le panneau se compose de plusieurs modules : **Agent** (pilotage conversationnel par grand modèle de langage), **ComfyUI** (génération d’images / de vidéos par IA), **Bibliothèque d’actifs** (gestion des actifs de projet et des préréglages), ainsi que **MCP / Skill / Mémoire / Gestion des modèles** (extension et configuration des capacités).
 
 Le module **Agent** en est le cœur : décrivez votre besoin en une phrase en chinois et l’IA appelle d’elle-même les outils d’automatisation AE intégrés pour mener l’opération à bien — créer une composition, ajouter des calques, poser des images clés, appliquer des effets, lancer un rendu — sans écrire une ligne de code ; elle peut aussi générer et valider des scripts ExtendScript avant de les exécuter, et même produire des effets de pixels GLSL / JS linéaire qui tournent en temps réel dans AE.
 
 En outre, le **mode externe** du module Agent expose l’ensemble des capacités d’opération AE sous la forme d’un **serveur MCP** standard, appelable par des logiciels Agent externes — dites directement dans Claude Code / Cursor « crée-moi une composition dans AE », sans basculer sur le panneau de l’extension. Configuration : voir [Accès en mode externe](#accès-en-mode-externe).
+
+## Nouveautés de la version 1.1.0
+
+[Télécharger pour Windows x64](https://github.com/ccairs/AS_ExtP/releases/download/v1.1.0/AS_ExtP-1.1.0-win64.zip) · [Notes de version et somme de contrôle](https://github.com/ccairs/AS_ExtP/releases/tag/v1.1.0)
+
+- Dans **Paramètres globaux → Interface et son → Style de transition**, choisissez **Déploiement de la carte** ou **Glissement par zone**. Pour couper les animations, réglez **Transitions des modules** sur **Désactivées**.
+- En mode Agent individuel, ouvrez **Historique d’exécution** à droite pour consulter les appels d’outils par échange et repérer les opérations dont l’exécution reste à confirmer. La barre de saisie flottante permet de changer de modèle et de fournisseur.
+- Dans **Bibliothèque d’actifs**, activez **Afficher uniquement les éléments manquants**. Sélectionnez plusieurs éléments, choisissez **Relocaliser les éléments manquants…** dans le menu contextuel, puis indiquez le dossier des fichiers. Après l’export du projet, consultez le rapport pour identifier les fichiers qui utilisent encore leur chemin d’origine.
+- Regroupez plusieurs types de requêtes dans un appel à `queryDetails`. Ajoutez `"grid": true, "gridSize": 100` à `read_image` pour superposer une grille de coordonnées en pixels à l’image envoyée au modèle, sans modifier l’original.
+- Les shaders GLSL peuvent lire les masques de calque. Avec `@maskSource`, le dessin peut couvrir tout le calque si AE demande le calque entier en pleine résolution et que l’entrée n’est pas vide.
 
 ---
 
@@ -191,7 +201,7 @@ Si un client **ne prend pas en charge la confirmation** (par ex. Claude Desktop,
 | Symptôme / code d’erreur | Cause et action |
 | --- | --- |
 | `PANEL_OFFLINE` | le Bridge tourne mais la connexion au panneau est perdue — ouvrez le panneau AS_ExtP |
-| `BRIDGE_OFFLINE` | le Bridge n’est pas démarré (AE non lancé / panneau jamais ouvert) — ouvrez d’abord le panneau pour que l’hôte démarre le Bridge, ou lancez `node client/shared/ae-bridge.js` manuellement |
+| `BRIDGE_OFFLINE` | le Bridge n’est pas démarré (AE non lancé / panneau jamais ouvert) — ouvrez d’abord le panneau pour que l’hôte démarre le Bridge |
 | `EXTERNAL_MODE_OFF` | l’interrupteur principal « Autorisation d’accès externe » est désactivé (passer en mode externe n’autorise rien : il faut l’activer manuellement sur la carte d’état) ; il ne bloque que l’exécution des outils, la liste des outils reste consultable |
 | `CONFIRM_REQUIRED` | l’opération exige une confirmation, mais le client courant ne la prend pas en charge — changez de client ou passez au niveau « Auto » |
 | `CONFIRM_TIMEOUT` | aucune réponse à la boîte de confirmation sous 60 secondes ; rien n’a été exécuté |
@@ -200,7 +210,7 @@ Si un client **ne prend pas en charge la confirmation** (par ex. Claude Desktop,
 | `QUEUE_FULL` | la file est plafonnée à 32 entrées ; réessayez plus tard |
 | `RELAY_TIMEOUT` / `EXT_TIMEOUT` | délai de réponse du panneau dépassé — seuil relatif de 90 secondes (100 secondes côté stdio), le battement `ext_progress` du panneau le renouvelle en continu ; l’appel peut être encore en cours : consultez le journal des appels avant de décider d’un nouvel essai |
 | `EXT_TASK_PENDING` | le panneau exécute depuis plus de 30 minutes (plafond fixe, que le battement ne prolonge pas) — le texte d’erreur porte le `taskId` ; l’appel sous-jacent continue, interrogez le résultat par `taskId` avec `ext_task_get` (la table des tâches est vidée au rechargement du panneau) |
-| le point d’accès HTTP renvoie 503 | le Bridge n’a pas monté ce point d’accès — vérifiez que le Bridge a été démarré par le panneau (ou par `node client/shared/ae-bridge.js`) |
+| le point d’accès HTTP renvoie 503 | le Bridge n’a pas monté ce point d’accès — vérifiez que le Bridge a été démarré par le panneau |
 | impossible de se connecter au 9877 | le port était occupé et le Bridge a changé de port — sondez `http://127.0.0.1:9877-9886/health` l’un après l’autre |
 
 ---

@@ -27,13 +27,13 @@
  *   POST /api/download-url    — 代理 HTTPS 下载（回传给 CEP，替代 certutil system.callSystem）
  *   POST /api/clipboard-image - 读系统剪贴板（图片 base64 / 文件路径列表，CEP 粘贴按钮免 Ctrl+V）
  *   POST /api/reveal-path     - 在 OS 文件管理器中定位路径 { path } → { ok, mode }（文件=打开所在目录并选中）
- *   POST /api/set-data-dir    - 同步数据目录 { dataDir } -> { ok, dataDir }
+ *   POST /api/set-data-dir    - 同步数据目录 { dataDir } 或登记临时迁移目标 { migrationRoot }
  *   POST /api/ffmpeg-transcode - 异步转码 mov/mp4 → webm { input, output, maxWidth } → { ok, taskId }
  *   POST /api/ffmpeg-frame    - 抽视频第一帧存成 JPEG { input, output, maxWidth } → { ok, output }
  *
  * 安全模型：
  *   所有 /fs/* 端点均经过 safePath 格式校验（拒 %/控制符/引号/..段/非绝对路径/DOS 设备名；
- *   唯一例外：面板经 /api/set-data-dir 同步的数据根 UNC 本身及其子路径，见 _allowedUncRoot）。
+ *   允许已登记数据根、迁移目标及默认根指针，见 _isUnderAllowedUncRoot）。
  *   删除类端点（delete/rmdir/remove-dir-recursive）额外检查：
  *     - safeForDelete：路径必须在 SAFE_NAMESPACES 白名单命名空间内（L197）
  *     - minDepthOk：路径深度≥2，防误删盘根
@@ -361,7 +361,7 @@ function createFrameReassembler(onMessage) {
                 }
                 return;
             }
-            // 控制帧（close/ping/pong）恒不分片；本就不处理 0x8/0x9/0xA
+            // 控制帧由连接层处理，不参与消息重组。
             if (frame.opcode === 0x8 || frame.opcode === 0x9 || frame.opcode === 0xA) return;
             if (!frame.fin) {                           // 首片：开始累积
                 reset();
@@ -377,6 +377,7 @@ function createFrameReassembler(onMessage) {
 }
 
 function sendFrame(socket, payload) {
+    if (socket.destroyed || socket.writableEnded || socket.__asClosing) return;
     var buf;
     var len = payload.length;
     if (len < 126) {
@@ -455,13 +456,16 @@ function safePath(p) {
 // ── 数据根 UNC 白名单 ──
 // 与 AEFS _checkPath 同口径（跨进程无法运行时共享，靠同构实现 + 测试锚定）。
 // 单点真相源：面板经 POST /api/set-data-dir 同步（handleSetDataDir 先登记候选再校验）；
-// bridge 未收到同步时不放行任何 UNC（_allowedUncRoot 为空，fail-closed 保持旧行为）。
+// 活动根和迁移根独立登记。默认根只保留两个指针文件名。
 // 普通 UNC（\\server\share\...）无需转换：Node fs 实测支持读写删；\\?\UNC\ 前缀不放行
 // ——Node fs.realpathSync 拒绝该前缀（EISDIR/lstat 'UNC'，仅 .native 可用），而
 // resolveRealSafe/symlink 复核链依赖 realpathSync，放行即链路失败（fail-closed）。
 // 声明放在 safePath 之后仅为兼容测试的源码切片加载（bridge-symlink/bridge-sensitive-path
 // 从 "function safePath(" 切到 HTTP 帮助函数段）——var 提升，运行时先于任何调用赋值。
 var _allowedUncRoot = '';
+var _migrationUncRoot = '';
+// 进程启动时 _dataDir 来自 APPDATA，此处保留固定位置，活动根切换时仍可更新宿主指针。
+var _defaultUncRoot = _normUncPath(typeof _dataDir === 'string' ? _dataDir : '');
 
 function _normUncPath(p) {
     if (!p || typeof p !== 'string') return '';
@@ -482,10 +486,25 @@ function _setAllowedUncRoot(p) {
 function _getAllowedUncRoot() { return _allowedUncRoot; }
 
 function _isUnderAllowedUncRoot(p) {
-    if (!_allowedUncRoot) return false;
     var norm = _normUncPath(p);
     if (!norm) return false;
-    return norm === _allowedUncRoot || norm.indexOf(_allowedUncRoot + '/') === 0;
+    if (_allowedUncRoot && (norm === _allowedUncRoot || norm.indexOf(_allowedUncRoot + '/') === 0)) return true;
+    if (_migrationUncRoot && (norm === _migrationUncRoot || norm.indexOf(_migrationUncRoot + '/') === 0)) return true;
+    return !!_defaultUncRoot && norm.startsWith(_defaultUncRoot + '/') &&
+        /^data-dir\.txt(?:\.tmp(?:-[a-z0-9]+_[a-z0-9]+)?)?$/.test(norm.slice(_defaultUncRoot.length + 1));
+}
+
+function _setMigrationUncRoot(root) {
+    if (root === '') { _migrationUncRoot = ''; return true; }
+    var norm = _normUncPath(root);
+    if (!/\/as_extp$/.test(norm) || !minDepthOk(root, 4)) return false;
+    var previous = _migrationUncRoot;
+    _migrationUncRoot = norm;
+    if (!_isSafeDataDir(root) || !safeForDelete(root) || _isSensitivePath(root)) {
+        _migrationUncRoot = previous;
+        return false;
+    }
+    return true;
 }
 
 // 深度检查：删除操作至少 2 段（最后防线，防误删根级目录）
@@ -539,7 +558,7 @@ function _inSafeNamespace(p) {
     for (var i = 0; i < SAFE_NAMESPACES.length; i++) {
         var ns = SAFE_NAMESPACES[i].toLowerCase();
         var slashNs = '/' + ns;
-        var idx = fwd.indexOf(slashNs);
+        var idx = fwd.lastIndexOf(slashNs);
         if (idx !== -1 && (fwd.indexOf(slashNs + '/') !== -1 || idx === fwd.length - ns.length - 1)) {
             return true;
         }
@@ -810,14 +829,14 @@ function jsonReply(res, status, data) {
 // 超限丢弃后续数据并以空串回调——所有调用方 JSON.parse('') 抛错各自走 400 路径。
 // 防 CORS '*' 暴露下恶意网页用 no-cors POST 无限大 body 打爆内存（写端点有独立 512MB 上限，不走此处）。
 var MAX_READBODY_SIZE = 40 * 1024 * 1024;
-function readBody(req, cb) {
+function readBody(req, cb, limit) {
     var chunks = [];
     var overflowed = false;
     var total = 0;
     req.on('data', function (c) {
         if (overflowed) return;
         total += c.length;
-        if (total > MAX_READBODY_SIZE) {
+        if (total > (limit || MAX_READBODY_SIZE)) {
             overflowed = true;
             chunks = []; // 释放已累积内存
             return;
@@ -826,7 +845,7 @@ function readBody(req, cb) {
     });
     req.on('end', function () {
         if (overflowed) { cb(''); return; }
-        cb(Buffer.concat(chunks).toString('utf8'));
+        cb(Buffer.concat(chunks).toString('utf8'), total);
     });
     // 客户端在请求体传输中途断开（关面板/重启 AE/fetch abort）→ req emit
     // error(ECONNRESET)。缺此监听时未处理的 stream error 变 uncaughtException →
@@ -1154,26 +1173,44 @@ function _yieldEventLoop(fn) {
     fn();
 }
 
-// ========== 原子写（审计） ==========
-// write / write-llm / write-base64 / write-blob 曾直接 fs.writeFileSync 目标路径：
-// 盘满/进程中断会留下截断文件，把旧文件一起破坏。改为同目录唯一临时件写完再
-// rename 覆盖（Windows 同卷 MoveFileEx 语义；对齐 ffmpeg 转码 .part + rename 范本）。
-// 失败路径清临时件后原样抛出，调用方既有 500 处理不变。
-// 临时件名 = 时间戳 + 进程内自增序号 + 随机串（不依赖 process：源码切片测试的 vm
-// 沙箱没有 process，曾因此把普通写路径打成 500）。
+// 正式文件只接受同目录内完整写入的临时件。独占创建冲突和条件写冲突均保留原件。
 var _atomicWriteSeq = 0;
-function _atomicWriteFileSync(p, data, encoding) {
+function _atomicWriteFileSync(p, data, encoding, recoverable, exclusive, expectedVersion, reportVersion) {
     _atomicWriteSeq = (_atomicWriteSeq + 1) % 1000000;
-    var tmp = path.join(path.dirname(p),
-        '.ae-bridge-write-' + Date.now() + '-' + _atomicWriteSeq + '-' +
-        Math.random().toString(36).slice(2, 10) + '.part');
-    try {
-        if (encoding === undefined) fs.writeFileSync(tmp, data);
-        else fs.writeFileSync(tmp, data, encoding);
+    var unique = Date.now() + '-' + _atomicWriteSeq + '-' + Math.random().toString(36).slice(2, 10);
+    var tmp = recoverable ? p + '.recovery-' + unique
+        : path.join(path.dirname(p), '.ae-bridge-write-' + unique + '.part');
+    fs.writeFileSync(tmp, data, { flag: 'wx', encoding: encoding });
+    var original = (exclusive || reportVersion) && fs.lstatSync(tmp, { bigint: true });
+    if (expectedVersion !== undefined && _fileVersion(p) !== expectedVersion) {
+        throw new Error('Target changed during write');
+    }
+    if (!exclusive) {
         fs.renameSync(tmp, p);
-    } catch (e) {
-        try { fs.unlinkSync(tmp); } catch (_) {}
-        throw e;
+        return reportVersion ? _publishedVersion(p, original) : undefined;
+    }
+    var copied = false;
+    try { fs.linkSync(tmp, p); }
+    catch (err) {
+        if (!/^(ENOTSUP|EOPNOTSUPP|EPERM|ENOSYS|EINVAL)$/.test(err.code)) throw err;
+        fs.copyFileSync(tmp, p, fs.constants.COPYFILE_EXCL);
+        copied = true;
+    }
+    try {
+        var current = fs.lstatSync(tmp, { bigint: true });
+        if (_sameFsItem(original, current) && current.isFile() && current.size === original.size &&
+            current.mtimeNs === original.mtimeNs) fs.unlinkSync(tmp);
+    } catch (_) {}
+    if (reportVersion) {
+        if (!copied) return _publishedVersion(p, original);
+        // 独占复制生成新的文件标识。核实正式件内容和读取前后的版本再提供删除凭据。
+        try {
+            var version = _fileVersion(p);
+            var bytes = Buffer.isBuffer(data) ? data : Buffer.from(data, encoding);
+            if (Number(fs.lstatSync(p, { bigint: true }).size) !== bytes.length ||
+                !bytes.equals(fs.readFileSync(p)) || _fileVersion(p) !== version) return null;
+            return version;
+        } catch (_) { return null; }
     }
 }
 
@@ -1182,23 +1219,9 @@ function _atomicWriteFileSync(p, data, encoding) {
 // 「这是个链接」提示恒不出现（AEFS.isLinkAsync 恒 null = 探不到，fail-open 静默放行）；
 // 既有测试走「源码切片直调 switch」的方式，绕过了路由层，所以一直没暴露。
 // 回归闸：单测逐条比对 handleFs 的 case 与本表。
-var FS_METHODS = ['read', 'write', 'write-llm', 'write-base64', 'mkdir', 'list', 'list-sizes', 'delete', 'exists', 'is-file', 'is-link', 'realpath', 'rmdir', 'remove-dir-recursive', 'copy-dir', 'copy-file', 'rename'];
+var FS_METHODS = ['read', 'write', 'write-llm', 'write-base64', 'mkdir', 'list', 'list-sizes', 'delete', 'exists', 'is-file', 'is-link', 'realpath', 'rmdir', 'remove-dir-recursive', 'copy-dir', 'copy-file', 'rename', 'swap-data-dir'];
 
-// 自有临时残留件判据（收紧）：/fs/list 一律过滤，
-// 脚本树/素材列表不显示半截文件；陈旧残留的清扫（sweepStalePartFiles）另用
-// _isOwnTempPartResidue（只认 ①②，理由见该函数）。
-// 生成方全在本文件，判据按三处生成形态逐一对齐（旧判据 `\.part(?:\.|$)` 过宽：
-// 用户真实存在的 `foo.part` / `foo.part.png` 会被一并隐藏）：
-//   ① 原子写  _atomicWriteFileSync：'.ae-bridge-write-<ts>-<seq>-<rand>.part'
-//             （ts = Date.now() 10~17 位、seq 自增 ≤7 位、rand = base36 ≤8 位）
-//   ② 拷贝    _copyFileAtomicAsync：'<名>.<ts>-<seq>-<rand>.part'
-//   ③ 转码/抽帧 /api/ffmpeg-transcode 的 '<名>.<taskId>.part[.<ext>]'（taskId = 自增数字）
-//             与 /api/ffmpeg-frame 的 '<名>.<pid>_<seq>.part[.<ext>]'
-// 已知代价：用户恰把文件命名成 ②/③ 形态（如 `clip.1.part.mov`）时仍会被隐藏——
-// 与生成名不可区分；收敛后绝大多数「字面 .part」用户文件不再被误伤。
-// 为什么选择过滤而非在结果里标记 temp:true：消费方（bridge.js listFilesAsync /
-// listFilesSync、aefs.listFiles）把 files 当 string[] 直接消费，改成对象数组会破坏契约；
-// 且标记法无法保证脚本树/素材列表"不显示"（消费方不会读新字段）。
+// 文件列表过滤原子写、复制和转码的临时命名。普通 .part 文件仍可见。
 function _isTempPartName(name) {
     var n = String(name || '');
     // ① 原子写（前缀自有、形态固定）
@@ -1209,27 +1232,29 @@ function _isTempPartName(name) {
     return /\.[0-9]{1,10}(?:_[0-9]{1,10})?\.part(?:\.[^.\/\\]+)?$/.test(n);
 }
 
-// 清扫专用判据（比 _isTempPartName 再收紧）：只认 ①② 两个高特异形态（<ts>-<seq>-<rand>
-// 三元组同现、ts 10~17 位），不认 ③——③ 是「<名>.<数字>.part[.<ext>]」，与用户自己命名的
-// 文件（如 clip.1.part.mov）按名字不可区分：误删是数据损失，误留只是不可见的占盘；且观察
-// 条目本身只要求 copy/write 两族有清扫方（③ 仍照常过滤、只是不清扫）。
+// 只回收已发布的复制件。无法验证归属、没有正式件或只剩一个链接时保留。
+var COPY_PART_NAME = /^(.+)\.[0-9]{10,17}-[0-9]{1,7}-[0-9a-z]{1,8}\.part$/;
 function _isOwnTempPartResidue(name) {
-    var n = String(name || '');
-    if (/^\.ae-bridge-write-\d{10,17}-\d{1,7}-[0-9a-z]{1,8}\.part$/.test(n)) return true;
-    return /\.[0-9]{10,17}-[0-9]{1,7}-[0-9a-z]{1,8}\.part$/.test(n);
+    return COPY_PART_NAME.test(String(name || ''));
 }
 
-// ===== 陈旧 .part 残留清扫=====
-// .part 是原子写/拷贝/转码的自有临时件（形态见 _isTempPartName）：正常路径一律
-// rename 落位或失败清理（unlink），只有进程被硬杀（taskkill/崩溃/断电）才会留件。
-// 残留不会被当成品消费（skip-existing 只认正式名），但会占盘，且 /fs/list 过滤后
-// 用户在界面里看不见它。清扫语义：bridge 进程（重）启动后首次得知真实数据根时，
-// 对数据根做一次有界遍历，只 unlink「名字命中自有 .part 形态」且「mtime 早于阈值」
-// 的文件——阈值（24h）远大于任何真实在途操作时长，在途件（mtime 新鲜）一律不碰；
-// mtime 取不到（未知龄）同样不碰（对齐 tempSweep「未知 → 不删」口径）。写/拷贝/
-// 转码/rename 正常路径一字不改；遍历分片让出事件循环（对齐 FS_SYNC 分片纪律），
-// 条目数有上限兜底，全部错误吞掉（清扫是尽力而为，不影响任何请求）。
-// 可删判据 = _isOwnTempPartResidue（①② 高特异形态）；③ 与用户文件名不可区分，只过滤不清扫。
+function _publishedPart(fsp, full, cutoff) {
+    try {
+        var match = COPY_PART_NAME.exec(path.basename(full));
+        if (!match) return false;
+        var target = path.join(path.dirname(full), match[1]);
+        var st = fsp.lstatSync(full, { bigint: true });
+        if (!st.isFile() || !(st.nlink >= 2) || !(st.mtimeMs > 0 && st.mtimeMs <= cutoff)) return false;
+        var published = fsp.lstatSync(target, { bigint: true });
+        var current = fsp.lstatSync(full, { bigint: true });
+        return published.isFile() && current.isFile() && current.nlink >= 2 &&
+            _sameFsItem(st, published) && _sameFsItem(st, current) &&
+            st.size === published.size && st.size === current.size &&
+            st.mtimeMs === published.mtimeMs && st.mtimeMs === current.mtimeMs;
+    } catch (_) { return false; }
+}
+
+// 扫描按数据根限次、分片执行，跳过备份、迁移暂存区和链接。
 var PART_SWEEP_MAX_AGE_MS = 24 * 60 * 60 * 1000;
 var PART_SWEEP_MAX_ENTRIES = 50000;
 // 应用本体重目录（手工装法下数据根 = 扩展根时同在树内）：自有 .part 生成方只写数据
@@ -1247,7 +1272,8 @@ function sweepStalePartFiles(rootDir, opts, done) {
     var maxEntries = (typeof opts.maxEntries === 'number') ? opts.maxEntries : PART_SWEEP_MAX_ENTRIES;
     var now = (typeof opts.now === 'number') ? opts.now : Date.now();
     var summary = { scanned: 0, deleted: 0, failed: 0 };
-    if (!rootDir || typeof rootDir !== 'string' || typeof fsp.readdirSync !== 'function') {
+    if (!rootDir || typeof rootDir !== 'string' || typeof fsp.readdirSync !== 'function' ||
+        /(?:^|[\\/])\.asextp-(?:backup|stage)-/i.test(rootDir)) {
         done(summary);
         return;
     }
@@ -1270,15 +1296,16 @@ function sweepStalePartFiles(rootDir, opts, done) {
                     // 不跟随 symlink/junction：dirent 对链接的 isDirectory()/isFile() 均为
                     // false，链接目录不入队、链接文件不删（防越出数据根命名空间）
                     if (e.isDirectory()) {
+                        if (/^\.asextp-(?:backup|stage)-/i.test(e.name)) continue;
                         if (!PART_SWEEP_SKIP_DIRS[String(e.name).toLowerCase()]) queue.push(path.join(dir, e.name));
                         continue;
                     }
                     if (!e.isFile() || !_isOwnTempPartResidue(e.name)) continue;
                     var full = path.join(dir, e.name);
-                    var st = null;
-                    try { st = fsp.statSync(full); } catch (_) { continue; }
-                    var mtimeMs = (st && typeof st.mtimeMs === 'number') ? st.mtimeMs : 0;
-                    if (!(mtimeMs > 0) || (now - mtimeMs) < maxAgeMs) continue;   // 新鲜/未知龄：不碰
+                    try {
+                        if (fsp.realpathSync(full).toLowerCase() !== path.resolve(full).toLowerCase()) continue;
+                    } catch (_) { continue; }
+                    if (!_publishedPart(fsp, full, now - maxAgeMs)) continue;
                     try { fsp.unlinkSync(full); summary.deleted++; }
                     catch (_) { summary.failed++; }
                 }
@@ -1307,26 +1334,24 @@ function _sweepStalePartOnce(dataDir) {
     });
 }
 
-// /fs/list-sizes 的实现（模块级，供单测切片直调）：只列**文件**，每条带 size/mtimeMs。
-// 为什么单开端点而不给 'list' 加字段：'list' 是启动期全树扫描的热路径（脚本树/预设库），
-// 每条都 statSync 会把启动 IO 放大成 N 倍；本端点只服务 temp 缓存体积预算（30 分钟一轮）。
-// 为什么不用现成的 AEFS.stat / fileSize 量体积：CEP 真机 cep.fs.stat 不带 size 字段
-//（AEFS.stat().size 恒 0，见 aefs.js 的 _cepMtimeMs 注释），fileSize 走 ExtendScript 是
-// **每个文件一次 evalScript**（占 AE 主线程）——量一棵树要几百次。Node 侧 statSync 是本地
-// 元数据读，一次 HTTP 拿到整目录。
-function listFilesWithSizeSync(dir) {
+// 版本取自本次清单。mtimeMs 与删除复核使用相同的浮点毫秒精度。
+function listFilesWithSizeSync(dir, withVersion) {
     var entries = fs.readdirSync(dir, { withFileTypes: true });
     var out = [];
     for (var i = 0; i < entries.length; i++) {
         var e = entries[i];
         if (!e.isFile()) continue;              // 目录不进清单（消费方按文件删，不做递归）
+        var file = path.join(dir, e.name);
+        var version = withVersion && !_isSensitivePath(file) ? _publishedVersion(file) : null;
         var st = null;
-        try { st = fs.statSync(path.join(dir, e.name)); } catch (_) { st = null; }
-        out.push({
+        try { st = fs.lstatSync(file); } catch (_) { st = null; }
+        var item = {
             name: e.name,
-            size: (st && typeof st.size === 'number' && st.size > 0) ? st.size : 0,
+            size: (st && st.isFile() && Number.isSafeInteger(st.size) && st.size >= 0) ? st.size : null,
             mtimeMs: (st && typeof st.mtimeMs === 'number' && st.mtimeMs > 0) ? st.mtimeMs : 0
-        });
+        };
+        if (withVersion) item.fileVersion = st && st.isFile() ? version : null;
+        out.push(item);
     }
     return out;
 }
@@ -1364,6 +1389,430 @@ function _scriptsReadRealpathBlocked(inputPath, realPath) {
     return !_inSafeNamespace(realPath);
 }
 
+// 仅按磁盘目录项构造路径。写入探测会改变目录时间，大小与时间戳仅记录文件。
+function _migrationReserved(name) {
+    return /^(?:client|host|csxs|vendor|node_modules|deploy|data-dir\.txt|\.asextp-(?:stage|backup)-[a-z0-9]+_[a-z0-9]+)$/i.test(name);
+}
+
+async function _migrationInventory(root, rootId, entries, selection, res) {
+    var requested = new Map();
+    ['dirs', 'files'].forEach(function (kind) {
+        if (!selection || !Array.isArray(selection[kind])) throw new Error('Invalid migration inventory');
+        selection[kind].forEach(function (name) {
+            if (typeof name !== 'string' || !name || requested.has(name)) throw new Error('Invalid migration entry');
+            requested.set(name, kind);
+        });
+    });
+    var selected = entries.filter(function (entry) {
+        var kind = requested.get(entry.name);
+        if (!kind) {
+            if (selection.complete && !(selection.root && _migrationReserved(entry.name))) throw new Error('Unexpected migration entry');
+            return false;
+        }
+        if (!(kind === 'dirs' ? entry.isDirectory() : entry.isFile())) throw new Error('Migration entry type changed');
+        return true;
+    });
+    if (selected.length !== requested.size) throw new Error('Migration entry missing');
+
+    function frame(dir, rel, items) {
+        var names = new Set();
+        items.forEach(function (entry) {
+            var key = entry.name.toLowerCase();
+            if (names.has(key) || /[. ]$/.test(key)) throw new Error('Ambiguous migration entry');
+            names.add(key);
+        });
+        items.sort(function (a, b) { return a.name < b.name ? -1 : a.name > b.name ? 1 : 0; });
+        return { dir: dir, rel: rel, items: items, index: 0 };
+    }
+    var hash = crypto.createHash('sha256');
+    var content = selection.verify ? crypto.createHash('sha256') : null;
+    var indexes = content && selection.splitIndexes ? [] : null;
+    var fileCount = 0, peerFound = false;
+    var members = new Map();
+    var stack = [frame(root, '', selected)];
+    var started = Date.now(), processed = 0;
+    while (stack.length) {
+        var top = stack[stack.length - 1];
+        if (top.index >= top.items.length) { stack.pop(); continue; }
+        var item = top.items[top.index++];
+        var absolute = path.join(top.dir, item.name);
+        var rel = top.rel + item.name;
+        if ((!top.rel && !safePath(absolute)) || _isSensitivePath(absolute)) throw new Error('Invalid migration path');
+        var stat = fs.lstatSync(absolute, { bigint: true });
+        var dir = item.isDirectory();
+        if (stat.isSymbolicLink() || !(dir ? stat.isDirectory() : item.isFile() && stat.isFile())) {
+            throw new Error('Unsupported migration entry');
+        }
+        if (!stat.ino || stat.dev == null || (!dir && (stat.size == null || stat.mtimeNs == null))) {
+            throw new Error('Migration entry identity unavailable');
+        }
+        var record = [rel, dir ? 'dir' : 'file', String(stat.dev), String(stat.ino)];
+        var id = record[2] + ':' + record[3];
+        if (!top.rel) members.set(item.name, id);
+        if (dir && selection.peer === id) peerFound = true;
+        // 运行日志不计入源数据。副本的日志仍参与移动前后的文件身份核对。
+        var logFile = !dir && /^temp\/(?:bridge\/bridge|logs\/panel)\.log$/i.test(rel);
+        if (selection.live && logFile) continue;
+        if (!dir) fileCount++;
+        if (!dir) record.push(String(stat.size), String(stat.mtimeNs));
+        hash.update(JSON.stringify(record) + '\n');
+        // 整体摘要固定每个索引的位置，索引内容另行核对改写前后的摘要。
+        var verifyFile = content && !(indexes && logFile);
+        var indexFile = indexes && !dir && /^assets\/[^/]+\/[^/]*\.json$/i.test(rel) && !/\.corrupt\.bak/i.test(item.name);
+        if (verifyFile) content.update(JSON.stringify([rel, dir ? null : indexFile ? 'index' : String(stat.size)]) + '\n');
+        if (dir) {
+            stack.push(frame(absolute, rel + '/', fs.readdirSync(absolute, { withFileTypes: true })));
+        } else if (verifyFile) {
+            var digest = indexFile ? crypto.createHash('sha256') : content;
+            for await (var block of fs.createReadStream(absolute)) {
+                if (res.destroyed) throw new Error('Migration inventory cancelled');
+                digest.update(block);
+            }
+            if (indexFile) indexes.push([rel.toLowerCase(), digest.digest('hex')]);
+        } else {
+            // Windows 的 access 检查无法确认当前进程能打开文件读取。
+            fs.closeSync(fs.openSync(absolute, 'r'));
+        }
+        if (++processed >= FS_SYNC_YIELD_EVERY || Date.now() - started >= FS_SYNC_SLICE_MS) {
+            await new Promise(_yieldEventLoop);
+            if (res.destroyed) throw new Error('Migration inventory cancelled');
+            processed = 0;
+            started = Date.now();
+        }
+    }
+    var tree = hash.digest('hex');
+    var inventory = crypto.createHash('sha256').update(JSON.stringify([rootId, tree])).digest('hex');
+    return { inventory: inventory, tree: tree, content: content && content.digest('hex'), members: members,
+        indexes: indexes, fileCount: fileCount, peerFound: peerFound };
+}
+
+// 切换只在一个数据根内移动已核对的一级条目。目标原件保留在同卷备份目录。
+async function _swapDataDir(requested, plan, res) {
+    function validate(p) {
+        if (!safePath(p) || !safeForDelete(p) || !minDepthOk(p, 2) || _isSensitivePath(p)) throw new Error('Invalid migration path');
+    }
+    function identity(p) {
+        var st = fs.lstatSync(p, { bigint: true });
+        if (!st.ino || st.dev == null || st.isSymbolicLink() || !(st.isFile() || st.isDirectory())) throw new Error('Invalid migration item');
+        return String(st.dev) + ':' + String(st.ino);
+    }
+    function vacant(p) {
+        try { fs.lstatSync(p); } catch (e) { if (e.code === 'ENOENT') return; throw e; }
+        throw new Error('Migration target occupied');
+    }
+    var moved = [];
+    var undo = !!(plan && plan.undo);
+    var uncertainMove = false;
+    var blockedEntry;
+    var root, stage, backup, backupId, stageId;
+    var createdDir;
+    function checkRoots() {
+        if (identity(root) !== plan.rootId || identity(stage) !== stageId || (backupId && identity(backup) !== backupId)) {
+            throw new Error('Migration root changed');
+        }
+    }
+    function checkMembers(dir, expected) {
+        var entries = fs.readdirSync(dir, { withFileTypes: true }).filter(function (e) {
+            return dir !== root || !_migrationReserved(e.name);
+        });
+        if (entries.length !== expected.size || entries.some(function (e) {
+            return expected.get(e.name) !== identity(path.join(dir, e.name));
+        })) throw new Error('Migration inventory changed');
+    }
+    function move(from, to, id, record) {
+        checkRoots();
+        validate(from);
+        validate(to);
+        if (identity(from) !== id) throw new Error('Migration entry changed');
+        vacant(to);
+        try {
+            fs.renameSync(from, to);
+        } catch (err) {
+            if (record && !undo && path.dirname(from) === root && ['EPERM', 'EBUSY', 'EACCES'].includes(err.code)) {
+                blockedEntry = path.basename(from);
+            }
+            // 网络盘可能在移动成功后丢失回执。只有能确认身份时才能反向移动。
+            if (record) {
+                try {
+                    if (!fs.existsSync(from) && identity(to) === id) moved.push({ src: from, dst: to, id: id });
+                    else if (identity(from) !== id) uncertainMove = true;
+                } catch (_) { uncertainMove = true; }
+            }
+            throw err;
+        }
+        if (record) moved.push({ src: from, dst: to, id: id });
+    }
+    async function inspect(dir, expected, originalRootId) {
+        var selection = { dirs: expected.dirs, files: expected.files, complete: true, root: dir === root };
+        var current = await _migrationInventory(dir, originalRootId, fs.readdirSync(dir, { withFileTypes: true }), selection, res);
+        if (current.inventory !== expected.inventory) throw new Error('Migration inventory changed');
+        return current.members;
+    }
+    // 移动目录不会改变其标识。前后均校验子树，按原清单使用移动前的根标识。
+    async function verifyLayout(published) {
+        checkRoots();
+        var previous = published ? backup : root;
+        var incoming = published ? root : stage;
+        var sets = await Promise.all([
+            published && !hasOld ? new Map() : inspect(previous, plan.previous, plan.rootId),
+            inspect(incoming, plan.incoming, plan.stageId)
+        ]);
+        if (res.destroyed) throw new Error('Migration cancelled');
+        checkRoots();
+        if (!published || hasOld) checkMembers(previous, sets[0]);
+        checkMembers(incoming, sets[1]);
+        return sets;
+    }
+    function transfer(from, to, members) {
+        members.forEach(function (id, name) {
+            if (_migrationReserved(name) || path.basename(name) !== name) throw new Error('Reserved migration name');
+            var src = path.join(from, name), dst = path.join(to, name);
+            move(src, dst, id, true);
+        });
+    }
+    try {
+        validate(requested);
+        if (!plan || !/^[a-z0-9]+_[a-z0-9]+$/.test(plan.nonce) || path.basename(requested).toLowerCase() !== 'as_extp') {
+            throw new Error('Invalid migration request');
+        }
+        root = resolveRealSafe(requested, true);
+        validate(root);
+        if (!_isSafeDataDir(root) || identity(root) !== plan.rootId) throw new Error('Migration root changed');
+        stage = path.join(root, '.asextp-stage-' + plan.nonce);
+        backup = path.join(root, '.asextp-backup-' + plan.nonce);
+        validate(stage);
+        validate(backup);
+        var hasOld = plan.previous.dirs.length + plan.previous.files.length > 0;
+        if (undo) {
+            if (hasOld) backupId = identity(backup);
+            vacant(stage);
+            fs.mkdirSync(stage);
+            stageId = identity(stage);
+            createdDir = stage;
+        } else {
+            stageId = plan.stageId;
+        }
+        var sets = await verifyLayout(undo);
+        if (undo) {
+            transfer(root, stage, sets[1]);
+            transfer(backup, root, sets[0]);
+        } else {
+            if (hasOld) {
+                fs.mkdirSync(backup);
+                backupId = identity(backup);
+                createdDir = backup;
+            }
+            transfer(root, backup, sets[0]);
+            transfer(stage, root, sets[1]);
+        }
+        await verifyLayout(!undo);
+        if (!undo) fs.rmdirSync(stage);
+        return { ok: true };
+    } catch (err) {
+        var restored = !uncertainMove;
+        while (moved.length) {
+            var item = moved.pop();
+            try { move(item.dst, item.src, item.id); } catch (_) { restored = false; }
+        }
+        // 仅回收本次新建且身份未变的空目录。非空时 rmdirSync 拒绝删除。
+        if (createdDir) {
+            try {
+                checkRoots();
+                fs.rmdirSync(createdDir);
+            } catch (_) { blockedEntry = null; }
+        }
+        var failure = { ok: false, restored: restored && !undo, error: err.message };
+        if (failure.restored && blockedEntry) {
+            failure.blockedEntry = blockedEntry;
+            failure.errno = err.code;
+        }
+        return failure;
+    }
+}
+
+function _sameFsItem(a, b) {
+    return !!(a && b && a.ino && a.dev === b.dev && a.ino === b.ino);
+}
+
+// 数据根允许由联接映射到实际目录，根内的路径必须逐段对应。
+function _sameDataPath(p, real) {
+    var requested = path.resolve(p).toLowerCase();
+    var resolved = path.resolve(real).toLowerCase();
+    if (requested === resolved) return true;
+    if (typeof _dataDir !== 'string' || !_dataDir || !safeForDelete(real)) return false;
+    var root = path.resolve(_dataDir);
+    var relative = path.relative(root, path.resolve(p));
+    if (!relative || path.isAbsolute(relative) || /^\.\.(?:[\\/]|$)/.test(relative)) return false;
+    try {
+        var physical = _realpathLong(root);
+        return safePath(physical) && safeForDelete(physical) &&
+            path.resolve(physical, relative).toLowerCase() === resolved;
+    } catch (_) { return false; }
+}
+
+function _publishedVersion(p, staged) {
+    try { return _fileVersion(p, staged); } catch (_) { return null; }
+}
+
+function _fileVersion(p, staged) {
+    var st = fs.lstatSync(p, { bigint: true });
+    if (staged && (!_sameFsItem(staged, st) || staged.mtimeNs !== st.mtimeNs || staged.size !== st.size)) return null;
+    if (!st.isFile() || !st.ino || st.dev == null || st.birthtimeNs == null ||
+        st.mtimeNs == null || st.ctimeNs == null) throw new Error('File version unavailable');
+    return [st.dev, st.ino, st.birthtimeNs, st.size, st.mtimeNs, st.ctimeNs].join(':');
+}
+
+// 同目录对齐以已登记的主工程为锚点。文件只允许排他发布，目录不合并。
+function _alignProjectEntry(params, src, dst) {
+    var guard = params.align;
+    var caseOnly = path.resolve(params.src) !== path.resolve(params.dst) &&
+        path.resolve(params.src).toLowerCase() === path.resolve(params.dst).toLowerCase();
+    if (!_dataDir || !guard || params.strict !== true || !/^[^\\/:]+\.aep$/i.test(guard.project) ||
+        !safeForDelete(params.dst) || !minDepthOk(params.dst, 2) || _isSensitivePath(src) || _isSensitivePath(dst) ||
+        !_sameDataPath(params.src, src) || !_sameDataPath(params.dst, dst) ||
+        fs.lstatSync(params.src).isSymbolicLink() || (!caseOnly && fs.existsSync(params.dst))) return false;
+    var root = path.resolve(_dataDir, 'assets', 'project-assets');
+    var manifest = path.join(root, 'index.json');
+    var directory = params.alignDirectory === true;
+    var parent = directory ? params.src : path.dirname(params.src);
+    var main = path.join(parent, guard.project);
+    if (path.dirname(path.resolve(parent)).toLowerCase() !== root.toLowerCase() ||
+        !safePath(main) || _isSensitivePath(main) || !_sameDataPath(main, _realpathLong(main)) ||
+        !_sameDataPath(manifest, _realpathLong(manifest)) || _fileVersion(manifest) !== guard.manifestVersion ||
+        _fileVersion(main) !== guard.expectedVersion || (!caseOnly && fs.existsSync(dst))) return false;
+    if (caseOnly && fs.existsSync(params.dst)) {
+        if (!directory && (path.resolve(main).toLowerCase() !== path.resolve(params.src).toLowerCase() ||
+            !/\.aep$/i.test(params.dst))) return false;
+        // 同一目录中的两个独立文件或硬链接不能当作一次大小写调整。
+        var entries = fs.readdirSync(path.dirname(src));
+        var leaf = path.basename(params.dst).toLowerCase();
+        if (entries.filter(function (name) { return name.toLowerCase() === leaf; }).length !== 1 ||
+            !_sameFsItem(fs.lstatSync(src, { bigint: true }), fs.lstatSync(params.dst, { bigint: true }))) return false;
+        fs.renameSync(src, path.join(path.dirname(src), path.basename(params.dst)));
+    } else if (directory) {
+        if (!fs.lstatSync(src).isDirectory()) return false;
+        fs.renameSync(src, dst);
+    } else {
+        if (path.resolve(main).toLowerCase() !== path.resolve(params.src).toLowerCase() || !/\.aep$/i.test(dst)) return false;
+        var st = fs.lstatSync(src, { bigint: true });
+        fs.linkSync(src, dst);
+        if (!_sameFsItem(st, fs.lstatSync(dst, { bigint: true })) ||
+            !_sameFsItem(st, fs.lstatSync(src, { bigint: true }))) return false;
+        fs.unlinkSync(src);
+    }
+    return true;
+}
+
+function _checkedDataFile(p, version) {
+    if (typeof version !== 'string' || !version || !safePath(p) || !safeForDelete(p) ||
+        !minDepthOk(p, 2) || _isSensitivePath(p)) return null;
+    var real = resolveRealSafe(p, true);
+    if (!real || !minDepthOk(real, 2) || _isSensitivePath(real) || !_sameDataPath(p, real) ||
+        !fs.lstatSync(p).isFile() || _fileVersion(real) !== version) return null;
+    return real;
+}
+
+// 导出工程可精简或改写素材引用。回切后在同一请求内复核导出目录、成品和临时件。
+function _removeExportCopy(params, res) {
+    var target = params.exportTarget, temp = params.exportSource;
+    if (!_dataDir || !target || !temp || params.strict !== true || params.recycle || res.destroyed ||
+        params.expectedVersion === target.version || !safePath(temp) || !safePath(target.path)) return false;
+    var library = path.resolve(_dataDir, 'assets', 'project-assets').toLowerCase() + path.sep;
+    if (path.dirname(path.resolve(temp)).toLowerCase() !== path.resolve(_dataDir, 'temp').toLowerCase() ||
+        !/^_export_(?:whole_)?\d{13}_[a-z0-9]+\.aep$/.test(path.basename(temp)) ||
+        !path.resolve(target.path).toLowerCase().startsWith(library) || !/\.aep$/i.test(target.path)) return false;
+    var dest = _checkedDataFile(target.path, target.version);
+    if (!dest || !(fs.lstatSync(dest).size > 0)) return false;
+    var source = _checkedDataFile(temp, params.expectedVersion);
+    if (!source || source.toLowerCase() === dest.toLowerCase()) return false;
+    fs.unlinkSync(source);
+    return true;
+}
+
+// 逐段核对原件、副本和索引，仅删除请求会传入提交操作。
+async function _verifyCopiedSource(params, res, onVerified) {
+    var copy = params.copiedTo, root = _dataDir;
+    if (!root || !copy || params.strict !== true || params.recycle) return false;
+    var library = path.resolve(root, 'assets', 'project-assets').toLowerCase() + path.sep;
+    if (path.resolve(copy.manifest).toLowerCase() !== library + 'index.json' ||
+        !path.resolve(params.moveSource).toLowerCase().startsWith(library) ||
+        !path.resolve(copy.path).toLowerCase().startsWith(library)) return false;
+    var source = _checkedDataFile(params.moveSource, params.expectedVersion);
+    var dest = _checkedDataFile(copy.path, copy.version);
+    var manifest = _checkedDataFile(copy.manifest, copy.manifestVersion);
+    if (!source || !dest || !manifest || params.expectedVersion === copy.version ||
+        new Set([source, dest, manifest].map(function (p) { return path.resolve(p).toLowerCase(); })).size !== 3) return false;
+    var size = fs.lstatSync(source).size;
+    if (!Number.isSafeInteger(size) || size !== fs.lstatSync(dest).size) return false;
+    var a, b;
+    try {
+        a = await fs.promises.open(source, 'r');
+        b = await fs.promises.open(dest, 'r');
+        var block = Math.min(1024 * 1024, size);
+        var left = Buffer.allocUnsafe(block), right = Buffer.allocUnsafe(block);
+        for (var offset = 0; offset < size; offset += block) {
+            if (res.destroyed) return false;
+            var length = Math.min(size - offset, block);
+            var pair = await Promise.all([a.read(left, 0, length, offset), b.read(right, 0, length, offset)]);
+            if (pair[0].bytesRead !== length || pair[1].bytesRead !== length ||
+                !left.subarray(0, length).equals(right.subarray(0, length))) return false;
+        }
+    } finally {
+        await Promise.all([a && a.close(), b && b.close()]);
+    }
+    if (res.destroyed || _dataDir !== root || _checkedDataFile(copy.manifest, copy.manifestVersion) !== manifest ||
+        _checkedDataFile(copy.path, copy.version) !== dest || _checkedDataFile(params.moveSource, params.expectedVersion) !== source) return false;
+    if (onVerified) onVerified(source);
+    return true;
+}
+
+// 保持探测句柄打开，核对文件标识与内容。清理不跨请求，且只尝试移除本次创建的空目录。
+function _runWriteProbe(p, token, peer) {
+    var dir = path.dirname(p);
+    var name = path.basename(p);
+    if (!/^[a-z0-9]+_[a-z0-9]+$/.test(token) || token.length > 80 ||
+        !/^_(?:probe_write|rw_test|migrate_identity_probe)_/.test(name) ||
+        !name.endsWith('_' + token + '.tmp') || path.basename(dir).toLowerCase() !== 'temp' ||
+        !minDepthOk(dir, 2) || !safeForDelete(dir)) throw new Error('Invalid probe path');
+    if (peer && (!safePath(peer) || !safeForDelete(peer) || !minDepthOk(peer, 2) || _isSensitivePath(peer)
+        || path.basename(peer) !== name)) throw new Error('Invalid probe peer');
+    var createdDir, fd, same = false;
+    var options = { bigint: true };
+    try {
+        if (!fs.existsSync(dir)) {
+            fs.mkdirSync(path.dirname(dir), { recursive: true });
+            try {
+                fs.mkdirSync(dir);
+                createdDir = fs.lstatSync(dir, options);
+            } catch (err) { if (err.code !== 'EEXIST') throw err; }
+        }
+        fd = fs.openSync(p, 'wx');
+        fs.writeFileSync(fd, token, 'utf8');
+        var original = fs.fstatSync(fd, options);
+        if (peer) {
+            try {
+                var resolved = resolveRealSafe(peer, false);
+                same = !!(resolved && !_isSensitivePath(resolved) && safeForDelete(resolved)
+                    && _sameFsItem(original, fs.lstatSync(resolved, options)));
+            } catch (_) {}
+        }
+        var current = fs.lstatSync(p, options);
+        if (!_sameFsItem(original, current) || !current.isFile() || Number(current.size) !== token.length ||
+            fs.readFileSync(p, 'utf8') !== token || !_sameFsItem(original, fs.lstatSync(p, options))) {
+            throw new Error('Probe file changed');
+        }
+        fs.unlinkSync(p);
+        return same;
+    } finally {
+        if (fd !== undefined) fs.closeSync(fd);
+        if (createdDir && createdDir.isDirectory()) {
+            try {
+                if (_sameFsItem(createdDir, fs.lstatSync(dir, options))) fs.rmdirSync(dir);
+            } catch (_) {}
+        }
+    }
+}
+
 function handleFs(req, res, method) {
     if (req.method === 'OPTIONS') {
         res.writeHead(204, CORS_HEADERS);
@@ -1377,10 +1826,12 @@ function handleFs(req, res, method) {
     // 通道异常（statSync/readFileSync/writeFileSync 等抛错）按操作归码：读/写/删三类各成一码，
     // 其余归 SERVER_ERROR；分支内的失败体自带更具体的码（如 INVALID_PATH）。
     var failCode = /^(delete|rmdir|remove-dir-recursive)$/.test(method) ? 'DELETE_FAILED'
-        : /^(write|write-llm|write-base64|mkdir|rename|copy-file|copy-dir)$/.test(method) ? 'WRITE_FAILED'
+        : /^(write|write-llm|write-base64|mkdir|rename|copy-file|copy-dir|swap-data-dir)$/.test(method) ? 'WRITE_FAILED'
             : /^(read|list|list-sizes|exists|is-file|realpath|is-link)$/.test(method) ? 'READ_FAILED'
                 : 'SERVER_ERROR';
-    readBody(req, function (body) {
+    // JSON 快照中引号与反斜线会再次转义，读取上限按解包后的 UTF-8 字节核对。
+    var snapshotLimit = method === 'write' ? MAX_READ_TEXT_SIZE * 2 + 65536 : undefined;
+    readBody(req, function (body, bytes) {
         var params;
         try { params = JSON.parse(body); } catch (e) {
             jsonReply(res, 400, { ok: false, error: 'Invalid JSON' });
@@ -1437,18 +1888,64 @@ function handleFs(req, res, method) {
                         });
                         break;
                     }
-                    jsonReply(res, 200, { ok: true, data: _decodeTextMaybeGbk(fs.readFileSync(rpRead)) });
+                    var version;
+                    if (params.fileVersion === true) {
+                        if (!safeForDelete(params.path) || !minDepthOk(params.path, 2) || !minDepthOk(rpRead, 2) ||
+                            _isSensitivePath(params.path) || !_sameDataPath(params.path, rpRead)) {
+                            jsonReply(res, 403, { ok: false, error: 'Invalid versioned read target' }); return;
+                        }
+                        version = _fileVersion(rpRead);
+                    }
+                    var readText = _decodeTextMaybeGbk(fs.readFileSync(rpRead));
+                    if (version !== undefined && version !== _fileVersion(rpRead)) {
+                        jsonReply(res, 409, { ok: false, error: 'Target changed during read' }); return;
+                    }
+                    jsonReply(res, 200, { ok: true, data: readText, fileVersion: version });
                     break;
 
                 case 'write':
                     if (!safePath(params.path)) { jsonReply(res, 400, { ok: false, error: 'Invalid path' }); return; }
                     if (!safeForDelete(params.path)) { jsonReply(res, 403, { ok: false, error: 'Path not in safe namespace for write' }); return; }
                     if (_isSensitivePath(params.path)) { jsonReply(res, 403, { ok: false, error: 'sensitive path denied for write' }); return; }
-                    if (typeof params.content !== 'string') { jsonReply(res, 400, { ok: false, error: 'Missing content' }); return; }
+                    var exclusive = typeof params.exclusiveContent === 'string';
+                    var checked = params.checkedContent !== undefined || params.expectedVersion !== undefined;
+                    var snapshotText = exclusive ? params.exclusiveContent : params.checkedContent;
+                    if (typeof snapshotText === 'string' ? Buffer.byteLength(snapshotText, 'utf8') > MAX_READ_TEXT_SIZE : bytes > MAX_READBODY_SIZE) {
+                        jsonReply(res, 413, { ok: false, error: 'Write exceeds text limit' }); return;
+                    }
+                    if (checked && (exclusive || params.probe || params.content !== undefined ||
+                        typeof params.checkedContent !== 'string' || typeof params.expectedVersion !== 'string' || !params.expectedVersion)) {
+                        jsonReply(res, 400, { ok: false, error: 'Invalid conditional write' }); return;
+                    }
+                    if (!exclusive && !checked && (params.probe || typeof params.content !== 'string')) { jsonReply(res, 400, { ok: false, error: 'Missing content' }); return; }
                     var rpWrite = resolveRealSafe(params.path, true);
                     if (!rpWrite) { jsonReply(res, 403, { ok: false, error: 'Path resolved to unsafe location (symlink escape)' }); return; }
                     if (_isSensitivePath(rpWrite)) { jsonReply(res, 403, { ok: false, error: 'sensitive path denied for write' }); return; }
+                    if ((checked || params.atomic === true) && (!minDepthOk(params.path, 2) || !minDepthOk(rpWrite, 2) ||
+                        (fs.existsSync(params.path) && fs.lstatSync(params.path).isSymbolicLink()))) {
+                        jsonReply(res, 403, { ok: false, error: 'Invalid atomic write target' }); return;
+                    }
+                    if (checked && (!_sameDataPath(params.path, rpWrite) ||
+                        !fs.existsSync(rpWrite) || _fileVersion(rpWrite) !== params.expectedVersion)) {
+                        jsonReply(res, 409, { ok: false, error: 'Target changed before write' }); return;
+                    }
                     var wdir = path.dirname(rpWrite);
+                    var published;
+                    if (exclusive) {
+                        if (!minDepthOk(params.path, 2) || !minDepthOk(rpWrite, 2)) {
+                            jsonReply(res, 403, { ok: false, error: 'Path too shallow' }); return;
+                        }
+                        var peerMatch = false;
+                        if (params.probe === true) {
+                            peerMatch = _runWriteProbe(rpWrite, params.exclusiveContent, params.peer);
+                        } else {
+                            if (!fs.existsSync(wdir)) fs.mkdirSync(wdir, { recursive: true });
+                            if (fs.existsSync(rpWrite)) { jsonReply(res, 409, { ok: false, error: 'File exists' }); return; }
+                            published = _atomicWriteFileSync(rpWrite, params.exclusiveContent, 'utf8', true, true, undefined, params.fileVersion === true);
+                        }
+                        jsonReply(res, 200, { ok: true, exclusive: true, peerMatch: peerMatch, fileVersion: published });
+                        break;
+                    }
                     if (!fs.existsSync(wdir)) fs.mkdirSync(wdir, { recursive: true });
                     // 非 UTF-8 文本目标拒绝按 UTF-8 覆盖（与 write-llm 同口径）
                     if (fs.existsSync(rpWrite)) {
@@ -1466,8 +1963,9 @@ function handleFs(req, res, method) {
                             return;
                         }
                     }
-                    _atomicWriteFileSync(rpWrite, params.content, 'utf8');
-                    jsonReply(res, 200, { ok: true });
+                    published = _atomicWriteFileSync(rpWrite, checked ? params.checkedContent : params.content, 'utf8',
+                        checked || params.atomic === true, false, params.expectedVersion, checked && params.fileVersion === true);
+                    jsonReply(res, 200, checked ? { ok: true, checked: true, fileVersion: published } : { ok: true });
                     break;
 
                 // LLM 专用写端点（配合面板强制确认）：可写任意非系统绝对路径（如工程/导出目录的 .srt），
@@ -1562,9 +2060,8 @@ function handleFs(req, res, method) {
                     var files = [], dirs = [];
                     for (var i = 0; i < entries.length; i++) {
                         var e = entries[i];
-                        // 原子写/转码/抽帧的 *.part 残留不进清单（见 _isTempPartName）。
-                        // 目录不受影响（只过滤文件）；正常文件与既有空目录/notFound 语义均不变。
-                        if (e.isFile()) { if (!_isTempPartName(e.name)) files.push(e.name); }
+                        // 迁移清单与磁盘条目一一对应，普通列表隐藏临时文件。
+                        if (e.isFile()) { if (params.migration === true || !_isTempPartName(e.name)) files.push(e.name); }
                         else if (e.isDirectory()) dirs.push(e.name);
                     }
                     jsonReply(res, 200, { ok: true, files: files, dirs: dirs });
@@ -1581,32 +2078,67 @@ function handleFs(req, res, method) {
                     if (!rpSizes) { jsonReply(res, 403, { ok: false, error: 'Path resolved to unsafe location (symlink escape)' }); return; }
                     if (_scriptsReadRealpathBlocked(params.path, rpSizes)) { jsonReply(res, 403, { ok: false, error: 'Path resolved outside safe namespaces (symlink escape)' }); return; }
                     if (_isSensitivePath(rpSizes)) { jsonReply(res, 403, { ok: false, error: 'sensitive path denied' }); return; }
+                    var withVersion = params.fileVersion === true;
+                    if (withVersion && (!safeForDelete(params.path) || !minDepthOk(params.path, 2) ||
+                        _isSensitivePath(params.path) || !_sameDataPath(params.path, rpSizes))) {
+                        jsonReply(res, 403, { ok: false, error: 'Invalid file version directory' }); return;
+                    }
                     try {
-                        jsonReply(res, 200, { ok: true, files: listFilesWithSizeSync(rpSizes) });
+                        jsonReply(res, 200, { ok: true, files: listFilesWithSizeSync(rpSizes, withVersion) });
                     } catch (e) {
                         jsonReply(res, 500, { ok: false, code: 'READ_FAILED', error: 'list-sizes failed: ' + (e && e.message || e) });
                     }
                     break;
 
                 case 'delete':
+                    if (params.exportSource !== undefined || params.exportTarget !== undefined) {
+                        var verifiedExport = _removeExportCopy(params, res);
+                        jsonReply(res, verifiedExport ? 200 : 409, verifiedExport ?
+                            { ok: true, strict: true, verifiedExport: true } : { ok: false, error: 'Unverified project export' });
+                        return;
+                    }
+                    if (params.moveSource !== undefined || params.copiedTo !== undefined) {
+                        _verifyCopiedSource(params, res, fs.unlinkSync).then(function (ok) {
+                            if (!res.destroyed) jsonReply(res, ok ? 200 : 409, ok ?
+                                { ok: true, strict: true, verifiedCopy: true } : { ok: false, error: 'Unverified copy or manifest' });
+                        }, function (err) {
+                            if (!res.destroyed) jsonReply(res, 500, { ok: false, code: 'DELETE_FAILED', error: err.message });
+                        });
+                        return;
+                    }
+                    if (params.strict === true && params.strictPath !== undefined) params.path = params.strictPath;
                     if (!safePath(params.path)) { jsonReply(res, 400, { ok: false, error: 'Invalid path' }); return; }
                     if (!safeForDelete(params.path)) { jsonReply(res, 403, { ok: false, error: 'Path not in safe namespace for delete' }); return; }
                     if (!minDepthOk(params.path, 2)) { jsonReply(res, 403, { ok: false, error: 'Path too shallow for delete' }); return; }
                     var rpDel = resolveRealSafe(params.path, true);
                     if (!rpDel) { jsonReply(res, 403, { ok: false, error: 'Path resolved to unsafe location (symlink escape)' }); return; }
+                    if (params.strict === true) {
+                        var delStat = fs.lstatSync(params.path);
+                        if (delStat.isSymbolicLink() || !delStat.isFile() || _isSensitivePath(params.path) ||
+                            _isSensitivePath(rpDel) || !minDepthOk(rpDel, 2) ||
+                            !_sameDataPath(params.path, rpDel)) {
+                            jsonReply(res, 403, { ok: false, error: 'Strict delete requires a regular file at the requested path' }); return;
+                        }
+                        if ((params.expectedVersion !== undefined && _fileVersion(rpDel) !== params.expectedVersion) ||
+                            (params.olderThan !== undefined && !(Number.isFinite(params.olderThan) && delStat.mtimeMs > 0 && delStat.mtimeMs <= params.olderThan)) ||
+                            (params.expectedSize !== undefined && delStat.size !== params.expectedSize) ||
+                            (params.expectedMtime !== undefined && delStat.mtimeMs !== params.expectedMtime)) {
+                            jsonReply(res, 409, { ok: false, error: 'File changed since cleanup scan' }); return;
+                        }
+                    }
                     // params.recycle=true → 走与
                     // remove-dir-recursive 同一个 Shell COM 回收站通道（Shell 的 MoveHere 对文件
                     // 同样有效，Test-Path 轮询对文件同样成立）。回收站失败**不**自作 fallback：
                     // 回 { ok:false, needRecycle:false } 由调用方决定退回永久删除还是放弃。
                     if (params.recycle === true) {
                         _moveDirToRecycleBin(rpDel, function (rr) {
-                            if (rr && rr.ok) jsonReply(res, 200, { ok: true, method: 'recyclebin' });
+                            if (rr && rr.ok) jsonReply(res, 200, { ok: true, method: 'recyclebin', strict: params.strict === true });
                             else jsonReply(res, 200, { ok: false, needRecycle: false, method: 'permanent', reason: (rr && rr.error) || 'recycle failed' });
                         });
                         break;
                     }
                     fs.unlinkSync(rpDel);
-                    jsonReply(res, 200, { ok: true });
+                    jsonReply(res, 200, params.strict === true ? { ok: true, strict: true } : { ok: true });
                     break;
 
                 case 'exists':
@@ -1616,7 +2148,13 @@ function handleFs(req, res, method) {
                     // scripts 命名空间读的 junction 逃逸复核（realpath 须在白名单内）
                     if (_scriptsReadRealpathBlocked(params.path, rpExist)) { jsonReply(res, 403, { ok: false, error: 'Path resolved outside safe namespaces (symlink escape)' }); return; }
                     if (_isSensitivePath(rpExist)) { jsonReply(res, 403, { ok: false, error: 'sensitive path denied' }); return; }
-                    jsonReply(res, 200, { ok: true, exists: fs.existsSync(rpExist) });
+                    try {
+                        fs.statSync(rpExist);
+                        jsonReply(res, 200, { ok: true, exists: true });
+                    } catch (statErr) {
+                        if (statErr.code === 'ENOENT' || statErr.code === 'ENOTDIR') jsonReply(res, 200, { ok: true, exists: false });
+                        else jsonReply(res, 403, { ok: false, error: 'Cannot verify path' });
+                    }
                     break;
 
                 case 'is-file':
@@ -1637,21 +2175,69 @@ function handleFs(req, res, method) {
                     break;
 
                 case 'realpath':
-                    // 只读真实路径探测——迁移前用它判断「新旧数据根是不是
-                    // 同一个物理目录 / 物理上互相嵌套」（junction/symlink/映射盘这些字符串判定
-                    // 看不见的别名；字符串层已挡住大小写/`.`/`..` 变体）。安全语义与 'is-link'
-                    // 一致（只读）：safePath → resolveRealSafe(false，**不**放行 symlink 逃逸）
-                    // → scripts 命名空间复核 → 敏感凭据路径复核。
-                    // junction 会被归一成真实
-                    // 目录（同一目录的别名写法返回同一 realpath）；**不存在的路径仍 200**、原样
-                    // 返回（resolveRealSafe 对 realpath 失败有回退）——调用方只做字符串比较，
-                    // 不受影响；4xx 只在逃逸/被拒时出现，此时面板按「探不到」放行（fail-open）。
+                    // 迁移还要比较目录及其祖先的文件标识。映射盘和 UNC 表示的同一目录可能没有公共路径前缀。
                     if (!safePath(params.path)) { jsonReply(res, 400, { ok: false, error: 'Invalid path' }); return; }
                     var rpReal = resolveRealSafe(params.path, false);
                     if (!rpReal) { jsonReply(res, 403, { ok: false, error: 'Path resolved to unsafe location (symlink escape)' }); return; }
                     if (_scriptsReadRealpathBlocked(params.path, rpReal)) { jsonReply(res, 403, { ok: false, error: 'Path resolved outside safe namespaces (symlink escape)' }); return; }
                     if (_isSensitivePath(rpReal)) { jsonReply(res, 403, { ok: false, error: 'sensitive path denied' }); return; }
-                    jsonReply(res, 200, { ok: true, realpath: rpReal });
+                    var resolved = { ok: true, realpath: rpReal };
+                    if (params.fileVersion === true) {
+                        if (!safeForDelete(params.path) || !minDepthOk(params.path, 2) || _isSensitivePath(params.path) ||
+                            !_sameDataPath(params.path, rpReal)) {
+                            jsonReply(res, 403, { ok: false, error: 'Invalid file version target' }); return;
+                        }
+                        try { resolved.fileVersion = _fileVersion(rpReal); }
+                        catch (eVersion) {
+                            if (eVersion.code !== 'ENOENT') throw eVersion;
+                            resolved.fileVersion = null;
+                        }
+                    }
+                    if (params.verifyCopy !== undefined) {
+                        if (!resolved.fileVersion || resolved.fileVersion !== params.expectedVersion) {
+                            jsonReply(res, 409, { ok: false, error: 'Source changed' }); return;
+                        }
+                        _verifyCopiedSource({ strict: true, moveSource: params.path,
+                            expectedVersion: params.expectedVersion, copiedTo: params.verifyCopy }, res).then(function (ok) {
+                            if (res.destroyed) return;
+                            resolved.verifiedCopy = ok;
+                            jsonReply(res, ok ? 200 : 409, ok ? resolved : { ok: false, error: 'Unverified copy or manifest' });
+                        }, function (err) {
+                            if (!res.destroyed) jsonReply(res, 500, { ok: false, error: err.message });
+                        });
+                        return;
+                    }
+                    if (params.migration === true) {
+                        var rootEntries = fs.readdirSync(rpReal, { withFileTypes: true });
+                        resolved.links = rootEntries.filter(function (entry) {
+                            return !entry.isDirectory() && !entry.isFile();
+                        }).map(function (entry) { return entry.name; });
+                        var current = _realpathLong(rpReal);
+                        resolved.ancestry = [];
+                        while (current) {
+                            var stat = fs.statSync(current, { bigint: true });
+                            if (!stat.isDirectory() || !stat.ino || stat.dev == null) throw new Error('Directory identity unavailable');
+                            resolved.ancestry.push(String(stat.dev) + ':' + String(stat.ino));
+                            var parent = path.dirname(current);
+                            if (parent === current) break;
+                            current = parent;
+                        }
+                        if (Object.prototype.hasOwnProperty.call(params, 'inventory')) {
+                            _migrationInventory(rpReal, resolved.ancestry[0], rootEntries, params.inventory, res).then(function (scan) {
+                                resolved.inventory = scan.inventory;
+                                resolved.tree = scan.tree;
+                                resolved.fileCount = scan.fileCount;
+                                resolved.peerFound = scan.peerFound;
+                                resolved.content = scan.content;
+                                if (scan.indexes) resolved.indexes = scan.indexes;
+                                jsonReply(res, 200, resolved);
+                            }, function (err) {
+                                if (!res.destroyed) jsonReply(res, 500, { ok: false, code: failCode, error: err.message });
+                            });
+                            return;
+                        }
+                    }
+                    jsonReply(res, 200, resolved);
                     break;
 
                 case 'is-link':
@@ -1679,6 +2265,7 @@ function handleFs(req, res, method) {
                     break;
 
                 case 'rmdir':
+                    if (params.strict === true && params.strictPath !== undefined) params.path = params.strictPath;
                     if (!safePath(params.path)) { jsonReply(res, 400, { ok: false, error: 'Invalid path' }); return; }
                     if (!safeForDelete(params.path)) { jsonReply(res, 403, { ok: false, error: 'Path not in safe namespace for delete' }); return; }
                     if (!minDepthOk(params.path, 2)) { jsonReply(res, 403, { ok: false, error: 'Path too shallow for rmdir' }); return; }
@@ -1686,8 +2273,13 @@ function handleFs(req, res, method) {
                     if (!rpRmdir) { jsonReply(res, 403, { ok: false, error: 'Path resolved to unsafe location (symlink escape)' }); return; }
                     // 非递归删空目录
                     try {
+                        if (params.strict === true && (!fs.lstatSync(params.path).isDirectory() ||
+                            _isSensitivePath(params.path) || _isSensitivePath(rpRmdir) || !minDepthOk(rpRmdir, 2) ||
+                            !_sameDataPath(params.path, rpRmdir))) {
+                            jsonReply(res, 403, { ok: false, error: 'Strict rmdir requires a directory at the requested path' }); return;
+                        }
                         fs.rmdirSync(rpRmdir);
-                        jsonReply(res, 200, { ok: true });
+                        jsonReply(res, 200, { ok: true, strict: params.strict === true });
                     } catch (e) {
                         jsonReply(res, 400, { ok: false, error: 'Cannot remove (not empty or not exist): ' + (e.message || '') });
                     }
@@ -1706,6 +2298,9 @@ function handleFs(req, res, method) {
                     if (!safePath(params.path)) { jsonReply(res, 400, { ok: false, error: 'Invalid path' }); return; }
                     if (!safeForDelete(params.path)) { jsonReply(res, 403, { ok: false, error: 'Path not in safe namespace for delete' }); return; }
                     if (!minDepthOk(params.path, 2)) { jsonReply(res, 403, { ok: false, error: 'Path too shallow for remove-dir-recursive' }); return; }
+                    if (params.strict === true && fs.lstatSync(params.path).isSymbolicLink()) {
+                        jsonReply(res, 403, { ok: false, error: 'Migration cannot follow links' }); return;
+                    }
                     var rpRmrec = resolveRealSafe(params.path, true);
                     if (!rpRmrec) { jsonReply(res, 403, { ok: false, error: 'Path resolved to unsafe location (symlink escape)' }); return; }
 
@@ -1766,7 +2361,16 @@ function handleFs(req, res, method) {
                     _proceedRemove();
                     return;
 
+                case 'swap-data-dir':
+                    _swapDataDir(params.path, params.plan, res).then(function (result) {
+                        if (!res.destroyed) jsonReply(res, 200, result);
+                    }, function (err) {
+                        if (!res.destroyed) jsonReply(res, 200, { ok: false, error: err.message, restored: false });
+                    });
+                    return;
+
                 case 'rename':
+                    if (params.alignDst !== undefined) params.dst = params.alignDst;
                     if (!safePath(params.src)) { jsonReply(res, 400, { ok: false, error: 'Invalid src path' }); return; }
                     if (!safePath(params.dst)) { jsonReply(res, 400, { ok: false, error: 'Invalid dst path' }); return; }
                     if (!safeForDelete(params.src)) { jsonReply(res, 403, { ok: false, error: 'Src path not in safe namespace for rename' }); return; }
@@ -1784,6 +2388,12 @@ function handleFs(req, res, method) {
                     if (!rpRnSrc) { jsonReply(res, 403, { ok: false, error: 'Src path resolved to unsafe location (symlink escape)' }); return; }
                     var rpRnDst = resolveRealSafe(params.dst, true);
                     if (!rpRnDst) { jsonReply(res, 403, { ok: false, error: 'Dst path resolved to unsafe location (symlink escape)' }); return; }
+                    if (params.alignDst !== undefined || params.align !== undefined) {
+                        var aligned = _alignProjectEntry(params, rpRnSrc, rpRnDst);
+                        jsonReply(res, aligned ? 200 : 409, aligned ? { ok: true, aligned: true } :
+                            { ok: false, error: 'Project, manifest or target changed' });
+                        return;
+                    }
                     var rnDstDir = path.dirname(rpRnDst);
                     if (!fs.existsSync(rnDstDir)) fs.mkdirSync(rnDstDir, { recursive: true });
                     fs.renameSync(rpRnSrc, rpRnDst);
@@ -1791,9 +2401,15 @@ function handleFs(req, res, method) {
                     break;
 
                 case 'copy-file':
+                    if (params.strict === true && params.strictDst !== undefined) params.dst = params.strictDst;
+                    var newParent = params.strict === true && params.newParentDst !== undefined;
+                    if (newParent) params.dst = params.newParentDst;
                     if (!safePath(params.src)) { jsonReply(res, 400, { ok: false, error: 'Invalid src path' }); return; }
                     if (!safePath(params.dst)) { jsonReply(res, 400, { ok: false, error: 'Invalid dst path' }); return; }
                     if (!safeForDelete(params.dst)) { jsonReply(res, 403, { ok: false, error: 'Dst path not in safe namespace for copy' }); return; }
+                    if (params.strict === true && fs.lstatSync(params.src).isSymbolicLink()) {
+                        jsonReply(res, 403, { ok: false, error: 'Migration cannot follow links' }); return;
+                    }
                     var rpCpSrc = resolveRealSafe(params.src, false);
                     if (!rpCpSrc) { jsonReply(res, 403, { ok: false, error: 'Src path resolved to unsafe location (symlink escape)' }); return; }
                     // src 是读语义：补敏感路径检查（与 read 端点同口径），否则可把 .env/id_rsa 拷到数据目录再读出
@@ -1801,7 +2417,17 @@ function handleFs(req, res, method) {
                     var rpCpDst = resolveRealSafe(params.dst, true);
                     if (!rpCpDst) { jsonReply(res, 403, { ok: false, error: 'Dst path resolved to unsafe location (symlink escape)' }); return; }
                     var cpDstDir = path.dirname(rpCpDst);
-                    if (!fs.existsSync(cpDstDir)) fs.mkdirSync(cpDstDir, { recursive: true });
+                    if (newParent) {
+                        var cpParent = path.dirname(params.dst);
+                        var cpBase = path.dirname(cpParent);
+                        if (!safePath(cpParent) || !safeForDelete(cpParent) || !minDepthOk(cpParent, 2) ||
+                            _isSensitivePath(cpParent) || _isSensitivePath(rpCpDst) || !_sameDataPath(params.src, rpCpSrc) ||
+                            !_sameDataPath(cpBase, _realpathLong(cpBase)) || !_sameDataPath(params.dst, rpCpDst)) {
+                            jsonReply(res, 403, { ok: false, error: 'Invalid new copy directory' }); return;
+                        }
+                        fs.mkdirSync(cpDstDir);
+                    }
+                    if (!params.strict && !fs.existsSync(cpDstDir)) fs.mkdirSync(cpDstDir, { recursive: true });
                     // 单文件拷贝改异步 fs.copyFile（libuv 线程池）——
                     // copyFileSync 拷贝 HDD >1GB / 网络盘 >80MB 单文件可连续占住事件
                     // 循环 >8s，面板心跳误判断线 → 用户重试 restartBridge 杀掉拷贝中的
@@ -1812,14 +2438,19 @@ function handleFs(req, res, method) {
                             jsonReply(res, 500, { ok: false, code: 'WRITE_FAILED', error: 'copy failed: ' + (cpErr.message || String(cpErr)) });
                             return;
                         }
-                        jsonReply(res, 200, { ok: true });
-                    });
+                        if (newParent) { jsonReply(res, 200, { ok: true, strict: true, newParent: true }); return; }
+                    jsonReply(res, 200, params.strict === true ? { ok: true, strict: true } : { ok: true });
+                    }, params.strict === true);
                     return;
 
                 case 'copy-dir':
+                    if (params.strict === true && params.strictDst !== undefined) params.dst = params.strictDst;
                     if (!safePath(params.src)) { jsonReply(res, 400, { ok: false, error: 'Invalid src path' }); return; }
                     if (!safePath(params.dst)) { jsonReply(res, 400, { ok: false, error: 'Invalid dst path' }); return; }
                     if (!safeForDelete(params.dst)) { jsonReply(res, 403, { ok: false, error: 'Dst path not in safe namespace' }); return; }
+                    if (params.strict === true && fs.lstatSync(params.src).isSymbolicLink()) {
+                        jsonReply(res, 403, { ok: false, error: 'Migration cannot follow links' }); return;
+                    }
                     var rpCdSrc = resolveRealSafe(params.src, false);
                     if (!rpCdSrc) { jsonReply(res, 403, { ok: false, error: 'Src path resolved to unsafe location (symlink escape)' }); return; }
                     // src 是读语义：补敏感路径检查（与 read/list 端点同口径），敏感目录整棵拒拷
@@ -1833,8 +2464,10 @@ function handleFs(req, res, method) {
                             jsonReply(res, 500, { ok: false, code: 'WRITE_FAILED', error: cdErr.message || String(cdErr) });
                             return;
                         }
-                        jsonReply(res, 200, { ok: true, copied: cdRes.copied, failed: cdRes.failed });
-                    });
+                        var reply = { ok: true, copied: cdRes.copied, failed: cdRes.failed };
+                        if (params.strict === true) reply.strict = true;
+                        jsonReply(res, 200, reply);
+                    }, params.strict === true, res);
                     return;
 
                 default:
@@ -1843,7 +2476,7 @@ function handleFs(req, res, method) {
         } catch (e) {
             jsonReply(res, 500, { ok: false, code: failCode, error: e.message || String(e) });
         }
-    });
+    }, snapshotLimit);
 }
 
 // 批量存在性探测：收 paths[]，逐个过 exists 的安全校验链（safePath → resolveRealSafe → _isSensitivePath），
@@ -1885,7 +2518,15 @@ function handleFsExistsBatch(req, res) {
                         // 与单点 /fs/exists 安全语义保持一致（scripts 命名空间 junction 逃逸复核）
                         else if (_scriptsReadRealpathBlocked(p, rp)) { invalid.push(i); exists.push(false); }
                         else if (_isSensitivePath(rp)) { invalid.push(i); exists.push(false); }
-                        else { exists.push(fs.existsSync(rp)); }
+                        else {
+                            try {
+                                fs.statSync(rp);
+                                exists.push(true);
+                            } catch (statErr) {
+                                if (statErr.code !== 'ENOENT' && statErr.code !== 'ENOTDIR') invalid.push(i);
+                                exists.push(false);
+                            }
+                        }
                     }
                     i++;
                     ops++;
@@ -1981,24 +2622,41 @@ function handleWriteBlob(req, res) {
 // EBUSY 假失败，且失败清理可能删掉并发方仍在写的临时件。唯一名后每次调用只清
 // 自己创建的那一个；skip-existing 仍只认正式名（.part 残留不会被当成成品跳过）。
 var _copyPartSeq = 0;
-function _copyFileAtomicAsync(src, dst, cb) {
+function _copyFileAtomicAsync(src, dst, cb, strict) {
     _copyPartSeq = (_copyPartSeq + 1) % 1000000;
     var part = dst + '.' + Date.now() + '-' + _copyPartSeq + '-' +
         Math.random().toString(36).slice(2, 10) + '.part';
-    fs.copyFile(src, part, function (err) {
+    fs.copyFile(src, part, fs.constants.COPYFILE_EXCL, function (err) {
         if (err) {
-            try { fs.unlink(part, function () {}); } catch (_) {}
             cb(err);
             return;
         }
-        fs.rename(part, dst, function (err2) {
-            if (err2) {
-                try { fs.unlink(part, function () {}); } catch (_) {}
-                cb(err2);
-                return;
-            }
-            cb(null);
-        });
+        if (strict) {
+            // 硬链接能在文件完全写好后排他发布。无硬链接的卷使用独占复制，失败不提交目录。
+            var original;
+            try { original = fs.lstatSync(part, { bigint: true }); }
+            catch (statError) { cb(statError); return; }
+            var finish = function (e) {
+                try {
+                    var current = fs.lstatSync(part, { bigint: true });
+                    if (!_sameFsItem(original, current) || !current.isFile() ||
+                        current.size !== original.size || current.mtimeNs !== original.mtimeNs) {
+                        cb(e || new Error('Temporary copy changed'));
+                        return;
+                    }
+                } catch (statError) { cb(e || statError); return; }
+                fs.unlink(part, function (cleanupError) { cb(e || cleanupError || null); });
+            };
+            fs.link(part, dst, function (linkError) {
+                if (linkError && /^(ENOTSUP|EOPNOTSUPP|EPERM|ENOSYS|EINVAL)$/.test(linkError.code)) {
+                    fs.copyFile(part, dst, fs.constants.COPYFILE_EXCL, finish);
+                    return;
+                }
+                finish(linkError);
+            });
+            return;
+        }
+        fs.rename(part, dst, cb);
     });
 }
 
@@ -2010,7 +2668,7 @@ function _copyFileAtomicAsync(src, dst, cb) {
 //     面板心跳误判断线 → 重试 restartBridge 杀进程 → 半截文件；现拷贝期间事件循环
 //     全程可用，且 .part + rename 保证半截永不落在目标名上。
 // 逐文件串行（栈序不变），不做并发拷贝风暴（HDD/网络盘并发反而更慢）。
-function copyDirChunked(src, dst, callback) {
+function copyDirChunked(src, dst, callback, strict, response) {
     var result = { copied: 0, failed: 0 };
     // 任务栈：目录任务展开为条目任务（逆序入栈保持原顺序）——让出可以发生在任意
     // 条目边界，剩余条目保留在栈上，不像「在 entries 循环内 return」那样丢半截。
@@ -2020,22 +2678,28 @@ function copyDirChunked(src, dst, callback) {
         var sliceStart = Date.now();
         try {
             while (stack.length) {
+                if (strict && response && response.destroyed) return;
                 var t = stack.pop();
                 if (t.dir) {
-                    if (!fs.existsSync(t.s)) continue;
-                    if (!fs.existsSync(t.d)) fs.mkdirSync(t.d, { recursive: true });
+                    if (!fs.existsSync(t.s)) {
+                        if (strict) throw new Error('Source directory unavailable: ' + t.s);
+                        continue;
+                    }
                     var entries = fs.readdirSync(t.s, { withFileTypes: true });
+                    if (strict) fs.mkdirSync(t.d);
+                    else if (!fs.existsSync(t.d)) fs.mkdirSync(t.d, { recursive: true });
                     for (var i = entries.length - 1; i >= 0; i--) {
                         var e = entries[i];
                         var s = path.join(t.s, e.name);
                         var d = path.join(t.d, e.name);
                         if (e.isDirectory()) stack.push({ dir: true, s: s, d: d });
                         else if (e.isFile()) stack.push({ dir: false, s: s, d: d });
+                        else if (strict) throw new Error('Unsupported directory entry: ' + s);
                     }
                 } else {
                     // 目标已存在则跳过（不覆盖用户数据）。.part 是独立名字：被中断的
                     // 上一次拷贝只可能留下 .part，不会让这里把半截文件当成品跳过。
-                    if (!fs.existsSync(t.d)) {
+                    if (strict || !fs.existsSync(t.d)) {
                         (function (task) {
                             _copyFileAtomicAsync(task.s, task.d, function (err) {
                                 if (err) {
@@ -2046,7 +2710,7 @@ function copyDirChunked(src, dst, callback) {
                                     result.copied++;
                                 }
                                 _yieldEventLoop(runSlice);   // 单文件拷贝完成即让出，继续栈上剩余条目
-                            });
+                            }, strict);
                         })(t);
                         return;   // 剩余条目在拷贝完成回调里继续（runSlice 从栈上恢复）
                     }
@@ -2250,7 +2914,7 @@ function handleReadImage(req, res) {
 // 而非仅传路径。与 read-image 同款安全校验链（safePath 双校验 + symlink 逃逸 + 敏感路径拒读 + 文件上限）。
 //
 // 支持的格式与解析库：
-//   .docx       → mammoth（BSD-2-Clause，extractRawText 得纯文本）
+//   .docx       → mammoth（BSD-2-Clause，优先转换为 Markdown）
 //   .doc        → 明确拒绝：mammoth 只认 docx，旧版 .doc 二进制必然解析失败——
 //                 入口直接报「不支持，请转存 .docx」，不再进支持表假装支持后必然
 //                 "docx parse failed"
@@ -2267,7 +2931,7 @@ var MAX_PARSE_FILE_SIZE = 512 * 1024 * 1024;
 // ========== 解析结果缓存 ==========
 // 文档解析是"全量解析"（readFile 翻页/搜索每次调用都重新解析整个文件，大 PDF/xlsx 数秒），
 // 加内存缓存：parse-doc 以 路径+size+mtime 为 key（文件被改即失效）；parse-doc-bytes 以
-// 名称+base64长度+首尾片段 为 key。命中后搜索/分页在缓存文本上零成本。
+// 扩展名与内容摘要 为 key。命中后搜索/分页在缓存文本上零成本。
 // 上限：单条 >8MB 文本不缓存；累计 >256MB 或 >50 条时 FIFO 淘汰最旧。
 var PARSE_CACHE_MAX_ENTRIES = 50;
 var PARSE_CACHE_MAX_CHARS = 256 * 1024 * 1024;
@@ -2370,32 +3034,14 @@ function handleParseDoc(req, res) {
         }
 
         function parseXlsx() {
-            var XLSX;
-            try { XLSX = require('@wwek/xlsx'); }
-            catch (_) { jsonReply(res, 500, { ok: false, error: '@wwek/xlsx not installed' }); return; }
-            var wb;
-            try {
-                if (ext === '.csv') {
-                    // CSV 是纯文本，SheetJS readFile 按二进制解析易把 UTF-8 中文读成乱码；
-                    // 显式以 utf8 读内容并经 type:'string' 交给 SheetJS，保证中文正确。
-                    var csvSrc = fs.readFileSync(resolved, 'utf8');
-                    wb = XLSX.read(stripBOM(csvSrc), { type: 'string' });
-                } else {
-                    wb = XLSX.readFile(resolved);
-                }
-            }
-            catch (e) { jsonReply(res, 500, { ok: false, error: 'xlsx read failed: ' + (e && e.message) }); return; }
-            var out = [];
-            if (wb && wb.SheetNames) {
-                wb.SheetNames.forEach(function (name, i) {
-                    var ws = wb.Sheets[name];
-                    var csv = XLSX.utils.sheet_to_csv(ws);
-                    out.push((wb.SheetNames.length > 1 ? '#### Sheet: ' + name + '\n\n' : '') + csv);
-                });
-            }
-            replyParsed(ext.slice(1), out.join('\n\n'));
+            Promise.resolve().then(function () {
+                return require('./sheet-worker.js')(ext, resolved, null);
+            }).then(function (text) {
+                replyParsed(ext.slice(1), text);
+            }, function (err) {
+                jsonReply(res, 500, { ok: false, error: 'xlsx read failed: ' + err.message });
+            });
         }
-
         function parseDocx() {
             var mammoth;
             try { mammoth = require('mammoth'); }
@@ -2448,8 +3094,8 @@ function handleParseDocBytes(req, res) {
         var buf;
         try { buf = Buffer.from(data, 'base64'); } catch (_) { jsonReply(res, 400, { error: 'Invalid base64' }); return; }
 
-        // 内容通道缓存：key = 名称 + base64 长度 + 首尾片段（同内容重复拖入时免重复解析）
-        var bytesKey = 'bytes|' + fileName.toLowerCase() + '|' + data.length + '|' + data.slice(0, 32) + '|' + data.slice(-32);
+        // 内容通道缓存：key = 扩展名与完整文件字节的摘要
+        var bytesKey = 'bytes|' + ext + '|' + crypto.createHash('sha256').update(buf).digest('hex');
         var cachedEntry = parseCacheGet(bytesKey);
         if (cachedEntry !== undefined) {
             jsonReply(res, 200, _parseDocReply(ext.slice(1), cachedEntry));
@@ -2480,27 +3126,13 @@ function handleParseDocBytes(req, res) {
             });
         }
         function parseXlsxBytes() {
-            var XLSX;
-            try { XLSX = require('@wwek/xlsx'); }
-            catch (_) { jsonReply(res, 500, { ok: false, error: '@wwek/xlsx not installed' }); return; }
-            var wb;
-            try {
-                if (ext === '.csv') {
-                    wb = XLSX.read(stripBOM(buf.toString('utf8')), { type: 'string' });
-                } else {
-                    wb = XLSX.read(buf, { type: 'buffer' });
-                }
-            }
-            catch (e) { jsonReply(res, 500, { ok: false, error: 'xlsx read failed: ' + (e && e.message) }); return; }
-            var out = [];
-            if (wb && wb.SheetNames) {
-                wb.SheetNames.forEach(function (sheetName) {
-                    var ws = wb.Sheets[sheetName];
-                    var csv = XLSX.utils.sheet_to_csv(ws);
-                    out.push((wb.SheetNames.length > 1 ? '#### Sheet: ' + sheetName + '\n\n' : '') + csv);
-                });
-            }
-            replyOk(ext.slice(1), out.join('\n\n'));
+            Promise.resolve().then(function () {
+                return require('./sheet-worker.js')(ext, null, buf);
+            }).then(function (text) {
+                replyOk(ext.slice(1), text);
+            }, function (err) {
+                jsonReply(res, 500, { ok: false, error: 'xlsx read failed: ' + err.message });
+            });
         }
         function parseDocxBytes() {
             var mammoth;
@@ -4018,7 +4650,11 @@ function handleWebSocketMessage(socket, msg) {
     // ext_* 消息族（relay 路由），spawn/send/stop 等 MCP 控制消息一律拒——
     // 原「外部进程不发这些 type，天然隔离」是君子协定，/ext-ws 免 token 后
     // 必须强制（否则本机恶意进程经 /ext-ws 发 spawn 帧重开 RCE 面）
-    if (socket.__asExtWs && (typeof parsed.type !== 'string' || parsed.type.indexOf('ext_') !== 0)) {
+    if (!parsed || typeof parsed.type !== 'string' || parsed.type.charAt(0) === '_') {
+        sendFrame(socket, Buffer.from(JSON.stringify({ type: 'error', message: 'Invalid message type' })));
+        return;
+    }
+    if (socket.__asExtWs && parsed.type.indexOf('ext_') !== 0) {
         log('WS ext-path rejected non-ext message type: ' + (parsed.type || '?'));
         sendFrame(socket, Buffer.from(JSON.stringify({
             type: 'error',
@@ -4611,8 +5247,21 @@ function handleFfmpegProgress(req, res) {
 function handleSetDataDir(req, res) {
     if (req.method !== 'POST') { jsonReply(res, 405, { error: 'POST required' }); return; }
     readBody(req, function (body) {
-        var dir = '';
-        try { var parsed = JSON.parse(body); dir = parsed.dataDir || ''; } catch (e) {}
+        var parsed;
+        try { parsed = JSON.parse(body); } catch (e) {}
+        if (parsed && Object.prototype.hasOwnProperty.call(parsed, 'migrationRoot')) {
+            if (typeof parsed.migrationRoot !== 'string' || Object.prototype.hasOwnProperty.call(parsed, 'dataDir')) {
+                jsonReply(res, 400, { ok: false, error: 'Invalid migration request' });
+                return;
+            }
+            if (!_setMigrationUncRoot(parsed.migrationRoot)) {
+                jsonReply(res, 403, { ok: false, error: 'Invalid migration root' });
+                return;
+            }
+            jsonReply(res, 200, { ok: true, migrationRoot: parsed.migrationRoot });
+            return;
+        }
+        var dir = parsed && parsed.dataDir;
         if (dir && typeof dir === 'string') {
             dir = dir.replace(/\//g, '\\').replace(/\\+$/, '');
             // 数据根 UNC 白名单随同步更新：先登记候选再校验——
@@ -4626,6 +5275,7 @@ function handleSetDataDir(req, res) {
                 return;
             }
             _dataDir = dir;
+            _migrationUncRoot = '';
             _setAllowedUncRoot(_dataDir);   // 与 _dataDir 同步；盘符路径 → 清空白名单
             log('数据目录已更新: ' + _dataDir);
             // 数据根确定后做一次陈旧 .part 残留清扫（进程内每根一次；异步
@@ -4677,7 +5327,7 @@ function hostOk(req) {
 // "Origin: file://" 即过 originOk），originOk 只防浏览器侧 CSWSH/rebinding——
 // token 才是本机进程级边界。
 // 残余风险（文档化）：交接文件在 bridge 读取前存在极短窗口，同用户进程理论可竞读
-// （路径随机命名缩短暴露面）；_authToken 为 null（手动开发启动 / 测试沙盒）时不鉴权。
+// （路径随机命名缩短暴露面）。未配置令牌时拒绝敏感操作。
 var _authToken = null;
 
 function setAuthToken(t) {
@@ -4727,7 +5377,7 @@ function _pathNeedsAuth(u) {
 // 启动交接：--bridge-token-file=<path>（host.jsx 写入，读后即删）或
 // AS_EXTP_BRIDGE_TOKEN 环境变量。argv 指定但交接失败/内容为空 → fail-closed：
 // 启用随机不可知 token 拒绝所有请求（面板探测失败 → restartBridge 重新交接自愈）。
-// 两者皆无（手动开发启动）→ _authToken 保持 null（旧行为）。
+// 缺少交接和环境配置时保持拒绝。
 function _initTokenFromArgv() {
     for (var i = 0; i < process.argv.length; i++) {
         var a = process.argv[i];
@@ -4766,7 +5416,7 @@ function _initTokenFromArgv() {
     }
     try {
         // env 显式提供（含空串）即按鉴权模式处理：空/纯空白同样 fail-closed 锁死；
-        // 仅「无 argv 且无 env」的手动启动保持不鉴权（旧行为）。
+        // 未配置时记录启动提示。
         if (typeof process.env.AS_EXTP_BRIDGE_TOKEN === 'string') {
             setAuthToken(process.env.AS_EXTP_BRIDGE_TOKEN);
             if (!_authToken) {
@@ -4777,6 +5427,7 @@ function _initTokenFromArgv() {
             log('Bridge token auth enabled (env)');
         }
     } catch (_) {}
+    if (!_authToken) logErr('Bridge credentials missing. Start Bridge from the AE panel.');
 }
 
 function routeHttp(req, res) {
@@ -4803,7 +5454,7 @@ function routeHttp(req, res) {
     }
 
     // H1 修复：敏感端点 token 鉴权（/fs/*、/api/*；例外见 _pathNeedsAuth 注释）
-    if (_authToken && _pathNeedsAuth(req.url) && !authTokenOk(req)) {
+    if (_pathNeedsAuth(req.url) && !authTokenOk(req)) {
         jsonReply(res, 401, { error: 'Unauthorized: bridge token required' });
         return;
     }
@@ -4818,7 +5469,7 @@ function routeHttp(req, res) {
         // token 失配时 /health 仍 200（豁免），但 AEFS/WS 全族 401；不带此字段
         // 面板心跳无从察觉（真机故障：心跳显示在线、一切 IO 失败、
         // 断线阻断与 restartBridge 自愈链永不触发）
-        var health = { ok: true, port: PORT, version: '1.0.0', uptime: process.uptime(), authRequired: !!_authToken };
+        var health = { ok: true, port: PORT, version: '1.0.0', uptime: process.uptime(), authRequired: true };
         // EXT-MCP 诊断：外部客户端数 / 等待面板回包的 pending 数（ae-bridge.js 注册）
         if (typeof _extMcpInfoProvider === 'function') {
             try { health.extMcp = _extMcpInfoProvider() || null; } catch (_) {}
@@ -4860,7 +5511,7 @@ function routeHttp(req, res) {
 
     // 鉴权健康探测（H1 补强）：/api/* 前缀 → token 门槛自动生效。面板心跳/就绪
     // 判定用 200/401 区分「token 有效」与「token 失配（进程活但全族 401）」；
-    // 无鉴权模式（_authToken=null）恒 200。无副作用，只作回声。
+    // 仅在有效令牌通过校验后返回成功。
     if (req.url === '/api/auth-probe') {
         jsonReply(res, 200, { ok: true, auth: !!_authToken });
         return;
@@ -5006,6 +5657,26 @@ function _scheduleIdleExit() {
     _idleExitTimer = setTimeout(tryExit, IDLE_EXIT_MS);
 }
 
+// 面板使用浏览器自动 Pong，stdio 通过注册帧协商。其他 WS 通道不主动发 Ping。
+function watchExtSocket(socket, disconnect) {
+    var missed = 0;
+    var timer = setInterval(function () {
+        if (!socket.__relayPanelSock && !socket.__extHeartbeat) return;
+        if (missed >= 3) {
+            disconnect('heartbeat timeout');
+            socket.destroy();
+            return;
+        }
+        missed++;
+        socket.write(Buffer.from([0x89, 0]));
+    }, 20000);
+    timer.unref();
+    return {
+        received: function () { missed = 0; },
+        stop: function () { clearInterval(timer); }
+    };
+}
+
 server.on('upgrade', function (req, socket, head) {
     // Host 头校验 + Origin 校验：拒外部网页的 WebSocket 连接
     // （防 spawn RCE 等高危 WS 端点被网页触达；Host 为 DNS rebinding 第二道闸门）
@@ -5021,7 +5692,7 @@ server.on('upgrade', function (req, socket, head) {
     // 与 /mcp HTTP 豁免同构。
     var _isExtPath = false;
     try { _isExtPath = url.parse(req.url).pathname === '/ext-ws'; } catch (_) {}
-    if (_authToken && !_isExtPath && !authWsTokenOk(req)) {
+    if (!_isExtPath && !authWsTokenOk(req)) {
         log('WS upgrade rejected: missing/invalid bridge token');
         socket.destroy();
         return;
@@ -5034,6 +5705,20 @@ server.on('upgrade', function (req, socket, head) {
     }
 
     _clientCount++;
+    var openedAt = Date.now();
+    var heartbeat = watchExtSocket(socket, disconnect);
+    function disconnect(reason) {
+        if (socket.__asClosing) return;
+        socket.__asClosing = true;
+        heartbeat.stop();
+        _clientCount = Math.max(0, _clientCount - 1);
+        log('WebSocket client disconnected (' + _clientCount + ' active), reason=' + reason +
+            ', durationMs=' + (Date.now() - openedAt));
+        for (var j = 0; j < wsMessageHandlers.length; j++) {
+            try { wsMessageHandlers[j]({ type: '_client_disconnected' }, socket, sendFrame); } catch (_) {}
+        }
+        _scheduleIdleExit();
+    }
     if (_idleExitTimer) { clearTimeout(_idleExitTimer); _idleExitTimer = null; }
     log('WebSocket client connected (' + _clientCount + ' active)');
 
@@ -5048,6 +5733,7 @@ server.on('upgrade', function (req, socket, head) {
     );
 
     socket.on('data', function (data) {
+        if (socket.__asClosing) return;
         frameBuffer = Buffer.concat([frameBuffer, data]);
         while (true) {
             var result;
@@ -5060,6 +5746,24 @@ server.on('upgrade', function (req, socket, head) {
             }
             if (!result) break;
             frameBuffer = result.remaining;
+            heartbeat.received();
+            if (result.opcode >= 8) {
+                if (!result.fin || result.payload.length > 125 ||
+                        (result.opcode === 8 && result.payload.length === 1)) {
+                    socket.destroy();
+                    return;
+                }
+                if (result.opcode === 8) {
+                    disconnect('ws close');
+                    socket.end(Buffer.concat([Buffer.from([0x88, result.payload.length]), result.payload]));
+                    socket.destroySoon();
+                    return;
+                }
+                if (result.opcode === 9) {
+                    socket.write(Buffer.concat([Buffer.from([0x8a, result.payload.length]), result.payload]));
+                }
+                continue;
+            }
             reassembler.push(result);
             if (reassembler.bufferedBytes() > MAX_WS_FRAME) {
                 log('WebSocket fragmented message too large (' + reassembler.bufferedBytes() + ' > ' + MAX_WS_FRAME + '), destroying connection');
@@ -5081,25 +5785,21 @@ server.on('upgrade', function (req, socket, head) {
     // 发送欢迎消息
     sendFrame(socket, Buffer.from(JSON.stringify({
         type: 'connected',
+        maxFrameBytes: MAX_WS_FRAME,
         bridgeVersion: '2.0.0'
     })));
 
-    socket.on('close', function () {
-        _clientCount = Math.max(0, _clientCount - 1);
-        log('WebSocket client disconnected (' + _clientCount + ' active)');
-        // 通知所有处理器
-        for (var i = 0; i < wsMessageHandlers.length; i++) {
-            try { wsMessageHandlers[i]({ type: '_client_disconnected' }, socket, sendFrame); } catch (_) {}
-        }
-        _scheduleIdleExit();
+    socket.on('end', function () {
+        disconnect('tcp end');
+        socket.destroySoon();
     });
-
+    socket.on('close', function () { disconnect('tcp close'); });
     socket.on('error', function (err) {
-        // 连接数扣减只在 close 事件做：error 后 destroy() 必然触发 close，
-        // 此处再减一次会在多客户端场景把计数提前扣穿（仍有客户端时误判 0，30s idle 误退出）
         log('Socket error: ' + err.message);
+        disconnect(err.code || 'socket error');
         socket.destroy();
     });
+    if (head && head.length) socket.emit('data', head);
 });
 
 // 启动时开始计时（如果没有客户端连接，30s 后自动退出）

@@ -81,6 +81,10 @@
             redo: redo,
             canUndo: canUndo,
             canRedo: canRedo,
+            forEachSnapshot: function (visit) {
+                undoStack.forEach(visit);
+                redoStack.forEach(visit);
+            },
             reset: reset
         };
     }

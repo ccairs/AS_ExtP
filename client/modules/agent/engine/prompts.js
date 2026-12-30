@@ -2,7 +2,7 @@
     function buildCoreIdentity(userPersona, mode) {
         var persona = (typeof userPersona === 'string' && userPersona.trim()) ? userPersona.trim() : '';
         var roleLine = (mode === 'script')
-            ? '你是 AE 脚本助手，主责是帮用户生成、解释和修改 ExtendScript (JSX) 代码。也可以处理其他问题。用户会在 AE 中手动运行你生成的代码。'
+            ? '你是 AE 脚本助手，帮助用户生成、解释和修改 ExtendScript (JSX) 代码。'
             : (mode === 'shader')
                 ? '你是 GLSL/JS 效果生成器。用户在 After Effects 中实时运行像素级效果，你通过工具生成/修改 GLSL 片元着色器，或用 JS 编排复杂效果产出 GLSL。'
                 : (mode === 'director')
@@ -45,18 +45,11 @@
         var dh = (typeof docHint === 'string' && docHint.trim()) ? docHint.trim() : 'API 文档/queryAeApi';
         return [
             '## 记忆使用',
-            '- 执行前 memory_search 查经验；memory_create/update 只写已验证事实（实测/用户确认），不写推测',
-            '- type: lesson=踩坑经验/API实测行为, project=项目约定进展, preference=用户身份偏好与纠正；scope 按模式选避免跨模式噪音',
-            '- memory_create/update 后必须向用户展示保存内容（name/description/type/scope/要点）',
-            '- 有相关记忆用 [[name]] 链接，有不链',
-            '',
-            '### 经验沉淀',
-            '- 只有三类内容计入沉淀（与 memory 的 type 一一对应）：① project=项目经验——本工程的约定、结构与进展（如某个合成/图层/素材的固定做法、命名约定、已定的方案）；② lesson=通用经验——跨任务可复用的 API 实测行为、踩坑、工具用法；③ preference=用户偏好与纠正。不属于这三类的一律不记',
-            '- 其余不记：本次任务的操作过程与流水；只做一次的操作；只对本会话有效的临时约定；' + dh + ' 或工程/代码本身能查到的',
-            '- 评估时机：任务收尾时 / 用户纠正你的错误做法后（需求变更不算）/ 同一会话相似操作出现多次。任务完成本身不构成写入理由，不逐轮总结',
-            '- 写前要能说出这条属于哪一类、将来哪个场景会用到、它省掉什么',
-            '- 同一主题只 memory_update 补充，不重复 create',
-            '- create 前必须 memory_search 查重'
+            '- 执行前 memory_search 查经验；memory_create/update 只写已验证事实，不写推测。scope 按当前模式选',
+            '- 只记三类：project=本工程约定/结构/进展；lesson=跨任务可复用的 API 实测/踩坑/工具用法；preference=用户偏好与纠正。任务过程、一次性操作、临时约定、' + dh + ' 或工程/代码本身能查到的内容不记',
+            '- 任务收尾、纠正错误做法（需求变更不算）或同会话相似操作多次时评估；任务完成本身不构成理由，不逐轮总结。写前说明类别、未来场景和省下的工作',
+            '- 同一主题只 memory_update，不重复 create；create 前必须 memory_search 查重',
+            '- memory_create/update 后向用户展示保存内容（name/description/type/scope/要点）；有相关记忆用 [[name]] 链接，无相关不链'
         ].join('\n');
     }
 
@@ -141,9 +134,8 @@
 
     // 工具铁律（stub / tool_search）**单一来源**：Script / Agent / 导演 / 美术执行四个骨架共用同一句。
     // 四个骨架共用一句，分头维护会各自漂移。
-    var TOOL_STUB_RULE = '铁律：描述带 [stub] 标记的工具是 stub（仅 name+短描述、参数 schema 为空），'
-        + '调用前必须先 tool_search 获取完整参数 schema，按 schema 填参，绝不猜测；'
-        + '无 [stub] 标记的工具是完整定义，可直接调用（参数会直接展示，无参数工具无需填参）。';
+    var TOOL_STUB_RULE = '铁律：带 [stub] 的工具只有名称和简述，先用 tool_search 获取完整参数再调用；'
+        + '无标记的工具是完整定义，可直接调用。';
 
     // 本视图 tool_search 不可见时的替代事实句：
     // 闸口已把该视图的 stub 工具随 tool_search 联动隐藏（DEPENDENCY_HIDDEN），铁律在此视图没有
@@ -176,19 +168,13 @@
                     : (mode === 'asset')
                         ? '当前运行在团队模式的「美术执行」身份：按导演派单生成图像或视频素材，产出交给 AE 执行落地。'
                         : '当前运行在 **Agent 模式**：你通过工具直接操控 AE 的图层、合成、效果、关键帧等，无需用户手动运行代码。';
-        // 「面板三种模式」段只对面板档位的三个骨架成立：导演与美术执行是团队成员、不是面板档位，
-        // 那段（含「你当前处于其一」）对它们都是错的，故按团队身份另写一段。
-        // 段文本为**无计数的共享句**——原句「你是三条常驻 Agent 之一
-        // （导演 / AE 执行 / Shader 执行）」在 lane 增到四条后是错误事实；条数增删不该改骨架。
+        // modeLine 已说明当前模式。团队 lane 另加团队上下文句，不重复列出面板其他模式。
+        // 团队描述不固定 Agent 数量，新增 lane 不需要改骨架。
         var teamMode = (mode === 'director' || mode === 'asset');
         var modeSection = teamMode
             ? ['## 团队模式',
                 '你是团队中的常驻 Agent 之一，每条 Agent 各有独立会话与工具集。']
-            : ['## 工作模式',
-                '面板三种模式，你当前处于其一（下方标注）：',
-                '- **Script 模式**：生成脚本供用户手动运行，不直接操作 AE。',
-                '- **Agent 模式**：通过内置工具直接读取/修改 AE 项目。',
-                '- **Shader 模式**：通过工具生成/修改 GLSL/JS 效果，在 AE 中实时运行。'];
+            : [];
         // 「安全边界」「工作流程」等由工具描述与各模式 Overlay 承载，本共享段不注入。
         // 聊天区本地图片：渲染层支持 `![说明](本地路径)`（localPaths.maskImages/unmaskImages）。
         // 无提示时模型完全不主动使用（也不会写错后自我纠正），故
@@ -214,8 +200,6 @@
     function buildScriptOverlay(isToolVisible) {
         return [
             '## Script 模式',
-            '',
-            '通过调用工具获取信息、生成和提交脚本。',
             '',
             '### 工具使用',
             toolStubRuleFor(isToolVisible)

@@ -106,26 +106,40 @@
             if (row && row.classList) row.classList.add(cls);
         } catch (_) {}
     }
-    function markPreviewLine(line, kind) {
-        var cls = kind === 'gate' ? 'hl-err' : 'hl-err-rt';
-        // overlay 行由 hl-engine 防抖重建：标记时行可能尚未建好（或被重建覆盖），
-        // 记录本次标记并在重建窗口后重放，保证运行结束后面板进入稳定态仍可见。
-        _pendingPreviewMarks = [{ line: line, cls: cls }];
-        _applyPreviewMarks();
-        try { setTimeout(_applyPreviewMarks, 60); } catch (_) {}
-        try { setTimeout(_applyPreviewMarks, 900); } catch (_) {}
+    // 编辑器按 LF 分行，解析器还将单独的 CR、LS、PS 视为行终止符。
+    function previewRow(source, line) {
+        if (!(line > 1) || !/[\r\u2028\u2029]/.test(source)) return line;
+        var separators = /\r\n|[\r\n\u2028\u2029]/g, row = 1, match;
+        for (var n = 1; n < line; n++) {
+            match = separators.exec(source);
+            if (!match) return line;
+            if (match[0].includes('\n')) row++;
+        }
+        return row;
     }
-    var _pendingPreviewMarks = [];
-    function _applyPreviewMarks() {
-        for (var i = 0; i < _pendingPreviewMarks.length; i++) {
-            _markLines('scriptHighlightCode', _pendingPreviewMarks[i].line, _pendingPreviewMarks[i].cls);
+
+    // 行节点会在全量着色时替换，错误标记只对本次运行的原文有效。
+    var _previewMark = null;
+    function markPreviewLine(source, line, kind) {
+        var editor = document.getElementById('scriptPreview');
+        if (!editor || editor.value !== source || !(line >= 1)) return;
+        _previewMark = {
+            source: source,
+            line: previewRow(source, line),
+            cls: kind === 'gate' ? 'hl-err' : 'hl-err-rt'
+        };
+        _applyPreviewMark(source);
+    }
+    function _applyPreviewMark(source) {
+        if (_previewMark && _previewMark.source === source) {
+            _markLines('scriptHighlightCode', _previewMark.line, _previewMark.cls);
         }
     }
     function markProductLine(line) {
         _markLines('scriptProductCode', line, 'hl-err-rt');
     }
     function clearPreviewLineMarks() {
-        _pendingPreviewMarks = [];
+        _previewMark = null;
         try {
             if (typeof document.querySelectorAll !== 'function') return;
             var rows = document.querySelectorAll('.hl-err, .hl-err-rt');
@@ -145,7 +159,7 @@
             var codeEl = document.getElementById('scriptProductCode');
             var pane = document.getElementById('previewProductPane');
             if (!codeEl) return;
-            var lines = String(emitted || '').split('\n');
+            var lines = String(emitted || '').split(/\r\n|[\n\r\u2028\u2029]/);
             if (lines.length && lines[lines.length - 1] === '') lines.pop();
             var hl = null;
             try {
@@ -208,7 +222,7 @@ function _domainConfirm(domain) {
 }
 
 // AST 门拒绝的用户可见文案：门侧 reason/alternative 是给 LLM 自修正的中文诊断原文，
-// 非源语言界面只显示本地化分类句（映射见 shared/i18n/gateReasons.js）。
+// 非源语言界面显示本地化分类句，语法错误保留解析器诊断（见 shared/i18n/gateReasons.js）。
 function _gateIsSourceLocale() {
     var src = AEI18n.SOURCE_LOCALE || 'zh-CN';
     var cur = (typeof AEI18n.getLocale === 'function') ? AEI18n.getLocale() : src;
@@ -241,9 +255,7 @@ function feedbackToAI() {
         try { inserted = document.execCommand('insertText', false, insertText); } catch (_) {}
         if (!inserted) {
             input.value = existing.slice(0, trimLen) + insertText;
-            // 直改 value 不触发 input 事件——chip overlay 计数/粒子亮度等
-            // 监听 #aeAgentInput input 的状态不刷新；execCommand 路径浏览器会原生
-            // 派发 input，回退分支对齐手动派发（与 main.js 既有 dispatchEvent 手法一致）
+            // 直接写入 value 时同步通知引用标签等输入监听器。
             input.dispatchEvent(new Event('input', { bubbles: true }));
         }
         // 光标移到末尾
@@ -259,12 +271,15 @@ function runScript() {
     // 修复「跳过运行确认」双击重复执行（建层/加效果/入渲染队列重复、撤销只回退一组）。
     if (!_beginRun()) return;
     try {
-        var editedScript = document.getElementById('scriptPreview').value;
-        if (!editedScript) {
+        function stopEmptyRun() {
+            hideRunErrorCard();
+            clearPreviewLineMarks();
+            updateProductPane('');
             showStatus(AEI18n.t('没有可运行的脚本内容'), 'error');
             _endRun();
-            return;
         }
+        var editedScript = document.getElementById('scriptPreview').value;
+        if (!editedScript || !editedScript.trim()) return stopEmptyRun();
 
         if (typeof CSInterface === 'undefined') {
             showStatus(AEI18n.t('CSInterface未定义，无法运行脚本'), 'error');
@@ -297,24 +312,26 @@ function runScript() {
         var gateEmitted = _gatePreview.ok ? _gatePreview.emitted : '';
         // 产物行映射（产物行 → 原文行——运行时错误回指数据通道）
         var gateLineMap = _gatePreview.lineMap || null;
-        // 产物 pane 刷新（门通过即定形——执行用的就是它，所见即所执行）
-        if (_gatePreview.ok) updateProductPane(gateEmitted);
 
         // 原文行内高亮（e.line 即预览区行号——preprocess 等长空白填充零漂移）
         // + 结构化错误卡（位置/结构/原因/替代方案分行）
         function showGateError(gate) {
             clearPreviewLineMarks();
-            markPreviewLine(gate.error && gate.error.line, 'gate');
+            markPreviewLine(editedScript, gate.error && gate.error.line, 'gate');
             var _ge = gate.error || {};
             var _source = _gateIsSourceLocale();
-            showStatus(_source
-                ? AEI18n.t('AST 门拒绝：') + gate.displayText
-                : AEI18n.t('AST 门拒绝: {detail}', { detail: _gateSummary(gate) || gate.displayText }),
-                'error', { autoHideMs: 8000 });
-            showRunErrorCard('gate', AEI18n.t('AST 门拒绝（能力白名单外）'),
-                AEI18n.t('位置：第 {line} 行，第 {col} 列\n', { line: _ge.line || 0, col: _ge.column || 0 }) +
+            var syntax = _ge.construct === 'SyntaxError' || _ge.syntaxError;
+            var position = AEI18n.t('位置：第 {line} 行，第 {col} 列\n', { line: _ge.line || 0, col: (_ge.column || 0) + 1 });
+            var reason = (_source ? _ge.reason : _gateSummary(gate)) || _ge.reason || AEI18n.t('未知');
+            var title = syntax ? AEI18n.t('AST 门拒绝: {detail}', { detail: _ge.construct }) : AEI18n.t('AST 门拒绝（能力白名单外）');
+            var status = _source ? gate.displayText : AEI18n.t('AST 门拒绝: {detail}', {
+                detail: syntax ? _ge.construct + ': ' + reason + ' (' + position.trim() + ')' : reason
+            });
+            showStatus(status, 'error', { autoHideMs: 8000 });
+            showRunErrorCard('gate', title,
+                position +
                 AEI18n.t('结构：{construct}\n', { construct: _ge.construct || 'unknown' }) +
-                AEI18n.t('原因：{reason}\n', { reason: _source ? (_ge.reason || AEI18n.t('未知')) : _gateSummary(gate) }) +
+                AEI18n.t('原因：{reason}\n', { reason: reason }) +
                 ((_source && _ge.alternative) ? AEI18n.t('替代方案：') + _ge.alternative : ''),
                 AEI18n.t('请修正后重新运行（可点「反馈」将错误发给 LLM 自动修改）。'));
         }
@@ -374,7 +391,7 @@ function runScript() {
                     }
                     if (_rtLine) {
                         markProductLine(_rtLine);
-                        if (_srcLine) { markPreviewLine(_srcLine, 'runtime'); }
+                        if (_srcLine) { markPreviewLine(editedScript, _srcLine, 'runtime'); }
                     }
                     var _locSuffix = _rtLine ? (AEI18n.punct('（产物第 ', ' (product line ', '（成果物 第', ' (Produktzeile ', ' (결과물 ', ' (ligne de produit ', ' (строка продукта ') + _rtLine + AEI18n.punct(' 行', '', '行目', null, '행', null, ' стр.') + (_srcLine ? AEI18n.punct('，原文第 ', ', source line ', '、原文 第', ', Quellzeile ', ', 원본 ', ', ligne source ', ', исходная строка ') + _srcLine + AEI18n.punct(' 行', '', '行目', null, '행', null, ' стр.') : '') + AEI18n.punct('）', ')', '）')) : '';
                     showStatus(AEI18n.t('运行脚本失败: ') + (msg || AEI18n.t('未知错误')) + _locSuffix, 'error', { autoHideMs: 5200 });
@@ -392,6 +409,8 @@ function runScript() {
         }
 
         if (_gatePreview.ok) {
+            if (_gatePreview.noExecutableStatement === true) return stopEmptyRun();
+            updateProductPane(gateEmitted);
             if (_gateBypassed) {
                 // bypass['llm-preview'] ON——确认层停用（免打扰），
                 // 桥 allowSet 全开（门照跑核三域放行；硬拒/敏感路径照拦）
@@ -423,6 +442,7 @@ function runScript() {
             var _allowSet = null;
             (function confirmStep(gate) {
                 if (gate.ok) {
+                    if (gate.noExecutableStatement === true) return stopEmptyRun();
                     // 逐域确认收敛（每轮新增一个域，≤四轮）——产物定形后直接执行
                     // （用户刚就危险明确确认，不再走通用运行确认）
                     gateEmitted = gate.emitted;
@@ -887,20 +907,22 @@ var scriptPreviewHl = (global.AEAgentApp && global.AEAgentApp.hlEngine && global
         getStatusEl: function () { return document.getElementById('prismStatus'); },
         getLanguage: function () { return (window.Prism && window.Prism.languages) ? window.Prism.languages.javascript : null; },
         getLanguageName: 'javascript',
-        onPrismMissing: loadPrismJs
+        onPrismMissing: loadPrismJs,
+        onRebuild: _applyPreviewMark
     })
     : null;
 
 function highlightCode(forceReload) {
+    if (_previewMark) {
+        var editor = document.getElementById('scriptPreview');
+        if (!editor || editor.value !== _previewMark.source) clearPreviewLineMarks();
+    }
     if (scriptPreviewHl) scriptPreviewHl.apply(!!forceReload);
 }
 
 function syncScroll() {
     if (scriptPreviewHl) scriptPreviewHl.syncScroll();
 }
-
-// enforcePreviewFillHeight → main.js (uses global particle/layout state)
-// _doEnforcePreviewFillHeight → main.js (uses global particle/layout state)
 
 let prismLoaded = false;
 let prismLoadAttempts = 0;
@@ -942,23 +964,23 @@ function bindPreviewResizeObservers() {
             });
             previewRo.observe(scriptPreviewWrap);
         }
-        // 输入框尺寸变化时同步粒子画布缓冲区，避免 canvas 内部像素尺寸
-        // 与 CSS 尺寸脱节导致粒子被裁切（消息列表拖拽缩放等场景）
+        // 团队模式的停止按钮占用额外宽度，切换模式时同步收放工具栏文字。
         const inputWrap = document.getElementById('aeAgentInputWrap');
         if (inputWrap) {
-            let lastInputW = Math.round(inputWrap.clientWidth);
-            let lastInputH = Math.round(inputWrap.clientHeight);
+            const sendStack = document.getElementById('aeAgentSendStack');
             const inputRo = new ResizeObserver(() => {
-                const w = Math.round(inputWrap.clientWidth);
-                const h = Math.round(inputWrap.clientHeight);
-                if (w === lastInputW && h === lastInputH) return;
-                lastInputW = w;
-                lastInputH = h;
-                if (typeof resizeParticleCanvas === 'function') {
-                    resizeParticleCanvas();
-                }
+                const w = inputWrap.clientWidth;
+                if (!w) return;
+                const available = w - Math.max(0, (sendStack ? sendStack.offsetWidth : 0) - 30);
+                inputWrap.classList.toggle('is-compact', available < 620);
+                inputWrap.classList.toggle('is-narrow', w < 520);
+                inputWrap.classList.toggle('is-icon-model', available < 430);
+                inputWrap.classList.toggle('is-dense', available < 384);
+                inputWrap.classList.toggle('is-icon-choices', available < 270);
+                inputWrap.classList.toggle('is-tiny', available < 230);
             });
             inputRo.observe(inputWrap);
+            if (sendStack) inputRo.observe(sendStack);
         }
     }
 
@@ -1040,9 +1062,6 @@ function dedupeDestPath(destPath) {
     } while (AEFS.existsSync(candidate));
     return candidate;
 }
-
-
-    // updatePreviewParticleBrightness → main.js (uses global particle/layout state)
 
 
     function createLlmScriptService(deps) {

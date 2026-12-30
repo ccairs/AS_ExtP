@@ -124,7 +124,7 @@
             var timeoutP = new Promise(function (resolve, reject) {
                 timeoutTimer = setTimeout(function () { reject(new Error('提交超时')); }, timeoutMs);
             });
-            var resp;
+            var resp, data;
             try {
                 resp = await Promise.race([
                     fetch(baseUrl + '/prompt', {
@@ -134,11 +134,15 @@
                     }),
                     timeoutP
                 ]);
+                // 请求与响应体共用一次提交的超时预算。
+                var payload = resp.json();
+                if (!resp.ok) payload = payload.catch(function () { return {}; });
+                data = await Promise.race([payload, timeoutP]);
             } finally {
                 clearTimeout(timeoutTimer);
             }
             if (!resp.ok) {
-                var err = await resp.json().catch(function () { return {}; });
+                var err = data;
                 // 提取 API 返回的错误信息
                 var errorResult = {};
                 if (err.node_errors && Object.keys(err.node_errors).length > 0) {
@@ -156,7 +160,6 @@
                 }
                 return { error: errorResult };
             }
-            var data = await resp.json();
             currentPromptId = data.prompt_id;
             return data.prompt_id;
         }

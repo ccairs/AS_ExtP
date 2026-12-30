@@ -26,15 +26,24 @@
     //   1 .aep + 1 子文件夹    → projects，1 个工程包（子文件夹是资产）
     //   1 .aep + 多子文件夹    → invalid（非标准 AE 打包结构）
     //   N≥2 .aep + 子文件夹    → invalid（多个工程争资产）
-    async function classifyDir(AEFS, dirPath) {
-        var files = [];
-        try { files = await (AEFS.listFilesAsync ? AEFS.listFilesAsync(dirPath) : AEFS.listFiles(dirPath)); } catch (_) { files = []; }
-        var aeps = [];
-        for (var i = 0; i < files.length; i++) {
-            if (/\.aep$/i.test(files[i])) aeps.push(files[i]);
+    // 整理依赖完整的文件和子目录清单。读取失败时不把目录当成仅含主文件的工程。
+    async function _projectEntries(io, dir, which, checked) {
+        if (checked && typeof io[which + 'Result'] === 'function') {
+            var result = await io[which + 'Result'](dir, { quiet: true });
+            return result && result.ok === true && Array.isArray(result.data) ? result.data : null;
         }
-        var subDirs = [];
-        try { subDirs = await (AEFS.listDirsAsync ? AEFS.listDirsAsync(dirPath) : AEFS.listDirs(dirPath)); } catch (_) { subDirs = []; }
+        var names = await (io[which + 'Async'] ? io[which + 'Async'](dir) : io[which](dir));
+        return Array.isArray(names) ? names : null;
+    }
+
+    async function classifyDir(AEFS, dirPath, checked) {
+        var files, subDirs;
+        try {
+            files = await _projectEntries(AEFS, dirPath, 'listFiles', checked);
+            subDirs = await _projectEntries(AEFS, dirPath, 'listDirs', checked);
+        } catch (_) { return { type: 'unavailable' }; }
+        if (!files || !subDirs) return { type: 'unavailable' };
+        var aeps = files.filter(function (file) { return /\.aep$/i.test(file); });
 
         if (aeps.length === 0 && subDirs.length === 0) {
             return { type: 'empty' };
@@ -62,7 +71,7 @@
         // isCancelled() 可选：返回 true 时中止遍历（每层入口检查，递归调用自然短路）
         var isCancelled = callbacks.isCancelled || null;
         if (isCancelled && isCancelled()) return;
-        var cls = await classifyDir(AEFS, dirPath);
+        var cls = await classifyDir(AEFS, dirPath, callbacks.checked);
         if (cls.type === 'projects') {
             for (var i = 0; i < cls.projects.length; i++) {
                 await onProject(dirPath, cls.projects[i]);
@@ -90,6 +99,22 @@
         return false;
     }
 
+    var TRASH_PREFIX = '___trash__';
+
+    function _projectSegment(name) {
+        if (typeof name !== 'string' || !name || /[\\/:]|[. ]$/.test(name)) return false;
+        var key = name.toLowerCase();
+        return key !== (global.AEAssetsShared.ARCHIVE_DIR_NAME || '___archive__') && !key.startsWith(TRASH_PREFIX) &&
+            !/^index\.json(?:\.|$)|^\.folders\.json(?:\.|$)|\.(?:part|bak)$|\.recovery-/i.test(name);
+    }
+
+    function invalidProjectName(name) {
+        var invalid = global.AEAssetsShared.invalidNameSeg;
+        var reason = invalid && invalid(name, true);
+        return reason || (_projectSegment(name) ? null : AEI18n.t('名称非法'));
+    }
+
+    global.AEAssetsShared.invalidProjectName = invalidProjectName;
     global.AEAssetsShared.assetBaseName = assetBaseName;
     global.AEAssetsShared.classifyDir = classifyDir;
     global.AEAssetsShared.walkDir = walkDir;
@@ -103,7 +128,6 @@
         var _base = String(dataDir).replace(/\\/g, '/').replace(/\/+$/, '') + '/assets/' + NS;
         // 垃圾区：所有垃圾统一移入 _base/___trash__/ 文件夹内（跨目录无法原子 rename，copy+delete 实现 move）。
         // TRASH_PREFIX 为旧方案的就地改名前缀，遗留带前缀条目会被垃圾检测并入垃圾区文件夹。
-        var TRASH_PREFIX = '___trash__';
         var TRASH_DIR = TRASH_PREFIX;
         // 归档区（删除=归档）：与垃圾区同层的系统目录。
         // 结构性排除点：标准化 ①②④ 不碰、垃圾检测不列、_discoverOrphans 类扫描不存在于本库。
@@ -134,8 +158,10 @@
             _preview = SH.createPreviewStore({ AEFS: _AEFS, dataDir: dataDir, lib: 'project-assets' });
             return _preview;
         }
-        // 已迁移但删除失败的旧 .aep 路径（防跨 load 重复 copy）
+        // 保留的来源和中断后待核对的副本不参与重复导入或残留清理。
         var _migratedSources = [];
+        var _indexUncertain = false;
+        var _garbageScans = new WeakMap();
         // 标准化阶段非法文件名 toast 会话级去重——每次 load 都跑 _standardize，
         // 同一非法文件名无去重会持续弹 toast 轰炸（键为 .aep 完整路径）
         var _stdToastShown = {};
@@ -162,11 +188,12 @@
         var _folders = _fm._folders;
 
         // 写串行化：共享 index.json，并发写会互相覆盖丢数据
-        var _writeQueue = Promise.resolve();
+        var _writes = global.AEAssetsShared.createWriteQueue();
         function _serialized(fn) {
-            var p = _writeQueue.then(fn, fn);
-            _writeQueue = p.then(function () {}, function () {});
-            return p;
+            return _writes(function () {
+                if (_indexUncertain) throw new Error(AEI18n.t('文件状态未确认或已变化，请重新扫描'));
+                return fn();
+            });
         }
 
         function getBaseDir() { return _base; }
@@ -201,9 +228,10 @@
         }
 
         async function load() {
-            return _serialized(function () { return _loadInner(); });
+            return _writes.load(_loadInner);
         }
         async function _loadInner() {
+            _garbageScans = new WeakMap();
             // 三态读取（单点助手 readManifestThreeState）——读失败
             // （CHANNEL_FAILURE/REJECTED）时中止本次加载：旧路径把读失败折叠为空索引，
             // 随后 _standardize 重建落盘 + _flushIndex 覆盖 index.json，用户维护的
@@ -215,49 +243,62 @@
                 throw new Error(AEI18n.t('工程素材库 index.json 读取失败(') + rs.code + (rs.channel ? '@' + rs.channel : '') + AEI18n.t(')，已中止加载以防覆盖'));
             }
             var raw = rs.raw;
-            if (!raw) { _items = []; _migratedSources = []; }
+            var canCleanPreviews = !!raw && await global.AEAssetsShared.canCleanPreviews(_AEFS, _indexPath);
+            var pendingCopy = null;
+            if (raw == null) { _items = []; _migratedSources = []; }
             else {
                 try {
                     var data = JSON.parse(raw);
-                    _items = Array.isArray(data && data.items) ? data.items : [];
+                    if (!data || !Array.isArray(data.items)) throw new Error('Invalid asset manifest');
+                    _items = data.items;
                     _migratedSources = Array.isArray(data && data.migratedSources) ? data.migratedSources : [];
+                    pendingCopy = data.pendingCopy;
                 } catch (e) {
-                    // 解析失败先保留 .corrupt.bak 再置空（不再静默）——其后
-                    // _standardize 重建落盘会覆盖损坏文件，用户维护的 notes 等
-                    // 元数据仅存 .bak 可手工恢复
-                    console.warn('[projectAssetStore] index.json 解析失败，已保留损坏文件为 ' + _indexPath + '.corrupt.bak，按空重建: ' + (e && e.message ? e.message : e));
-                    _items = []; _migratedSources = [];
-                    await global.AEAssetsShared.backupCorruptFile(_AEFS, _indexPath);
+                    canCleanPreviews = false;
+                    if (!await global.AEAssetsShared.backupCorruptFile(_AEFS, _indexPath)) {
+                        throw new Error(AEI18n.t('素材清单损坏，无法备份，已暂停写入') + ' ' + _indexPath);
+                    }
+                    console.warn('[Assets] 已备份损坏的清单:', _indexPath);
+                    _items = [];
+                    _migratedSources = [];
                 }
             }
-            await _dedupById();
-            var stdStats = await _standardize();
+            _indexUncertain = false;
+            var stdStats = await _standardize(raw, pendingCopy);
             await _fm.loadFolders();
             // 预览回收：保留集合 = 当前索引持有的全部 id（存活 ∪ 已归档——归档→恢复往返
             // 期间条目仍在 _items 里带 archived 标志，预览必须留着）。
             // 兜住所有删除挂点够不到的角落：崩溃中断的删除、cleanMissing、missing 分支的
             // 归档、addMeta 覆盖旧 id、_dedupById 重发 id、索引损坏后重建。
             try {
-                var _pvGc = _previewStore();
+                var _pvGc = canCleanPreviews && _previewStore();
                 if (_pvGc) {
                     var _keepIds = [];
                     for (var _pi = 0; _pi < _items.length; _pi++) _keepIds.push(_items[_pi].id);
-                    await _pvGc.gc(_keepIds);
+                    await _pvGc.gc(_keepIds, _indexPath, _items);
                 }
             } catch (_) {}
             return stdStats;
         }
 
-        async function _flushIndex() {
-            // 原子写（.tmp → rename）——写盘窗口中断不再截断 index.json
-            // （否则损坏 → 静默置空 → _standardize 重建 + 覆盖，notes 等元数据丢失固化）
-            var ok = await global.AEAssetsShared.atomicWriteJson(_AEFS, _indexPath, JSON.stringify({ version: 1, items: _items, migratedSources: _migratedSources }, null, 2));
+        async function _flushIndex(options, pendingCopy) {
+            if (_indexUncertain) throw new Error(AEI18n.t('文件状态未确认或已变化，请重新扫描'));
+            var content = JSON.stringify({ version: 1, items: _items, migratedSources: _migratedSources, pendingCopy: pendingCopy }, null, 2);
+            var ok = await global.AEAssetsShared.atomicWriteJson(_AEFS, _indexPath, content, options);
+            if (!ok && options && options.expectedVersion && options.expectedContent !== content) {
+                var SH = global.AEAssetsShared;
+                var check = await SH.readManifestThreeState(_AEFS, _indexPath);
+                ok = check.state === 'ok' && check.raw === content && SH.assetCleanupActive(_AEFS, dataDir);
+                if (ok && options.onPublished) options.onPublished(await SH.assetVersion(_AEFS, _indexPath));
+                if (!ok && (check.state !== 'ok' || check.raw !== options.expectedContent)) _indexUncertain = true;
+            }
             if (!ok) { console.warn('[projectAssetStore] 写 index.json 失败'); throw new Error(AEI18n.t('写入 index.json 失败')); }
+            if (options && options.onPublished) return content;
         }
 
         // 同 id 去重：发现重复时给其余条目重新分配 id（不删除数据）
-        async function _dedupById() {
-            var byId = {};
+        function _dedupById() {
+            var byId = Object.create(null);
             for (var i = 0; i < _items.length; i++) {
                 var m = _items[i];
                 (byId[m.id] = byId[m.id] || []).push(m);
@@ -274,355 +315,368 @@
                     changed = true;
                 }
             }
-            if (changed) {
-                try { await _flushIndex(); }
-                catch (e) { console.warn('[projectAssetStore] _dedupById 写 index.json 失败: ' + (e && e.message ? e.message : e)); }
-            }
+            return changed;
         }
 
-        // 标准化：扫描 _base，把所有合法工程移到根目录 + 补/更新索引。
-        // 规则见 classifyDir。非法结构留给垃圾检测。
-        // 关键顺序：先 copy + 更新索引(flushIndex)，成功后才删旧；flushIndex 失败则回滚新 copy，
-        // 旧文件还在，下次 load 能恢复，不会产生重复条目。
-        async function _standardize() {
-            var stdImported = 0;  // 本次新建入库的工程数
-            var stdAligned = 0;   // 本次对齐（文件夹名/.aep 文件名/item.name）次数
-            // 清理不存在的 migratedSources（旧 .aep 被外部删除等情况）
+        function _pathKey(p) {
+            return String(p || '').replace(/\\/g, '/').replace(/\/+$/, '').toLowerCase();
+        }
+
+        function _projectName(name) { return !invalidProjectName(name); }
+
+        function _projectDir(dir) {
+            var parent = _pathKey(_base) + '/';
+            var key = _pathKey(dir);
+            return key.startsWith(parent) && key.slice(parent.length).split('/').every(_projectSegment);
+        }
+
+        function _canAlign(item) {
+            if (!item || _isArch(item) || !_projectSegment(item.name) || !_projectDir(item.targetFolder) ||
+                !_projectSegment(_baseNameFromFile(item.aepPath)) || !/\.aep$/i.test(item.aepPath)) return false;
+            var folder = _pathKey(item.targetFolder);
+            return folder === _pathKey(_base + '/' + _baseNameFromFile(item.targetFolder)) &&
+                _pathKey(item.aepPath) === folder + '/' + _pathKey(_baseNameFromFile(item.aepPath)) &&
+                !(global.AEAssetsShared.invalidNameSeg && global.AEAssetsShared.invalidNameSeg(item.name));
+        }
+
+        function _projectOccupied(path, exclude) {
+            var key = _pathKey(path);
+            return _items.some(function (other) {
+                if (other === exclude) return false;
+                return [other.targetFolder, other.aepPath].some(function (p) {
+                    var otherKey = _pathKey(p);
+                    return otherKey && (otherKey === key || otherKey.startsWith(key + '/') || key.startsWith(otherKey + '/'));
+                });
+            });
+        }
+
+        // 实体目录只能对应一个条目，虚拟分类不参与磁盘路径判断。
+        function _ownsProject(it) {
+            var dir = it.targetFolder, path = it.aepPath;
+            if ((!_isArch(it) && !_projectName(it.name)) || !/\.aep$/i.test(path) || _projectOccupied(dir || path, it)) return false;
+            if (dir && _pathKey(path) !== _pathKey(dir) + '/' + _pathKey(_baseNameFromFile(path))) return false;
+            if (_isArch(it)) {
+                var root = _pathKey(_archiveDirPath()) + '/';
+                var key = _pathKey(dir || path);
+                return key.startsWith(root) && _projectSegment(key.slice(root.length)) &&
+                    _projectSegment(_baseNameFromFile(path));
+            }
+            if (dir) return _projectDir(dir) && _projectDir(path);
+            return !_inProjectAssets(path) || _projectDir(path);
+        }
+
+        async function _looseProjectReady(dir, dest) {
+            if (dir !== _base) {
+                var children = await _projectEntries(_AEFS, dir, 'listDirs', true);
+                if (!children || children.length) return false;
+            }
+            if (!dest) return true;
+            var parent = dest.slice(0, dest.lastIndexOf('/'));
+            var subdirs = await _projectEntries(_AEFS, parent, 'listDirs', true);
+            var files = await _AEFS.listFilesWithSize(parent, { fileVersion: true });
+            return subdirs && !subdirs.length && Array.isArray(files) && files.length === 1 &&
+                files[0].name === _baseNameFromFile(dest);
+        }
+
+        // 新位置排他创建。索引写入失败或任一副本变化时保留两边的文件。
+        async function _stageProjectMove(dir, file, target, bundle, active, reserve) {
+            var SH = global.AEAssetsShared;
+            var path = dir + '/' + file, dest = target + '/' + file;
+            if (_pathKey(path) === _pathKey(dest) || !active()) return null;
+            var source = await SH.snapshotAssetFiles(_AEFS, path, bundle && dir);
+            if (!source || !source.files.length || !active()) return null;
+            if (bundle) {
+                if (source.dirs.filter(function (p) { return p.slice(dir.length + 1).split('/').length === 1 && p !== dir; }).length !== 1) return null;
+                if (source.dirs.some(function (p) { return !_projectDir(p); }) ||
+                    source.files.some(function (f) { return !_projectSegment(_baseNameFromFile(f.path)) ||
+                        (/\.aep$/i.test(f.path) && _pathKey(f.path) !== _pathKey(path)); })) return null;
+                if (!await reserve(source) || !active()) return null;
+                if (await _AEFS.copyDirAsync(dir, target, { strict: true }) !== true) return null;
+            } else {
+                if (!await _looseProjectReady(dir) || !active() || !await reserve(source) || !active() ||
+                    await _AEFS.copyFileAsync(path, dest, { strict: true, newParent: true }) !== true ||
+                    !await _looseProjectReady(dir, dest)) return null;
+            }
+            var copy = await SH.snapshotAssetFiles(_AEFS, dest, bundle && target);
+            if (!active()) return null;
+            return _matchCopies(source, copy, dir, target, path, dest, bundle);
+        }
+
+        function _matchCopies(source, copy, dir, target, path, dest, bundle) {
+            if (!copy || source.files.length !== copy.files.length || source.dirs.length !== copy.dirs.length) return null;
+            var dirs = new Set(copy.dirs);
+            if (source.dirs.some(function (d) { return !dirs.has(target + d.slice(dir.length)); })) return null;
+            var versions = new Map();
+            for (var f of copy.files) versions.set(f.path, f.version);
+            for (var original of source.files) {
+                var to = target + original.path.slice(dir.length);
+                if (!versions.has(to)) return null;
+                original.copy = { path: to, version: versions.get(to) };
+            }
+            return { source: source, copy: copy, path: path, dest: dest, dir: dir, bundle: bundle, target: target };
+        }
+
+        function _copyGuard(file, manifestVersion) {
+            return { path: file.copy.path, version: file.copy.version,
+                manifest: _indexPath, manifestVersion: manifestVersion };
+        }
+
+        async function _verifyProjectCopy(move, manifestVersion, active) {
+            for (var f of move.source.files) {
+                if (!active() || await _AEFS.realpathAsync(f.path, {
+                    fileVersion: true, expectedVersion: f.version, verifyCopy: _copyGuard(f, manifestVersion)
+                }) !== f.version) return false;
+            }
+            return active() && await global.AEAssetsShared.assetVersion(_AEFS, _indexPath) === manifestVersion;
+        }
+
+        async function _finishProjectMove(move, scope) {
+            var SH = global.AEAssetsShared;
+            if (!move.bundle && !move.trash && !move.archive && !await _looseProjectReady(move.dir, move.dest)) return false;
+            var source = await SH.snapshotAssetFiles(_AEFS, move.path, move.bundle && move.dir);
+            var copy = await SH.snapshotAssetFiles(_AEFS, move.dest, move.bundle && move.target);
+            if (!source || !copy || source.version !== move.source.version || copy.version !== move.copy.version) return false;
+            // 素材先于主工程处理。Bridge 在移除原件前同时复核副本与索引。
+            for (var f of move.source.files) {
+                if (await SH.assetVersion(_AEFS, f.copy.path) !== f.copy.version || !await scope.current() ||
+                    await _AEFS.deleteFile(f.path, { strict: true, expectedVersion: f.version,
+                        copiedTo: _copyGuard(f, scope.writeOptions.expectedVersion) }) !== true) return false;
+                if (move.archive) move.deleted++;
+            }
+            for (var dir of move.source.dirs) {
+                if (!await scope.current() || await _AEFS.rmdir(dir, { strict: true }) !== true) return false;
+            }
+            return true;
+        }
+
+        // 整理期间的每次索引写入都以前一次读取或发布的内容为准。
+        async function _standardize(raw, interrupted) {
+            var SH = global.AEAssetsShared, panelIo = global.AEFS;
+            var stdImported = 0, stdAligned = 0, loadError = null;
+            var lastVersion = raw != null ? await SH.assetVersion(_AEFS, _indexPath) : null;
+            async function publishedScope() {
+                var scope = await SH.prepareManifestCleanup(_AEFS, dataDir, _indexPath, _items);
+                if (!scope || scope.writeOptions.expectedContent !== raw ||
+                    (lastVersion && lastVersion !== scope.writeOptions.expectedVersion)) {
+                    loadError = new Error(AEI18n.t('写入 index.json 失败'));
+                    return null;
+                }
+                return scope;
+            }
+            function active() {
+                return !loadError && global.AEFS === panelIo && SH.assetCleanupActive(_AEFS, dataDir);
+            }
+            async function publish(pendingCopy) {
+                if (!active()) return false;
+                var opts = raw == null ? { exclusive: true } : { atomic: true, expectedContent: raw };
+                if (lastVersion) opts.expectedVersion = lastVersion;
+                var published = null;
+                opts.onPublished = function (v) { published = v; };
+                try {
+                    raw = await _flushIndex(opts, pendingCopy);
+                    lastVersion = published;
+                    return true;
+                } catch (e) {
+                    loadError = e;
+                    return false;
+                }
+            }
+
+            var changed = _dedupById();
+            var retained = new Set();
+            // 上次在复制和登记之间中断。未登记的副本可能不完整，保留它并从已核实的来源重新入库。
+            if (interrupted && _projectDir(interrupted.source) && _projectDir(interrupted.destination) &&
+                _pathKey(interrupted.source) !== _pathKey(interrupted.destination) &&
+                /\.aep$/i.test(interrupted.source) && _baseNameFromFile(interrupted.source) === _baseNameFromFile(interrupted.destination)) {
+                var from = interrupted.source, to = interrupted.destination;
+                var sourceState = await _probePathState(from), targetState = await _probePathState(to);
+                if (sourceState === 'unknown' || targetState === 'unknown') throw new Error(AEI18n.t('文件状态未确认或已变化，请重新扫描'));
+                if (sourceState === 'exists' && targetState === 'exists') {
+                    var folder = interrupted.bundle && from.slice(0, from.lastIndexOf('/'));
+                    var stamp = await SH.archiveVersion(_AEFS, from, folder);
+                    if (!stamp) throw new Error(AEI18n.t('文件状态未确认或已变化，请重新扫描'));
+                    retained.add(_pathKey(from));
+                    retained.add(_pathKey(to));
+                    if (stamp === interrupted.sourceVersion) _migratedSources.push(to);
+                }
+                changed = true;
+            }
             if (_migratedSources.length) {
                 var validSources = [];
-                for (var s = 0; s < _migratedSources.length; s++) {
-                    var srcExists = await _AEFS.existsAsync(_migratedSources[s]);
-                    if (srcExists) validSources.push(_migratedSources[s]);
+                for (var oldSource of _migratedSources) {
+                    var state = await _probePathState(oldSource);
+                    if (state !== 'gone') validSources.push(oldSource);
                 }
                 if (validSources.length !== _migratedSources.length) {
                     _migratedSources = validSources;
-                    try { await _flushIndex(); } catch (_) {}
+                    changed = true;
                 }
             }
-            // migratedSet：已迁移但删除失败的旧 .aep 路径（防跨 load 重复 copy）
-            var migratedSet = {};
-            for (var ms0 = 0; ms0 < _migratedSources.length; ms0++) migratedSet[_migratedSources[ms0]] = true;
-            // aepPath → item 映射（快速查找已索引条目）
-            var itemByAepPath = {};
-            var indexed = {};  // 已处理路径（避免重复）
-            for (var k = 0; k < _items.length; k++) {
-                if (_items[k].aepPath) itemByAepPath[_items[k].aepPath] = _items[k];
-            }
+            if (changed) await publish();
 
-            // ① 处理 _base 根级的裸 .aep（套文件夹，不能 copyDir 整个 _base）
-            var rootFiles = [];
-            try { rootFiles = await _AEFS.listFilesAsync(_base); } catch (_) { rootFiles = []; }
-            for (var r = 0; r < rootFiles.length; r++) {
-                if (!/\.aep$/i.test(rootFiles[r])) continue;
-                if (String(rootFiles[r]).indexOf(TRASH_PREFIX) === 0) continue;  // 旧方案垃圾遗留，留给垃圾检测并入垃圾区
-                var oldAepPath = _base + '/' + rootFiles[r];
-                if (indexed[oldAepPath] || migratedSet[oldAepPath]) continue;
-                // 归档标识防线（纵深防御）：已被归档条目索引的裸 .aep 不参与标准化——
-                // 目录名防线（___archive__ 前缀）之外再按条目 archived 标记判一次，防归档布局
-                // 被外部改动（目录改名/手工搬动）时把归档件当活动工程重新入库
-                if (_isArch(itemByAepPath[oldAepPath])) continue;
-                var bname0 = assetBaseName(rootFiles[r]);
-                // 名称校验（与 view 拖入一致，纵深防御：AEFS _checkPath 兜底但拒字符集不同）
-                var nameBad0 = global.AEAssetsShared.invalidNameSeg ? global.AEAssetsShared.invalidNameSeg(bname0) : null;
-                if (nameBad0) {
-                    console.warn('[projectAssetStore] 跳过非法文件名: ' + rootFiles[r] + ' — ' + nameBad0);
-                    if (!_stdToastShown[oldAepPath]) {
-                        _stdToastShown[oldAepPath] = true;
-                        if (typeof AEToast !== 'undefined') AEToast.warn(AEI18n.t('文件「') + rootFiles[r] + AEI18n.t('」含受限字符，无法自动处理，请手动移除或重命名'), { autoHideMs: 5000 });
-                    }
-                    continue;
+            var indexed = new Set(_migratedSources.map(_pathKey));
+            var itemByAepPath = new Map(), pending = [];
+            for (var record of _items) {
+                if (!record.aepPath) continue;
+                var key = _pathKey(record.aepPath);
+                if (itemByAepPath.has(key) || _isArch(record)) indexed.add(key);
+                itemByAepPath.set(key, record);
+            }
+            async function adopt(dir, project) {
+                var path = dir + '/' + project.name, key = _pathKey(path);
+                if (indexed.has(key) || (dir !== _base && !_projectDir(dir))) return;
+                for (var ancestor = _pathKey(dir); ancestor.length > _pathKey(_base).length; ancestor = ancestor.slice(0, ancestor.lastIndexOf('/'))) {
+                    if (indexed.has(ancestor)) return;
                 }
-                var targetDir0 = await _ensureUniqueDir(bname0, _base);
-                if (!targetDir0) continue;
-                var mkOk0 = await _AEFS.mkdirAsync(targetDir0);
-                if (mkOk0 !== true) { console.warn('[projectAssetStore] 标准化建目录失败: ' + targetDir0); continue; }
-                var newAepPath0 = targetDir0 + '/' + rootFiles[r];
-                var cpOk0 = await _AEFS.copyFileAsync(oldAepPath, newAepPath0);
-                if (!cpOk0) {
-                    console.warn('[projectAssetStore] 标准化复制失败: ' + oldAepPath);
-                    try { await _AEFS.rmdir(targetDir0); } catch (_) {}
-                    continue;
-                }
-                // 更新/新建索引（flushIndex 成功后才删旧，失败则回滚新 copy）
-                var existing0 = itemByAepPath[oldAepPath];
-                var indexOk0 = true;
-                if (existing0) {
-                    var saved0 = { aepPath: existing0.aepPath, targetFolder: existing0.targetFolder, sourceType: existing0.sourceType, sourceName: existing0.sourceName };
-                    existing0.aepPath = newAepPath0;
-                    existing0.targetFolder = targetDir0;
-                    existing0.sourceType = 'import';
-                    existing0.sourceName = SOURCE_NAME_PROJECT;
-                    try { await _flushIndex(); }
-                    catch (e) {
-                        existing0.aepPath = saved0.aepPath;
-                        existing0.targetFolder = saved0.targetFolder;
-                        existing0.sourceType = saved0.sourceType;
-                        existing0.sourceName = saved0.sourceName;
-                        indexOk0 = false;
-                        console.warn('[projectAssetStore] 标准化更新索引失败: ' + newAepPath0);
+                var name = assetBaseName(project.name);
+                if (SH.invalidNameSeg && SH.invalidNameSeg(name)) {
+                    if (!_stdToastShown[key]) {
+                        _stdToastShown[key] = true;
+                        if (typeof AEToast !== 'undefined') AEToast.warn(AEI18n.t('文件「') + project.name + AEI18n.t('」含受限字符，无法自动处理，请手动移除或重命名'), { autoHideMs: 5000 });
                     }
-                } else {
+                    return;
+                }
+                if (!_projectSegment(name) || !active()) return;
+                var target = await _ensureUniqueDir(name, dir);
+                if (!target || !active()) return;
+                var existing = itemByAepPath.get(key);
+                var dest = target + '/' + project.name;
+                var destKey = _pathKey(dest), move = null;
+                if (key === destKey && existing) return;
+                if (indexed.has(destKey) || (destKey !== key && itemByAepPath.has(destKey))) return;
+                pending.length = 0;
+                var keepSource = retained.has(key);
+                if (key !== destKey) {
+                    var state = await SH.manifestState(_AEFS, _indexPath);
+                    if (state === 'unknown') return;
+                    if (state === 'backup') keepSource = true;
+                    var reserved = false, reserveVersion;
+                    var reserve = async function (source) {
+                        if (!await publish({ source: path, destination: dest, bundle: project.hasAssets, sourceVersion: source.version })) return false;
+                        reserveVersion = await SH.assetVersion(_AEFS, _indexPath);
+                        var read = await SH.readManifestThreeState(_AEFS, _indexPath);
+                        if (!reserveVersion || read.raw !== raw || (lastVersion && reserveVersion !== lastVersion)) {
+                            loadError = new Error(AEI18n.t('写入 index.json 失败'));
+                            return false;
+                        }
+                        reserved = true;
+                        return true;
+                    };
                     try {
-                        await _addMetaInner({
-                            name: bname0, folder: '', aepPath: newAepPath0,
-                            targetFolder: targetDir0, sourceType: 'import', sourceName: SOURCE_NAME_PROJECT,
-                            originalProject: '', size: 0
-                        });
-                        stdImported++;
-                    } catch (e) {
-                        console.warn('[projectAssetStore] 标准化索引失败: ' + newAepPath0 + ' — ' + (e && e.message ? e.message : e));
-                        indexOk0 = false;
+                        move = await _stageProjectMove(dir, project.name, target, project.hasAssets, active, reserve);
+                        if (move && !await _verifyProjectCopy(move, reserveVersion, active)) move = null;
+                    } catch (e) { move = null; console.warn('[projectAssetStore] 复制工程失败: ' + path, e); }
+                    if (!move || !active()) {
+                        if (reserved && active()) {
+                            var copyState = await _probePathState(dest);
+                            if (copyState === 'gone') await publish();
+                            else loadError = new Error(AEI18n.t('文件状态未确认或已变化，请重新扫描'));
+                        }
+                        return;
                     }
                 }
-                if (!indexOk0) {
-                    // 回滚新 copy，旧文件还在，下次 load 重试
-                    try { await _AEFS.deleteFile(newAepPath0); } catch (_) {}
-                    try { await _AEFS.rmdir(targetDir0); } catch (_) {}
-                    continue;
+                var meta = existing ? Object.assign({}, existing) : _mkMeta({ name: name, aepPath: dest });
+                meta.aepPath = dest;
+                meta.targetFolder = target;
+                meta.sourceType = project.hasAssets ? 'bundle' : 'import';
+                meta.sourceName = project.hasAssets ? SOURCE_NAME_BUNDLE : SOURCE_NAME_PROJECT;
+                var pos = existing ? _items.indexOf(existing) : _items.length;
+                _items[pos] = meta;
+                // 条目与来源一起登记，写入回执丢失时亦不会重复导入。
+                if (move) _migratedSources.push(path);
+                if (!await publish()) {
+                    if (move) _migratedSources.pop();
+                    if (existing) _items[pos] = existing;
+                    else _items.pop();
+                    return;
                 }
-                // 索引已持久化，删旧 .aep
-                var delOk0 = await _AEFS.deleteFile(oldAepPath);
-                if (delOk0 !== true) {
-                    // 旧删不掉，记录 migratedSource 防跨 load 重复
-                    _migratedSources.push(oldAepPath);
-                    migratedSet[oldAepPath] = true;
-                    try { await _flushIndex(); } catch (_) {}
+                if (!existing) stdImported++;
+                indexed.add(key);
+                indexed.add(destKey);
+                itemByAepPath.set(destKey, meta);
+                if (!move || keepSource || !active()) return;
+                var scope = await publishedScope();
+                if (!scope || !active()) return;
+                var removed = false;
+                try { removed = await _finishProjectMove(move, scope); }
+                catch (e) { console.warn('[projectAssetStore] 保留来源工程: ' + path, e); }
+                if (!active()) return;
+                if (!await scope.current()) {
+                    loadError = new Error(AEI18n.t('写入 index.json 失败'));
+                } else if (removed) {
+                    _migratedSources.pop();
+                    await publish();
                 }
-                indexed[newAepPath0] = true;
-                indexed[oldAepPath] = true;
-                itemByAepPath[newAepPath0] = existing0 || true;
             }
 
-            // ② 扫 _base 子目录，walkDir 找深层合法工程
+            // 根级工程只复制主文件。子目录按实际扫描到的工程包结构处理。
+            var rootFiles = [];
+            try { rootFiles = await _AEFS.listFilesAsync(_base); } catch (_) {}
+            for (var rootFile of rootFiles) {
+                if (/\.aep$/i.test(rootFile)) await adopt(_base, { name: rootFile, hasAssets: false });
+            }
             var topDirs = [];
-            try { topDirs = await _AEFS.listDirsAsync(_base); } catch (_) { topDirs = []; }
-            for (var d = 0; d < topDirs.length; d++) {
-                if (String(topDirs[d]).indexOf(TRASH_PREFIX) === 0) continue;  // 垃圾区文件夹/旧方案遗留不参与标准化（丢弃物不复活入库）
-                if (String(topDirs[d]) === ARCHIVE_DIR) continue;   // 归档区不参与标准化（精确匹配：___archive__备份 之类用户目录不误伤）
-                var subPath = _base + '/' + topDirs[d];
-                await global.AEAssetsShared.walkDir(_AEFS, subPath, {
-                    onProject: async function (dirPath, project) {
-                        var aepPath = dirPath + '/' + project.name;
-                        if (indexed[aepPath] || migratedSet[aepPath]) return;
-                        // 归档标识防线（纵深防御）：该 .aep 已被归档条目索引 ⇒ 不参与
-                        // 标准化（不改名/不搬回/不重建索引）——与 ① 同款，目录名防线之外的条目级兜底
-                        if (_isArch(itemByAepPath[aepPath])) return;
-                        var bname = assetBaseName(project.name);
-                        // 名称校验（与 view 拖入一致）
-                        var nameBad = global.AEAssetsShared.invalidNameSeg ? global.AEAssetsShared.invalidNameSeg(bname) : null;
-                        if (nameBad) {
-                            console.warn('[projectAssetStore] 跳过非法文件名: ' + project.name + ' — ' + nameBad);
-                            if (!_stdToastShown[aepPath]) {
-                                _stdToastShown[aepPath] = true;
-                                if (typeof AEToast !== 'undefined') AEToast.warn(AEI18n.t('文件「') + project.name + AEI18n.t('」含受限字符，无法自动处理，请手动移除或重命名'), { autoHideMs: 5000 });
-                            }
-                            return;
-                        }
-                        var targetDir = await _ensureUniqueDir(bname, dirPath);
-                        if (!targetDir) return;
-                        var existingItem = itemByAepPath[aepPath];
-                        // 已在根级 + 已索引 → 跳过
-                        if (dirPath === targetDir && existingItem) {
-                            indexed[aepPath] = true;
-                            return;
-                        }
-                        var oldAepPath2 = aepPath;
-                        var newAepPath = aepPath;  // 默认不变
-                        var moved = false;
-                        if (dirPath !== targetDir) {
-                            if (project.hasAssets) {
-                                // 工程包：整目录 copyDir（携带全部内容，含根级附带文件如 txt 报告）。
-                                // 与删除阶段 _removeDir(dirPath) 对称——旧做法只拷 .aep + 资产子目录，
-                                // 根级附带文件既未被复制又被整目录删除，造成不可恢复丢失
-                                var mkOk = await _AEFS.mkdirAsync(targetDir);
-                                if (mkOk !== true) { console.warn('[projectAssetStore] 标准化建目录失败: ' + targetDir); return; }
-                                var cpDirOk = await _AEFS.copyDirAsync(dirPath, targetDir);
-                                if (!cpDirOk) { console.warn('[projectAssetStore] 标准化复制失败: ' + dirPath); return; }
-                            } else {
-                                // 裸工程：mkdir + copyFile 单个 .aep
-                                var mkOk = await _AEFS.mkdirAsync(targetDir);
-                                if (mkOk !== true) { console.warn('[projectAssetStore] 标准化建目录失败: ' + targetDir); return; }
-                                var cpOk = await _AEFS.copyFileAsync(aepPath, targetDir + '/' + project.name);
-                                if (!cpOk) { console.warn('[projectAssetStore] 标准化复制失败: ' + aepPath); return; }
-                            }
-                            newAepPath = targetDir + '/' + project.name;
-                            moved = true;
-                        }
-                        // 更新/新建索引（flushIndex 成功后才删旧，失败则回滚新 copy）
-                        var indexOk = true;
-                        if (existingItem) {
-                            // 已索引但深层 → 更新 aepPath + targetFolder
-                            var saved = { aepPath: existingItem.aepPath, targetFolder: existingItem.targetFolder, sourceType: existingItem.sourceType, sourceName: existingItem.sourceName };
-                            existingItem.aepPath = newAepPath;
-                            existingItem.targetFolder = targetDir;
-                            existingItem.sourceType = project.hasAssets ? 'bundle' : 'import';
-                            existingItem.sourceName = project.hasAssets ? SOURCE_NAME_BUNDLE : SOURCE_NAME_PROJECT;
-                            try { await _flushIndex(); }
-                            catch (e) {
-                                existingItem.aepPath = saved.aepPath;
-                                existingItem.targetFolder = saved.targetFolder;
-                                existingItem.sourceType = saved.sourceType;
-                                existingItem.sourceName = saved.sourceName;
-                                indexOk = false;
-                                console.warn('[projectAssetStore] 标准化更新索引失败: ' + newAepPath);
-                            }
-                        } else {
-                            try {
-                                await _addMetaInner({
-                                    name: bname, folder: '', aepPath: newAepPath,
-                                    targetFolder: targetDir,
-                                    sourceType: project.hasAssets ? 'bundle' : 'import',
-                                    sourceName: project.hasAssets ? SOURCE_NAME_BUNDLE : SOURCE_NAME_PROJECT,
-                                    originalProject: '', size: 0
-                                });
-                                stdImported++;
-                            } catch (e) {
-                                console.warn('[projectAssetStore] 标准化索引失败: ' + newAepPath + ' — ' + (e && e.message ? e.message : e));
-                                indexOk = false;
-                            }
-                        }
-                        if (!indexOk) {
-                            // 回滚新 copy，旧文件还在，下次 load 重试
-                            if (moved) {
-                                if (project.hasAssets) {
-                                    try { await _removeDir(targetDir); } catch (_) {}
-                                } else {
-                                    try { await _AEFS.deleteFile(newAepPath); } catch (_) {}
-                                    try { await _AEFS.rmdir(targetDir); } catch (_) {}
-                                }
-                            }
-                            return;
-                        }
-                        // 索引已持久化，删旧
-                        var migrateFailed = false;
-                        if (moved) {
-                            if (project.hasAssets) {
-                                var remResult = await _removeDir(dirPath);
-                                if (!remResult.success) migrateFailed = true;
-                            } else {
-                                var delOk = await _AEFS.deleteFile(aepPath);
-                                if (delOk !== true) migrateFailed = true;
-                            }
-                        }
-                        if (migrateFailed) {
-                            _migratedSources.push(oldAepPath2);
-                            migratedSet[oldAepPath2] = true;
-                            try { await _flushIndex(); } catch (_) {}
-                        }
-                        indexed[newAepPath] = true;
-                        indexed[oldAepPath2] = true;
-                        itemByAepPath[newAepPath] = existingItem || true;
-                        console.log('[projectAssetStore] 标准化入库: ' + newAepPath);
-                    },
-                    onInvalid: async function (dirPath, reason) {
-                        console.warn('[projectAssetStore] 非法结构: ' + dirPath + ' — ' + reason);
+            try { topDirs = await _AEFS.listDirsAsync(_base); } catch (_) {}
+            var scanDirs = (topDirs || []).filter(_projectSegment);
+            async function verifiedProjectPath(name) {
+                var dir = _base + '/' + name;
+                var file = name + '.aep';
+                var key = _pathKey(dir + '/' + file);
+                var item = itemByAepPath.get(key);
+                if (!item || _pathKey(item.targetFolder) !== _pathKey(dir) || _pathKey(item.name) !== _pathKey(name)) return null;
+                if (SH.invalidNameSeg && SH.invalidNameSeg(name)) return null;
+                var cls = await classifyDir(_AEFS, dir, true);
+                return cls.type === 'projects' && cls.projects.length === 1 && _pathKey(cls.projects[0].name) === _pathKey(file) ? key : null;
+            }
+            for (var d = 0; d < scanDirs.length; d++) {
+                if (!pending.length) pending = await Promise.all(scanDirs.slice(d, d + 4).map(verifiedProjectPath));
+                var verified = pending.shift();
+                if (verified) {
+                    indexed.add(verified);
+                    continue;
+                }
+                await SH.walkDir(_AEFS, _base + '/' + scanDirs[d], {
+                    checked: true,
+                    onProject: adopt,
+                    onInvalid: function (dir, reason) {
+                        console.warn('[projectAssetStore] 非法结构: ' + dir + ' — ' + reason);
                     }
                 });
             }
 
-            // ③ 清理空壳父目录（移走工程后变空的，不进入 targetFolder 内部）
-            await _cleanupEmptyDirs();
-
-            // ④ 对齐文件夹名 + .aep 文件名与显示名
-            // 场景：①历史重命名只改了文件夹没改 .aep 文件 ②用户手动改了文件夹名
-            // flushIndex 失败时逆序回滚磁盘 rename，保证内存与索引一致
-            var alignmentChanged = false;
-            var _alignRollback = [];  // {type:'file'|'dir'|'name', from?, to?, item, savedAepPath?, savedName?}
-            for (var a = 0; a < _items.length; a++) {
-                var item = _items[a];
-                if (!item.aepPath || !item.targetFolder) continue;
-                // 归档条目跳过 ④ 对齐：其 targetFolder 指向 ___archive__/<时间戳>_<名>，
-                // 对齐会把目录名改成 item.name（丢时间戳、破坏归档命名与清扫判据）
-                if (_isArch(item)) continue;
-
-                // ④a 对齐父文件夹名与 item.name（即使 .aep missing，文件夹可能还在）
-                var actualFolderName = _baseNameFromFile(item.targetFolder);
-                if (actualFolderName !== item.name) {
-                    var newTargetFolder = item.targetFolder.replace(/[^\\/]+$/, function () { return item.name; });
-                    if (newTargetFolder !== item.targetFolder) {
-                        var folderSrcExists = await _AEFS.existsAsync(item.targetFolder);
-                        if (folderSrcExists) {
-                            var folderDstExists = await _AEFS.existsAsync(newTargetFolder);
-                            if (folderDstExists) {
-                                // 目标已存在（同名素材冲突，_ensureUniqueDir 曾给本素材文件夹加 _N 后缀）：
-                                // 反向对齐——把 item.name 改成磁盘实际的 actualFolderName，
-                                // 让下方 ④b 把 .aep 文件名也同步到新 item.name（如「示例工程_1.aep」）
-                                var savedName = item.name;
-                                item.name = actualFolderName;
-                                alignmentChanged = true;
-                                stdAligned++;
-                                _alignRollback.push({ type: 'name', item: item, savedName: savedName });
-                                console.log('[projectAssetStore] 文件夹名对齐反向（目标已存在）：item.name 「' + savedName + '」 → 「' + actualFolderName + '」');
-                            } else {
-                                var renDirOk = await _AEFS.renameDir(item.targetFolder, newTargetFolder);
-                                if (renDirOk) {
-                                    var savedTargetFolder = item.targetFolder;
-                                    var savedAepPath = item.aepPath;
-                                    // 同步更新 aepPath 中的 targetFolder 部分
-                                    item.aepPath = item.aepPath.replace(item.targetFolder, newTargetFolder);
-                                    item.targetFolder = newTargetFolder;
-                                    alignmentChanged = true;
-                                    stdAligned++;
-                                    _alignRollback.push({ type: 'dir', from: newTargetFolder, to: savedTargetFolder, item: item, savedAepPath: savedAepPath });
-                                    console.log('[projectAssetStore] 文件夹名已对齐: ' + newTargetFolder);
-                                } else {
-                                    console.warn('[projectAssetStore] 文件夹名对齐失败: ' + item.targetFolder + ' → ' + newTargetFolder);
-                                }
-                            }
-                        }
-                    }
-                }
-
-                // ④b 对齐 .aep 文件名与 item.name + '.aep'
+            // 自动对齐只处理索引和主工程一一对应的目录。写入冲突后不按路径反向改名。
+            for (var item of _items) {
+                if (!active() || !_canAlign(item)) continue;
+                var actualFolder = _baseNameFromFile(item.targetFolder);
                 var actualName = _baseNameFromFile(item.aepPath);
-                var expectedName = item.name + '.aep';
-                if (actualName !== expectedName) {
-                    var newPath = item.targetFolder + '/' + expectedName;
-                    if (newPath === item.aepPath) continue;
-                    var srcExists = await _AEFS.existsAsync(item.aepPath);
-                    if (!srcExists) continue;  // missing，跳过
-                    var dstExists = await _AEFS.existsAsync(newPath);
-                    if (dstExists) {
-                        console.warn('[projectAssetStore] 文件名对齐跳过（目标已存在）: ' + newPath);
-                        continue;
-                    }
-                    var renOk = await _AEFS.renameFile(item.aepPath, newPath);
-                    if (renOk) {
-                        var savedAepPath2 = item.aepPath;
-                        item.aepPath = newPath;
-                        alignmentChanged = true;
-                        stdAligned++;
-                        _alignRollback.push({ type: 'file', from: newPath, to: savedAepPath2, item: item });
-                        console.log('[projectAssetStore] 文件名已对齐: ' + newPath);
-                    } else {
-                        console.warn('[projectAssetStore] 文件名对齐失败: ' + item.aepPath + ' → ' + newPath);
-                    }
+                var folderDiffers = _pathKey(actualFolder) !== _pathKey(item.name);
+                if (!folderDiffers && _pathKey(actualName) === _pathKey(item.name + '.aep')) continue;
+                var folderKey = _pathKey(item.targetFolder);
+                if (_items.some(function (other) {
+                    return other !== item && (_pathKey(other.targetFolder) === folderKey ||
+                        _pathKey(other.aepPath).startsWith(folderKey + '/'));
+                })) continue;
+                var desired = item.name;
+                if (folderDiffers) {
+                    var occupied = await _probePathState(_base + '/' + item.name);
+                    if (!active() || occupied === 'unknown') continue;
+                    if (occupied === 'exists') desired = actualFolder;
+                }
+                if (!await SH.canCleanPreviews(_AEFS, _indexPath)) continue;
+                var scope = await publishedScope();
+                if (!scope || !active()) continue;
+                try {
+                    await _renameInner(item.id, desired, scope, publish);
+                    if (folderDiffers) stdAligned++;
+                    if (_pathKey(actualName) !== _pathKey(desired + '.aep')) stdAligned++;
+                } catch (e) {
+                    if (_indexUncertain) throw e;
+                    if (loadError) break;
                 }
             }
-            if (alignmentChanged) {
-                try {
-                    await _flushIndex();
-                } catch (e) {
-                    // 索引写入失败：逆序回滚磁盘 rename，恢复内存状态
-                    // 逆序保证：先回滚 ④b（renameFile），再回滚 ④a（renameDir）
-                    // ④b 的文件在 ④a 的新文件夹内，必须先回滚文件名再回滚文件夹名
-                    for (var rb = _alignRollback.length - 1; rb >= 0; rb--) {
-                        var op = _alignRollback[rb];
-                        try {
-                            if (op.type === 'file') {
-                                await _AEFS.renameFile(op.from, op.to);
-                                op.item.aepPath = op.to;
-                            } else if (op.type === 'dir') {
-                                await _AEFS.renameDir(op.from, op.to);
-                                op.item.targetFolder = op.to;
-                                op.item.aepPath = op.savedAepPath;
-                            } else if (op.type === 'name') {
-                                op.item.name = op.savedName;
-                            }
-                        } catch (_) {}
-                    }
-                    console.warn('[projectAssetStore] 标准化对齐索引写入失败，已回滚磁盘操作');
-                }
+            if (loadError) throw loadError;
+            if (lastVersion && active() && await SH.assetVersion(_AEFS, _indexPath) !== lastVersion) {
+                throw new Error(AEI18n.t('写入 index.json 失败'));
             }
             return { imported: stdImported, aligned: stdAligned };
         }
@@ -630,13 +684,13 @@
         // 找一个 _base 下不冲突的目录名。excludePath 跳过自身（已在根级的情况）
         async function _ensureUniqueDir(baseName, excludePath) {
             var candidate = _base + '/' + baseName;
-            var exclFwd = String(excludePath || '').replace(/\\/g, '/').replace(/\/+$/, '').toLowerCase();
+            var exclFwd = _pathKey(excludePath);
             var idx = 0;
             while (idx < 1000) {
-                var candFwd = candidate.replace(/\\/g, '/').replace(/\/+$/, '').toLowerCase();
-                if (candFwd === exclFwd) return candidate;
-                var exists = await _AEFS.existsAsync(candidate);
-                if (!exists) return candidate;
+                if (_pathKey(candidate) === exclFwd) return excludePath;
+                var state = await _probePathState(candidate);
+                if (state === 'unknown') return null;
+                if (state === 'gone') return candidate;
                 idx++;
                 candidate = _base + '/' + baseName + '_' + idx;
             }
@@ -644,181 +698,103 @@
             return null;
         }
 
-        // 递归删空壳目录（rmdir 只删空目录，非空跳过）。跳过 targetFolder 内部，不删 _base 本身。
-        async function _cleanupEmptyDirs() {
-            var targetFolders = [];
-            for (var k = 0; k < _items.length; k++) {
-                if (_items[k].targetFolder) {
-                    targetFolders.push(_items[k].targetFolder.replace(/\\/g, '/').replace(/\/+$/, '').toLowerCase());
-                }
+        // 清理范围只限于这次列出、经过确认且没有被索引引用的顶层条目。
+        async function listGarbage(options) {
+            function unavailable() {
+                if (options && options.requireVerified) throw new Error(AEI18n.t('文件状态未确认或已变化，请重新扫描'));
+                return [];
             }
-            await _cleanupEmptyDirsInner(_base, targetFolders);
-        }
-        async function _cleanupEmptyDirsInner(dirPath, targetFolders) {
-            var subDirs = [];
-            try { subDirs = await _AEFS.listDirsAsync(dirPath); } catch (_) { subDirs = []; }
-            for (var d = 0; d < subDirs.length; d++) {
-                var subPath = dirPath + '/' + subDirs[d];
-                var subFwd = subPath.replace(/\\/g, '/').replace(/\/+$/, '').toLowerCase();
-                // 是 targetFolder → 跳过（工程目录内部不清理）
-                var isTarget = false;
-                for (var t = 0; t < targetFolders.length; t++) {
-                    if (subFwd === targetFolders[t]) { isTarget = true; break; }
-                }
-                if (isTarget) continue;
-                await _cleanupEmptyDirsInner(subPath, targetFolders);
-                try { await _AEFS.rmdir(subPath); } catch (_) {}
+            var SH = global.AEAssetsShared;
+            var scope = await SH.prepareManifestCleanup(_AEFS, dataDir, _indexPath, _items);
+            if (!scope) return unavailable();
+            var candidates = [], targets = new Map();
+            var keep = new Set();
+            function protect(p) {
+                var root = _pathKey(_base) + '/';
+                var key = _pathKey(p);
+                if (key.startsWith(root)) keep.add(key.slice(root.length).split('/')[0]);
             }
-        }
-
-        // 发现垃圾目录：
-        // 1. 非法结构/空壳（hasValidProject=false 的非 targetFolder 顶级目录）
-        // 2. migratedSources 残留（已 copy 但删除失败的旧 .aep 所在顶级目录）
-        // 3. 旧方案就地改名（TRASH_PREFIX 前缀）的遗留条目 → 一并入列，统一并入垃圾区文件夹
-        // 排除已索引工程的 targetFolder 与垃圾区文件夹自身。
-        async function listGarbage() {
-            var targetFolders = {};
-            for (var k = 0; k < _items.length; k++) {
-                if (_items[k].targetFolder) {
-                    targetFolders[_items[k].targetFolder.replace(/\\/g, '/').replace(/\/+$/, '').toLowerCase()] = true;
-                }
+            _migratedSources.forEach(protect);
+            _items.forEach(function (it) { protect(it.aepPath); protect(it.targetFolder); });
+            var names = await _projectEntries(_AEFS, _base, 'listDirs', true);
+            var files = await _projectEntries(_AEFS, _base, 'listFiles', true);
+            if (!names || !files) return unavailable();
+            var incomplete = false;
+            async function collect(name, folder) {
+                var key = _pathKey(name);
+                if (keep.has(key) || !key || /[\\/:]|[. ]$/.test(name)) return;
+                var legacy = key.startsWith(TRASH_PREFIX) && key !== TRASH_DIR;
+                if (!_projectSegment(legacy ? name.slice(TRASH_PREFIX.length) : name)) return;
+                if (!folder && !legacy && /\.aep$/i.test(name)) return;
+                var path = _base + '/' + name;
+                var snap = await SH.snapshotAssetFiles(_AEFS, folder ? null : path, folder && path);
+                if (!snap) { incomplete = true; return; }
+                if (!snap.files.length) return;
+                if (folder && (snap.dirs.some(function (dir) {
+                    return dir !== path && !_projectSegment(_baseNameFromFile(dir));
+                }) || snap.files.some(function (f) {
+                    return !_projectSegment(_baseNameFromFile(f.path)) || (!legacy && /\.aep$/i.test(f.path));
+                }))) return;
+                targets.set(path, { folder: folder, version: snap.version });
+                candidates.push(path);
             }
-            var migratedSetLG = {};
-            for (var msLG = 0; msLG < _migratedSources.length; msLG++) {
-                migratedSetLG[_migratedSources[msLG].replace(/\\/g, '/').replace(/\/+$/, '').toLowerCase()] = true;
-            }
-            var garbage = [];
-            var seen = {};
-            var topDirs = [];
-            try { topDirs = await _AEFS.listDirsAsync(_base); } catch (_) { topDirs = []; }
-            for (var d = 0; d < topDirs.length; d++) {
-                var topDirName = String(topDirs[d]);
-                var fullPath = _base + '/' + topDirName;
-                var fullFwd = fullPath.replace(/\\/g, '/').replace(/\/+$/, '').toLowerCase();
-                if (topDirName === TRASH_DIR) continue;  // 垃圾区文件夹自身不入列
-                if (topDirName === ARCHIVE_DIR) continue;  // 归档区自身不入列（精确匹配；索引丢条目时也不得被当垃圾搬走）
-                if (topDirName.indexOf(TRASH_PREFIX) === 0) {  // 旧方案就地改名遗留 → 并入垃圾区文件夹
-                    garbage.push(fullPath); seen[fullFwd] = true;
-                    continue;
-                }
-                if (targetFolders[fullFwd]) continue;
-                // 非法结构/空壳
-                var hasValid = await global.AEAssetsShared.hasValidProject(_AEFS, fullPath);
-                if (!hasValid) {
-                    garbage.push(fullPath); seen[fullFwd] = true;
-                    continue;
-                }
-                // migratedSources 残留：检查顶级目录下是否有 migratedSource 的 .aep
-                for (var ms = 0; ms < _migratedSources.length; ms++) {
-                    var srcFwd = _migratedSources[ms].replace(/\\/g, '/').replace(/\/+$/, '').toLowerCase();
-                    if (srcFwd.indexOf(fullFwd + '/') === 0) {
-                        // 旧 .aep 在这个顶级目录下
-                        var srcExists = await _AEFS.existsAsync(_migratedSources[ms]);
-                        if (srcExists) {
-                            if (!seen[fullFwd]) { garbage.push(fullPath); seen[fullFwd] = true; }
-                            break;
-                        }
-                    }
-                }
-            }
-            // 检查 _base 根级文件：
-            //   .aep 在 migratedSources 里 → 垃圾（① deleteFile 失败残留）
-            //   非 .aep 非 system 文件 → 垃圾（用户误放的无关文件）
-            var rootAepFiles = [];
-            try { rootAepFiles = await _AEFS.listFilesAsync(_base); } catch (_) { rootAepFiles = []; }
-            for (var rf = 0; rf < rootAepFiles.length; rf++) {
-                var rootFn = rootAepFiles[rf];
-                var rootFilePath = _base + '/' + rootFn;
-                if (String(rootFn).indexOf(TRASH_PREFIX) === 0) {  // 旧方案就地改名遗留 → 并入垃圾区文件夹
-                    garbage.push(rootFilePath);
-                    continue;
-                }
-                var rootFileFwd = rootFilePath.replace(/\\/g, '/').replace(/\/+$/, '').toLowerCase();
-                if (/\.aep$/i.test(rootFn)) {
-                    // .aep 残留：只有在 migratedSources 里才算垃圾（已 copy 走的旧位置）
-                    if (migratedSetLG[rootFileFwd]) {
-                        var rootExists = await _AEFS.existsAsync(rootFilePath);
-                        if (rootExists) garbage.push(rootFilePath);
-                    }
-                } else {
-                    // 非 .aep：跳过系统文件（index.json, .folders.json），其余都是垃圾
-                    if (rootFn === 'index.json' || rootFn === '.folders.json') continue;
-                    var nonAepExists = await _AEFS.existsAsync(rootFilePath);
-                    if (nonAepExists) garbage.push(rootFilePath);
-                }
-            }
-            return garbage;
+            for (var dir of names) await collect(dir, true);
+            for (var file of files) await collect(file, false);
+            if ((incomplete && options && options.requireVerified) || !await scope.current()) return unavailable();
+            _garbageScans.set(candidates, { scope: scope, targets: targets });
+            return candidates;
         }
 
         async function cleanGarbage(paths, onProgress) {
             if (!Array.isArray(paths)) return { cleaned: 0, failed: [] };
-            var cleaned = 0, failed = [];
-            var movedPaths = [];   // 记录成功移入垃圾区文件夹的路径
-            var trashDir = _base + '/' + TRASH_DIR;
-            var trashDirFwd = trashDir.replace(/\\/g, '/').replace(/\/+$/, '').toLowerCase();
-            // 垃圾区文件夹统一收纳所有垃圾（mkdir 幂等，已存在不报错）
-            var mkOk = await _AEFS.mkdirAsync(trashDir);
-            if (mkOk !== true) return { cleaned: 0, failed: [AEI18n.t('创建垃圾区文件夹失败: ') + trashDir] };
-            for (var i = 0; i < paths.length; i++) {
-                if (!_inProjectAssets(paths[i])) { failed.push(paths[i] + AEI18n.t(' (安全拒绝)')); continue; }
-                var srcFwd = String(paths[i]).replace(/\\/g, '/').replace(/\/+$/, '');
-                // 纵深防御：归档区不可被当垃圾搬入垃圾区（索引丢条目时的兜底；listGarbage 已排除）
-                if (String(paths[i]).replace(/\\/g, '/').toLowerCase().indexOf('/' + ARCHIVE_DIR.toLowerCase()) >= 0) {
-                    failed.push(paths[i] + AEI18n.t(' (归档区，拒绝)'));
-                    continue;
-                }
-                // 纵深防御：垃圾区文件夹自身不可移入自身
-                if (srcFwd.toLowerCase() === trashDirFwd) { failed.push(paths[i] + AEI18n.t(' (垃圾区自身)')); continue; }
-                console.log('[projectAssetStore] 移入垃圾区: ' + paths[i]);
-                try {
-                    var baseName = srcFwd.split('/').pop();
-                    // 目标 = 垃圾区文件夹内加时间戳前缀防重名。跨目录无法原子 rename（AEFS/Bridge 均拒），
-                    // copy + delete 实现 move：copy 全成功才删源，中断最多在垃圾区留副本，不会丢数据
-                    var dstPath = trashDir + '/' + Date.now() + '_' + baseName;
-                    var pathIsFile = await _AEFS.isFile(paths[i]);
-                    var mvOk;
-                    if (pathIsFile) {
-                        mvOk = await _AEFS.copyFileAsync(paths[i], dstPath);
-                        if (mvOk === true) mvOk = await _AEFS.deleteFile(paths[i]);
-                    } else {
-                        mvOk = await _AEFS.copyDirAsync(paths[i], dstPath);
-                        if (mvOk === true) {
-                            // 源目录已完整复制进垃圾区，物理删除源（skipRecycle：不走回收站/确认弹窗协议）
-                            var rmRes = await _removeDir(paths[i], { skipRecycle: true });
-                            mvOk = rmRes.success === true;
-                        }
+            var scan = _garbageScans.get(paths);
+            _garbageScans.delete(paths);
+            var selected = paths.slice();
+            if (!scan) return { cleaned: 0, failed: selected };
+            return _serialized(async function () {
+                var cleaned = 0, failed = [];
+                var trash = _base + '/' + TRASH_DIR;
+                for (var i = 0; i < selected.length; i++) {
+                    var path = selected[i], entry = scan.targets.get(path);
+                    scan.targets.delete(path);
+                    try {
+                        if (entry && await _moveGarbage(path, entry, trash, scan.scope)) cleaned++;
+                        else failed.push(path + AEI18n.t(' (移动失败)'));
+                    } catch (e) {
+                        failed.push(path + ' (' + (e && e.message ? e.message : e) + ')');
                     }
-                    if (mvOk === true) { cleaned++; movedPaths.push(paths[i]); }
-                    else failed.push(paths[i] + AEI18n.t(' (移动失败)'));
-                } catch (e) {
-                    failed.push(paths[i] + ' (' + (e && e.message ? e.message : e) + ')');
+                    if (onProgress) onProgress(i + 1, selected.length);
                 }
-                if (onProgress) onProgress(i + 1, paths.length);
-            }
-            // 从 _migratedSources 移除已移入垃圾区的源路径及其子路径（走 _serialized 防并发写覆盖）
-            if (movedPaths.length) {
-                await _serialized(function () {
-                    var before = _migratedSources.length;
-                    _migratedSources = _migratedSources.filter(function (src) {
-                        var srcFwd = String(src).replace(/\\/g, '/').replace(/\/+$/, '').toLowerCase();
-                        for (var c = 0; c < movedPaths.length; c++) {
-                            var cleanFwd = movedPaths[c].replace(/\\/g, '/').replace(/\/+$/, '').toLowerCase();
-                            if (srcFwd === cleanFwd || srcFwd.indexOf(cleanFwd + '/') === 0) return false;
-                        }
-                        return true;
-                    });
-                    if (_migratedSources.length !== before) {
-                        return _flushIndex();
-                    }
-                });
-            }
-            return { cleaned: cleaned, failed: failed };
+                return { cleaned: cleaned, failed: failed };
+            });
+        }
+
+        async function _moveGarbage(path, entry, trash, scope) {
+            var SH = global.AEAssetsShared;
+            if (!_inProjectAssets(path) || !await scope.current() || !await SH.canCleanPreviews(_AEFS, _indexPath)) return false;
+            var folder = entry.folder;
+            var source = await SH.snapshotAssetFiles(_AEFS, folder ? null : path, folder && path);
+            if (!source || source.version !== entry.version || !scope.active() || await _AEFS.mkdirAsync(trash) !== true) return false;
+            var dest = trash + '/' + Date.now() + '_' + _baseNameFromFile(path);
+            if (!await scope.current()) return false;
+            var copied = folder ? await _AEFS.copyDirAsync(path, dest, { strict: true }) :
+                await _AEFS.copyFileAsync(path, dest, { strict: true });
+            if (copied !== true) return false;
+            var copy = await SH.snapshotAssetFiles(_AEFS, folder ? null : dest, folder && dest);
+            var move = _matchCopies(source, copy, path, dest, folder ? null : path, folder ? null : dest, folder);
+            if (!move || !await SH.canCleanPreviews(_AEFS, _indexPath)) return false;
+            move.trash = true;
+            return _finishProjectMove(move, scope);
         }
 
         async function addMeta(o) { return _serialized(function () { return _addMetaInner(o); }); }
         // 构造 meta 对象（不 push、不落盘）。单条 addMeta 与批量 addMetaBatch 共用。
         function _mkMeta(o) {
             var name = o.name || assetBaseName(_baseNameFromFile(o.aepPath));
+            if (!_projectName(name) || (o.targetFolder && !_projectDir(o.targetFolder)) ||
+                (_inProjectAssets(o.aepPath) && !_projectDir(o.aepPath))) {
+                throw new Error(AEI18n.t('名称非法'));
+            }
             var meta = {
                 id: _genId(),
                 name: name,
@@ -850,17 +826,17 @@
         }
         async function _addMetaInner(o) {
             o = o || {};
+            var meta = _mkMeta(o);
             var aepPath = o.aepPath || '';
             var replaced = [];
             if (aepPath) {
                 for (var i = _items.length - 1; i >= 0; i--) {
-                    if (_items[i].aepPath === aepPath) {
+                    if (_pathKey(_items[i].aepPath) === _pathKey(aepPath)) {
                         console.log('[projectAssetStore] addMeta 覆盖旧条目: ' + _items[i].name + ' (' + _items[i].id + ')');
                         replaced.push({ idx: i, item: _items.splice(i, 1)[0] });
                     }
                 }
             }
-            var meta = _mkMeta(o);
             await _attachPreview(meta, o);
             _items.push(meta);
             try { await _flushIndex(); }
@@ -927,133 +903,118 @@
             return fwd.indexOf(baseFwd + '/') === 0 || fwd === baseFwd;
         }
 
+        // 回执不明时，只有相同工程确实从原位置移到目标位置才继续。
+        async function _renameProjectPath(directory, from, to, align) {
+            try {
+                var method = directory ? 'renameDir' : 'renameFile';
+                if (await _AEFS[method](from, to, { align: align }) === true) return true;
+            } catch (_) {}
+            var after = directory ? to + '/' + align.project : to;
+            var version = await global.AEAssetsShared.assetVersion(_AEFS, after);
+            if (!_sameRenamedProject(align.expectedVersion, version)) return false;
+            if (_pathKey(from) !== _pathKey(to)) return await _probePathState(from) === 'gone';
+            var parent = to.slice(0, to.lastIndexOf('/'));
+            var names = await _projectEntries(_AEFS, parent, directory ? 'listDirs' : 'listFiles', true);
+            return !!names && names.includes(_baseNameFromFile(to)) && !names.includes(_baseNameFromFile(from));
+        }
+
         async function rename(id, newName) {
             return _serialized(function () { return _renameInner(id, newName); });
         }
-        async function _renameInner(id, newName) {
-            var found = false;
-            for (var i = 0; i < _items.length; i++) {
-                if (_items[i].id === id) {
-                    found = true;
-                    var old = _items[i];
-                    // 归档条目的 targetFolder 指向归档区的归档包目录：改名的物理动作会把整包
-                    // 改名/搬出归档区（归档区外路径），必须禁止；归档件改名请先 restore
-                    if (_isArch(old)) throw new Error(AEI18n.t('条目已归档，不能重命名（请先 restore 恢复）: ') + id);
-                    // missing 条目无实体目录/文件：只改索引字段，跳过两次物理改名。
-                    // missing 可能已陈旧（文件被放回但扫描尚未更新）：先做存在性确认，
-                    // 文件仍在则按实体改名走，避免真包留在旧路径被孤立；通道故障按"仍存在"保守处理
-                    var wasMissing = !!old.missing;
-                    if (wasMissing) {
-                        // missing 可能陈旧（文件被放回而扫描未更新）：三态确认后决定走实体改名还是
-                        // 仅改索引；通道不可判时维持仅改索引（不因拿不到而误报改名失败）
-                        var missState = await _probePathState(old.aepPath);
-                        if (missState === 'exists') wasMissing = false;
-                    }
-                    var newFolder = old.targetFolder.replace(/[^\\/]+$/, function () { return newName; });
-                    if (newFolder !== old.targetFolder) {
-                        // 双重查重（对齐 presetStore.rename 的语义），检查
-                        // 放在改动内存字段之前，命中即抛错无需回滚——
-                        // ① 索引级：目标 targetFolder/aepPath 被其他条目（missing 占位——物理
-                        // 目录已删但索引残留）占用时文件系统探测不到，不拦会产生同 aepPath
-                        // 双条目（missing 条目懒检测"复活"后两同名条目指向同一工程）；
-                        // ② 文件系统级：renameDir 与 renameFile 同契约（dst 已存在即静默并入/
-                        // 覆盖），不拦会把 A 目录并入既有 B 目录。大小写-only 改名是同一路径
-                        // 自身（大小写不敏感文件系统上探测会命中自身），须放行跳过该检查。
-                        var _newAepPath = newFolder + '/' + newName + '.aep';
-                        var _nfLower = newFolder.toLowerCase();
-                        var _naLower = _newAepPath.toLowerCase();
-                        for (var di = 0; di < _items.length; di++) {
-                            if (_items[di].id === old.id) continue;  // 跳过自身（含大小写-only 改名）
-                            if (String(_items[di].targetFolder || '').toLowerCase() === _nfLower ||
-                                String(_items[di].aepPath || '').toLowerCase() === _naLower) {
-                                throw new Error(AEI18n.t('已存在同名条目: ') + newName);
-                            }
-                        }
-                        if (_nfLower !== String(old.targetFolder).toLowerCase()) {
-                            // exists 与 existsAsync 在 aefs 中均为真异步等价 API；
-                            // 个别旧调用环境/mock 仅有 exists，作回退
-                            var _exFn = _AEFS.existsAsync || _AEFS.exists;
-                            if (_exFn && await _exFn(newFolder)) {
-                                throw new Error(AEI18n.t('已存在同名目录: ') + newName);
-                            }
-                        }
-                        var savedName = old.name;
-                        var savedAep = old.aepPath;
-                        var savedFolder = old.targetFolder;
-                        var savedMissing = !!old.missing;
-                        // 先更新内存
-                        old.aepPath = old.aepPath.replace(old.targetFolder, newFolder);
-                        old.targetFolder = newFolder;
-                        old.name = newName;
-                        if (!wasMissing) {
-                            // 实体仍在（可能此前 missing 误标）：随改名清除 missing，防改名后
-                            // remove() 走 missing 分支只删索引、把实体留成孤儿
-                            old.missing = false;
-                            // ① 改文件夹名
-                            var renOk = await _AEFS.renameDir(savedFolder, newFolder);
-                            if (!renOk) {
-                                old.name = savedName;
-                                old.aepPath = savedAep;
-                                old.targetFolder = savedFolder;
-                                old.missing = savedMissing;
-                                throw new Error(AEI18n.t('文件夹改名失败'));
-                            }
-                            // ② 对齐 .aep 文件名（文件夹改名后里面的 .aep 还是旧名）
-                            var aepAfterFolderRename = old.aepPath;  // .../NewName/OldName.aep
-                            var newAepPath = newFolder + '/' + newName + '.aep';
-                            if (aepAfterFolderRename !== newAepPath) {
-                                var renFileOk = await _AEFS.renameFile(aepAfterFolderRename, newAepPath);
-                                if (!renFileOk) {
-                                    try { await _AEFS.renameDir(newFolder, savedFolder); } catch (_) {}
-                                    old.name = savedName;
-                                    old.aepPath = savedAep;
-                                    old.targetFolder = savedFolder;
-                                    old.missing = savedMissing;
-                                    throw new Error(AEI18n.t('aep 文件改名失败'));
-                                }
-                                old.aepPath = newAepPath;
-                            }
-                            // ③ 写索引
-                            try {
-                                await _flushIndex();
-                            } catch (e) {
-                                // 回滚：先把 .aep 文件名恢复、再恢复文件夹名
-                                if (old.aepPath !== savedAep) {
-                                    try { await _AEFS.renameFile(newAepPath, aepAfterFolderRename); } catch (_) {}
-                                }
-                                try { await _AEFS.renameDir(newFolder, savedFolder); } catch (_) {}
-                                old.name = savedName;
-                                old.aepPath = savedAep;
-                                old.targetFolder = savedFolder;
-                                old.missing = savedMissing;
-                                throw e;
-                            }
-                        } else {
-                            old.aepPath = newFolder + '/' + newName + '.aep';
-                            try { await _flushIndex(); }
-                            catch (e) {
-                                old.name = savedName;
-                                old.aepPath = savedAep;
-                                old.targetFolder = savedFolder;
-                                throw e;
-                            }
-                        }
-                    } else {
-                        var savedName3 = old.name;
-                        old.name = newName;
-                        try { await _flushIndex(); }
-                        catch (e) { old.name = savedName3; throw e; }
-                    }
-                    break;
-                }
+        async function _renameInner(id, newName, scope, publish) {
+            var old = getById(id);
+            if (!old) throw new Error(AEI18n.t('条目不存在: ') + id);
+            if (_isArch(old)) throw new Error(AEI18n.t('条目已归档，不能重命名（请先 restore 恢复）: ') + id);
+            if (!_projectName(newName)) throw new Error(AEI18n.t('名称非法'));
+            var saved = Object.assign({}, old);
+            var dir = old.targetFolder;
+            if (!dir || (_baseNameFromFile(dir) === newName && _baseNameFromFile(old.aepPath) === newName + '.aep')) {
+                old.name = newName;
+                try {
+                    if (publish) { if (!await publish()) throw new Error(AEI18n.t('写入 index.json 失败')); }
+                    else await _flushIndex();
+                } catch (e) { old.name = saved.name; throw e; }
+                return;
             }
-            // 找不到 id 须拒绝：静默 resolve 会被调用方（bootstrap _wrap）当作成功 → LLM 假成功
-            if (!found) throw new Error(AEI18n.t('条目不存在: ') + id);
+            if (!_canAlign(old) || !_ownsProject(old)) throw new Error(AEI18n.t('文件状态未确认或已变化，请重新扫描'));
+            var target = _base + '/' + newName;
+            var dest = target + '/' + newName + '.aep';
+            if (_projectOccupied(target, old)) throw new Error(AEI18n.t('已存在同名条目: ') + newName);
+            var missing = old.missing && await _probePathState(old.aepPath) !== 'exists';
+            if (_pathKey(dir) !== _pathKey(target)) {
+                var state = await _probePathState(target);
+                if (state === 'exists') throw new Error(AEI18n.t('已存在同名目录: ') + newName);
+                if (!missing && state !== 'gone') throw new Error(AEI18n.t('文件状态未确认或已变化，请重新扫描'));
+            }
+            var actual = _baseNameFromFile(old.aepPath);
+            var afterDir = target + '/' + actual;
+            var renamedDir = false, renamedFile = false;
+            var SH = global.AEAssetsShared;
+            var align;
+            try {
+                if (!missing) {
+                    // 包内可能已有另存的增量版本。先查原目录，再由 Bridge 排他提交。
+                    if (_pathKey(afterDir) !== _pathKey(dest) &&
+                        await _probePathState(dir + '/' + newName + '.aep') !== 'gone') {
+                        throw new Error(AEI18n.t('已存在同名条目: ') + newName);
+                    }
+                    scope = scope || await SH.prepareManifestCleanup(_AEFS, dataDir, _indexPath, _items);
+                    var version = await SH.assetVersion(_AEFS, old.aepPath);
+                    if (!scope || !version || !await scope.current()) throw new Error(AEI18n.t('文件状态未确认或已变化，请重新扫描'));
+                    align = { project: actual, expectedVersion: version, manifestVersion: scope.writeOptions.expectedVersion };
+                    if (dir !== target) {
+                        renamedDir = await _renameProjectPath(true, dir, target, align);
+                        if (!renamedDir) throw new Error(AEI18n.t('文件夹改名失败'));
+                    }
+                    if (afterDir !== dest) {
+                        renamedFile = await scope.current() && await _renameProjectPath(false, afterDir, dest, align);
+                        if (!renamedFile) throw new Error(AEI18n.t('aep 文件改名失败'));
+                    }
+                    old.missing = false;
+                }
+                old.name = newName;
+                old.targetFolder = target;
+                old.aepPath = dest;
+                if (publish) { if (!await publish()) throw new Error(AEI18n.t('写入 index.json 失败')); }
+                else await _flushIndex(scope && scope.writeOptions);
+            } catch (e) {
+                Object.assign(old, saved);
+                if (!('missing' in saved)) delete old.missing;
+                // 反向改名同样核验身份，不覆盖并发新建的同名文件。
+                if ((renamedDir || renamedFile) && !_indexUncertain && await scope.current()) {
+                    try {
+                        if (renamedFile) {
+                            var current = await SH.assetVersion(_AEFS, dest);
+                            if (!_sameRenamedProject(version, current)) throw e;
+                            var back = { project: newName + '.aep', expectedVersion: current, manifestVersion: align.manifestVersion };
+                            if (!await _renameProjectPath(false, dest, afterDir, back)) throw e;
+                        }
+                        var rollback = await SH.assetVersion(_AEFS, afterDir);
+                        if (renamedDir && _sameRenamedProject(version, rollback)) {
+                            align.expectedVersion = rollback;
+                            await _renameProjectPath(true, target, dir, align);
+                        }
+                    } catch (_) {}
+                }
+                if (align && !_sameRenamedProject(version, await SH.assetVersion(_AEFS, saved.aepPath))) {
+                    _indexUncertain = true;
+                    throw new Error(AEI18n.t('文件状态未确认或已变化，请重新扫描') + ' ' + dir + ' / ' + target);
+                }
+                throw e;
+            }
+        }
+
+        // 硬链接改名会改变 ctime，设备、文件标识、创建时间、大小和 mtime 应保持一致。
+        function _sameRenamedProject(before, after) {
+            return !!after && (before === after || (/^\d+(?::\d+){5}$/.test(before) &&
+                before.slice(0, before.lastIndexOf(':')) === after.slice(0, after.lastIndexOf(':'))));
         }
 
         // 内部：删实体文件夹，返回 { failures }。不碰 _items，不调 _flushIndex。
         // remove / removeFolder 共用，批量删时只需一次 flush。
         async function _removeEntity(m) {
+            if (!m.targetFolder && !_inProjectAssets(m.aepPath)) return { success: true, failures: [] };
+            if (!_ownsProject(m)) return { success: false, failures: [m.targetFolder || m.aepPath] };
             var failures = [];
             var success = true;
             if (m.targetFolder) {
@@ -1069,13 +1030,7 @@
                     if (ok !== true) failures.push(m.aepPath);
                 } catch (e) { failures.push(m.aepPath); }
             }
-            // 实体已删 → 连带删预览目录（预览在库外独立根，不随条目目录走）。
-            // 挂此处一处覆盖 remove 与 removeFolder(keepItems=false) 两个调用方。
-            if (success) {
-                var pv = _previewStore();
-                if (pv) { try { await pv.deleteOne(m.id); } catch (_) {} }
-            }
-            return { success: success, failures: failures };
+            return { success: success && !failures.length, failures: failures };
         }
 
         async function remove(id) {
@@ -1114,6 +1069,8 @@
                         _items.splice(delIdx, 0, m);
                         throw e;
                     }
+                    var pv = _previewStore();
+                    if (pv) { try { await pv.deleteOne(m.id, _indexPath, _items); } catch (_) {} }
                     break;
                 }
             }
@@ -1244,12 +1201,16 @@
 
         // ── 虚拟文件夹操作（改 folder 字段 + 回写 index.json）──
 
-        var createFolder = _fm.createFolder;
+        function createFolder(folder) {
+            return _serialized(function () { return _fm.createFolder(folder); });
+        }
         var listEmptyFolders = _fm.listEmptyFolders;
 
         // 删除空虚拟文件夹：复用 folderStoreMixin.deleteEmptyFolder（带写串行化），
         // 语义与 refStore 一致（仅删 .folders.json 虚拟记录，不动物理目录/条目）
-        var deleteEmptyFolder = _fm.deleteEmptyFolder;
+        function deleteEmptyFolder(folder) {
+            return _serialized(function () { return _fm.deleteEmptyFolder(folder); });
+        }
 
         // 重命名虚拟文件夹：改所有匹配前缀的条目 folder + 空文件夹路径 → 回写 index.json
         async function renameFolder(oldPath, newPath) {
@@ -1482,10 +1443,16 @@
                     }
                     throw e;
                 }
+                var pv = _previewStore();
+                if (pv) {
+                    for (var entry of removed) {
+                        try { await pv.deleteOne(entry.item.id, _indexPath, _items); } catch (_) {}
+                    }
+                }
                 // 归档包永久清理：文件夹被永久删除后，归档条目的"原位置"已不存在；失败如实并入回执
                 var archPurged = { deleted: 0, failed: [], flushError: '', flushCode: '' };
                 if (archivedUnder.length) {
-                    try { archPurged = await _deleteArchivedPackages(archivedUnder); }
+                    try { archPurged = await _deleteArchivedPackages(archivedUnder, true); }
                     catch (e2) {
                         // 物理删除已完成、索引落盘失败：_deleteArchivedPackages 把真实结果挂在
                         // e.partial，按其结果合并（未挂时按内存是否已 splice 兜底），逐条原因保留
@@ -1564,43 +1531,26 @@
         }
         async function scanMissing() { return _serialized(function () { return _scanMissingInner(); }); }
         async function _scanMissingInner() {
-            var changed = false;
-            // 批量探测：一次真异步往返判全部 aepPath 存在性，替代逐条同步 exists（条目多时不冻结 UI）
-            // 归档条目跳过（其 .aep 在归档目录，存在性由清扫负责）
-            var active = _items.filter(function (x) { return !_isArch(x); });
-            var paths = [];
-            for (var p0 = 0; p0 < active.length; p0++) paths.push(active[p0].aepPath);
-            var existsArr = await _AEFS.existsBatch(paths);
-            for (var i = 0; i < active.length; i++) {
-                var exists = !!(existsArr && existsArr[i]);
-                var shouldMissing = !exists;
-                if (active[i].missing !== shouldMissing) {
-                    active[i].missing = shouldMissing;
-                    changed = true;
-                }
-            }
-            if (changed) {
-                try { await _flushIndex(); } catch (_) {}
-            }
-            return { missingCount: _items.filter(function (x) { return !!x.missing && !_isArch(x); }).length, changed: changed };
+            return global.AEAssetsShared.scanAssetPaths(_AEFS, _items, 'aepPath', _flushIndex);
         }
-        async function cleanMissing() { return _serialized(function () { return _cleanMissingInner(); }); }
-        async function _cleanMissingInner() {
+        async function cleanMissing(ids) { return _serialized(function () { return _cleanMissingInner(ids); }); }
+        async function _cleanMissingInner(ids) {
+            var probe = await global.AEAssetsShared.probeAssets(_AEFS, _items, 'aepPath', ids, true);
             var removed = [];
             for (var i = _items.length - 1; i >= 0; i--) {
-                if (_items[i].missing && !_isArch(_items[i])) {
+                if (probe.states.get(_items[i]) === false) {
                     removed.push({ item: _items[i], idx: i });
                     _items.splice(i, 1);
                 }
             }
-            if (removed.length === 0) return { cleaned: 0 };
+            if (removed.length === 0) return { cleaned: 0, unknownIds: probe.unknownIds };
             try { await _flushIndex(); }
             catch (e) {
                 // 回滚：removed 是倒序收集的（idx 递减），倒序遍历 = idx 递增顺序插回
                 for (var r = removed.length - 1; r >= 0; r--) _items.splice(removed[r].idx, 0, removed[r].item);
                 throw e;
             }
-            return { cleaned: removed.length };
+            return { cleaned: removed.length, unknownIds: probe.unknownIds };
         }
 
         async function updateMeta(id, patch) {
@@ -1653,289 +1603,229 @@
         // ════════════════════════════════════════════════════════
         function _archiveDirPath() { return _base + '/' + ARCHIVE_DIR; }
 
-        // 物理库的归档/恢复/清扫在磁盘变更后
-        // 绝不回滚索引（见 _flushAfterMove）——保留一个无人调用的回滚入口会诱导未来
-        // 重新接回"索引说原位、磁盘说归档区"的三方分裂路径。
-
-        // 归档区落名去重：同秒多条同名 → _2/_3 递增（磁盘与索引双查）
-        async function _uniqueArchiveDir(stamp, baseName, exclude) {
-            var archiveDir = _archiveDirPath();
-            var candidate = archiveDir + '/' + stamp + '_' + baseName;
-            var n = 1;
-            while (await _AEFS.existsAsync(candidate)) {
-                n++;
-                candidate = archiveDir + '/' + stamp + '_' + baseName + '_' + n;
+        async function _availableProjectPath(root, stem, ext, it, start, planned) {
+            if (!_projectName(stem)) return null;
+            for (var n = 0; n < 1000; n++) {
+                var path = root + '/' + stem + (n ? '_' + (start + n - 1) : '') + ext;
+                if (_projectOccupied(path, it) || (planned && planned.has(_pathKey(path)))) continue;
+                var state = await _probePathState(path);
+                if (state === 'unknown') return null;
+                if (state === 'gone') return path;
             }
-            return candidate;
+            return null;
         }
 
-        // 裸件（无 targetFolder）归档落名去重：与目录分支 _uniqueArchiveDir 同款语义——
-        // 同秒同名不得共用目标。批量归档两条同名裸件时，后一条 copyFileAsync 会**静默覆盖**前一条的
-        // 归档件，而原件已删 ⇒ 内容不可恢复、索引两条指向同一路径。索引 + 磁盘双查（不覆盖未登记既有件）。
-        async function _uniqueArchiveFile(stamp, baseName, exclude) {
-            var archiveDir = _archiveDirPath();
-            var m = /^(.*)(\.[^.\/\\]+)$/.exec(String(baseName));
-            var stem = m ? m[1] : String(baseName);
-            var ext = m ? m[2] : '';
-            var candidate = archiveDir + '/' + stamp + '_' + baseName;
-            var n = 1;
-            while (_aepIndexedAt(candidate, exclude) || await _AEFS.existsAsync(candidate)) {
-                n++;
-                candidate = archiveDir + '/' + stamp + '_' + stem + '_' + n + ext;
-            }
-            return candidate;
+        async function _resolveRestoreTarget(it, planned) {
+            if (!it.targetFolder) return _availableProjectPath(_base, it.name, '.aep', it, 1, planned);
+            var from = String(it.archivedFrom || '').replace(/\\/g, '/').replace(/\/+$/, '');
+            if (_projectDir(from) && !planned.has(_pathKey(from)) && !_projectOccupied(from, it) &&
+                await _probePathState(from.slice(0, from.lastIndexOf('/'))) === 'exists' &&
+                await _probePathState(from) === 'gone') return from;
+            return _availableProjectPath(_base, it.name, '', it, 1, planned);
         }
 
-        // 索引中是否已有条目指向该 aepPath（排除自身）——裸件去重的索引侧防线
-        function _aepIndexedAt(p, exclude) {
-            var f = String(p).replace(/\\/g, '/');
-            for (var i = 0; i < _items.length; i++) {
-                if (_items[i] === exclude) continue;
-                if (String(_items[i].aepPath || '').replace(/\\/g, '/') === f) return true;
+        async function _stageArchiveMove(it, target, scope) {
+            var SH = global.AEAssetsShared;
+            var bundle = !!it.targetFolder;
+            var dir = it.targetFolder || it.aepPath;
+            var dest = bundle ? target + '/' + _baseNameFromFile(it.aepPath) : target;
+            var a = _pathKey(dir), b = _pathKey(target);
+            if (a === b || a.startsWith(b + '/') || b.startsWith(a + '/')) return null;
+            var source = await SH.snapshotAssetFiles(_AEFS, it.aepPath, it.targetFolder);
+            if (!source || !source.files.length || !await scope.current()) return null;
+            if (_isArch(it) && it.archiveVersion && it.archiveVersion !== source.version) return null;
+            var ok = bundle ? await _AEFS.copyDirAsync(dir, target, { strict: true })
+                : await _AEFS.copyFileAsync(dir, target, { strict: true });
+            if (ok !== true || !scope.active()) return null;
+            var copy = await SH.snapshotAssetFiles(_AEFS, dest, bundle && target);
+            var move = _matchCopies(source, copy, dir, target, it.aepPath, dest, bundle);
+            if (!move || !await scope.current()) return null;
+            var now = await SH.snapshotAssetFiles(_AEFS, it.aepPath, it.targetFolder);
+            if (now && now.version === source.version) {
+                if (!await _verifyProjectCopy(move, scope.writeOptions.expectedVersion, scope.active)) return null;
+            } else if (await _probePathState(dir) !== 'gone') return null;
+            move.archive = true;
+            move.deleted = 0;
+            return move;
+        }
+
+        function _archiveRecord(it, move, restoring, ts) {
+            var record = Object.assign({}, it, {
+                targetFolder: move.bundle ? move.target : '',
+                aepPath: move.dest, archived: !restoring
+            });
+            if (restoring) {
+                if (!_projectName(record.name)) record.name = _baseNameFromFile(move.target);
+                delete record.archivedAt;
+                delete record.archiveVersion;
+                delete record.archivedFrom;
+            } else {
+                record.archivedFrom = it.targetFolder || '';
+                record.archivedAt = ts;
+                record.archiveVersion = move.copy.version;
             }
-            return false;
+            return record;
+        }
+
+        async function _publishArchiveMoves(changes, scope, reservations, released) {
+            var previous = _items, saved = _migratedSources;
+            if (!scope || !await scope.current()) throw new Error(AEI18n.t('文件状态未确认或已变化，请重新扫描'));
+            var protectedPaths = new Map(saved.map(function (p) { return [_pathKey(p), p]; }));
+            // 普通库中未完成复制或清理的文件不能被扫描器当作新工程收编。
+            if (reservations) reservations.forEach(function (p) { protectedPaths.set(_pathKey(p), p); });
+            if (released) released.forEach(function (p) { protectedPaths.delete(_pathKey(p)); });
+            changes.forEach(function (after, before) {
+                if (!after) return;
+                if (_isArch(after)) {
+                    var path = before.targetFolder || before.aepPath;
+                    protectedPaths.set(_pathKey(path), path);
+                } else protectedPaths.delete(_pathKey(after.targetFolder || after.aepPath));
+            });
+            _migratedSources = Array.from(protectedPaths.values());
+            _items = previous.map(function (it) { return changes.has(it) ? changes.get(it) : it; }).filter(Boolean);
+            try { await _flushIndex(scope.writeOptions); }
+            catch (e) { _items = previous; _migratedSources = saved; throw e; }
+            return global.AEAssetsShared.prepareManifestCleanup(_AEFS, dataDir, _indexPath, _items);
+        }
+
+        async function _settleArchiveMove(move, scope) {
+            var SH = global.AEAssetsShared;
+            if (!scope || !await scope.current()) return 'unknown';
+            try {
+                if (await _finishProjectMove(move, scope)) return 'ok';
+            } catch (_) {}
+            // 删除回执可能丢失。两边都能确认且原件完整时才允许清理这次创建的副本。
+            if (!await scope.current()) return 'unknown';
+            var copy = await SH.snapshotAssetFiles(_AEFS, move.dest, move.bundle && move.target);
+            var source = await SH.snapshotAssetFiles(_AEFS, move.path, move.bundle && move.dir);
+            var intact = source && source.version === move.source.version;
+            if (!copy || copy.version !== move.copy.version) return intact ? 'changed' : 'unknown';
+            if (await _probePathState(move.dir) === 'gone') return 'gone';
+            if (intact) return 'intact';
+            // 删除回执可能丢失。主工程仍在不能证明包内素材完整。
+            var missing = 0;
+            for (var f of move.source.files) {
+                var state = await _probePathState(f.path);
+                if (state === 'unknown') return 'unknown';
+                if (state === 'gone') missing++;
+            }
+            move.deleted = Math.max(move.deleted, missing);
+            if (move.deleted) return 'partial';
+            return source ? 'changed' : 'unknown';
+        }
+
+        async function _undoArchiveCopy(move, scope) {
+            var back = _matchCopies(move.copy, move.source, move.target, move.dir, move.dest, move.path, move.bundle);
+            if (!back || !scope) return false;
+            back.archive = true;
+            back.deleted = 0;
+            try { return await _finishProjectMove(back, scope); } catch (_) { return false; }
         }
 
         async function archive(ids, nowMs) { return _serialized(function () { return _archiveInner(ids, nowMs); }); }
-        async function _archiveInner(ids, nowMs) {
+        async function _archiveInner(ids, nowMs) { return _transferProjects(ids, false, nowMs); }
+        async function restore(ids) { return _serialized(function () { return _restoreInner(ids); }); }
+        async function _restoreInner(ids) { return _transferProjects(ids, true); }
+
+        async function _transferProjects(ids, restoring, nowMs) {
             var SH = global.AEAssetsShared;
-            var list = Array.isArray(ids) ? ids : [ids];
+            var list = new Set(Array.isArray(ids) ? ids : [ids]);
             var ts = new Date(nowMs == null ? Date.now() : nowMs).toISOString();
             var stamp = SH.archiveStamp(nowMs);
             var archiveDir = _archiveDirPath();
-            var res = { archived: [], missing: [], failures: [] };
-            var undo = [];
+            var res = restoring ? { restored: [], failures: [] } : { archived: [], missing: [], failures: [] };
+            var scope = await SH.prepareManifestCleanup(_AEFS, dataDir, _indexPath, _items);
+            var probe = restoring ? null : await SH.probeAssets(_AEFS, _items, 'aepPath', Array.from(list), true);
+            var changes = new Map(), staged = [], revert = new Map();
+            var planned = new Set(), jobs = [], released = [];
             var dirReady = false;
-            for (var i = 0; i < list.length; i++) {
-                var it = getById(list[i]);
-                if (!it) { res.failures.push({ id: list[i], error: AEI18n.t('条目不存在') }); continue; }
-                if (_isArch(it)) { res.failures.push({ id: it.id, name: it.name, error: AEI18n.t('条目已是归档态') }); continue; }
-                if (!it.targetFolder) {
-                    // 无实体目录（理论不该出现，标准化保证所有工程套文件夹）：按裸 .aep 文件走单文件归档
-                    if (!it.aepPath) { res.failures.push({ id: it.id, name: it.name, error: AEI18n.t('条目无实体路径，无法归档') }); continue; }
+            var conflict = AEI18n.t('文件状态未确认或已变化，请重新扫描');
+            function fail(it, msg) { res.failures.push({ id: it.id, name: it.name, error: msg || conflict }); }
+            for (var id of list) {
+                var it = getById(id);
+                if (!it) { fail({ id: id }, AEI18n.t('条目不存在')); continue; }
+                if (_isArch(it) !== restoring) {
+                    fail(it, restoring ? AEI18n.t('条目未归档') : AEI18n.t('条目已是归档态'));
+                    continue;
                 }
-                if (it.missing) {
-                    // 文件已丢失：无实体可归档 → 移除索引（回执单列 missing）
-                    var idx = _items.indexOf(it);
-                    _items.splice(idx, 1);
-                    undo.push({ kind: 'drop', it: it, idx: idx });
+                if (restoring && !_projectName(it.name) && (!it.targetFolder || !_projectDir(it.archivedFrom))) {
+                    fail(it, AEI18n.t('恢复目标越界或名称非法，已拒绝'));
+                    continue;
+                }
+                if (!scope || !await scope.current() || !_ownsProject(it)) { fail(it); continue; }
+                if (!restoring && it.missing) {
+                    if (probe.states.get(it) !== false) { fail(it); continue; }
+                    changes.set(it, null);
                     res.missing.push({ id: it.id, name: it.name });
                     continue;
                 }
-                if (!dirReady) {
-                    var mkOk = await _AEFS.mkdirAsync(archiveDir);
-                    if (mkOk !== true) { res.failures.push({ id: it.id, name: it.name, error: AEI18n.t('归档区创建失败') }); continue; }
-                    dirReady = true;
-                }
-                var moved = false;
-                var movedAsFile = false;   // 裸件（文件移动）与目录包移动在下游判据上必须区分
-                var dst = null;
-                var newAepPath = null;
-                var saved = {
-                    targetFolder: it.targetFolder, aepPath: it.aepPath,
-                    archived: it.archived, archivedAt: it.archivedAt,
-                    hadAt: ('archivedAt' in it), hadFrom: ('archivedFrom' in it), archivedFrom: it.archivedFrom
-                };
-                if (it.targetFolder) {
-                    var oldDir = it.targetFolder;
-                    dst = await _uniqueArchiveDir(stamp, it.name, it);
-                    if (!dst) { res.failures.push({ id: it.id, name: it.name, error: AEI18n.t('归档路径生成失败') }); continue; }
-                    var cpOk = false;
-                    try { cpOk = await _AEFS.copyDirAsync(oldDir, dst); } catch (_) { cpOk = false; }
-                    if (!cpOk) { res.failures.push({ id: it.id, name: it.name, error: AEI18n.t('目录复制失败（未归档·原位置保留）') }); continue; }
-                    // copy 全成功才删源（cleanGarbage 同款 copy+delete 移动语义）
-                    var rmRes = await _removeDir(oldDir, { skipRecycle: true });
-                    if (!(rmRes && rmRes.success === true)) {
-                        // 源已被部分删除（deleted>0）时不可逆——再删 dst 副本会把那些
-                        // 已从源删掉的文件一起埋葬（skipRecycle 物理删除，不进回收站）。
-                        // 只有"一点没动"（deleted===0）才可能走原有回滚：删副本、原位置保留、continue。
-                        if (!(rmRes && rmRes.deleted > 0)) {
-                            // （源整体消失）：deleted===0 ≠「源还在」——源目录在 copy 完成后被外部
-                            // 删除/网络盘掉线时 listFiles/listDirs 折叠成 []、rmdir 对不存在路径恒 false，
-                            // 同样得到 deleted===0；不加复核就会删掉 dst 唯一副本（源与副本双失）。
-                            // 与文件级同口径：先 exists(源) 复核——源已不存在＝删除事实已成立，
-                            // 保留副本、条目按移动完成继续并如实警告（不静默）；源仍在才回滚删副本。
-                            var srcGone = false;
-                            try { srcGone = !(await _AEFS.exists(oldDir)); } catch (_) { srcGone = false; }
-                            if (!srcGone) {
-                                try { await _removeDir(dst, { skipRecycle: true }); } catch (_) {}
-                                res.failures.push({ id: it.id, name: it.name, error: AEI18n.t('原目录删除失败（已回滚，原位置保留）') });
-                                continue;
-                            }
-                            res.failures.push({ id: it.id, name: it.name, error: AEI18n.t('删除通道回报失败但源已不存在，已按移动完成处理，副本保留') });
-                        } else {
-                            // 部分删除已发生：保留完整副本、条目按完成归档，并把如实说明推进 failures（不静默）
-                            res.failures.push({
-                                id: it.id, name: it.name,
-                                error: AEI18n.t('原目录仅部分删除（残留 ') + rmRes.failures.length + AEI18n.t(' 项，源已不可逆变更）；归档副本已保留')
-                            });
-                        }
+                var target;
+                try {
+                    if (restoring) target = await _resolveRestoreTarget(it, planned);
+                    else {
+                        if (!dirReady) dirReady = await _AEFS.mkdirAsync(archiveDir) === true;
+                        if (!dirReady) { fail(it, AEI18n.t('归档区创建失败')); continue; }
+                        var stem = it.targetFolder ? it.name : _baseNameFromFile(it.aepPath).slice(0, -4);
+                        target = await _availableProjectPath(archiveDir, stamp + '_' + stem, it.targetFolder ? '' : '.aep', it, 2, planned);
                     }
-                    newAepPath = dst + '/' + (String(it.aepPath || '').split('/').pop() || (_baseNameFromFile(it.aepPath) || it.name + '.aep'));
-                    moved = true;
-                } else {
-                    // 经去重（同秒同名 / 既有未登记件都不得覆盖）
-                    dst = await _uniqueArchiveFile(stamp, _baseNameFromFile(it.aepPath), it);
-                    var cpF = false;
-                    try { cpF = await _AEFS.copyFileAsync(it.aepPath, dst); } catch (_) { cpF = false; }
-                    if (!cpF) { res.failures.push({ id: it.id, name: it.name, error: AEI18n.t('文件复制失败（未归档·原位置保留）') }); continue; }
-                    var delF = false;
-                    try { delF = await _AEFS.deleteFile(it.aepPath); } catch (_) { delF = false; }
-                    // 数据安全：deleteFile 回报 false ≠「源还在」——Bridge 已执行删除但回包丢失
-                    // （空闲退出/被杀/网络异常）时，cep.fs/ExtendScript 回退对「已不存在」同样返回
-                    // false（同一失败语义）。必须用 exists(源) 复核：源仍在才回滚删副本；源已消失
-                    // 即视为删除成功（保留副本、按移动完成继续），否则会把唯一副本删掉、源与副本双失。
-                    if (!delF && await _AEFS.exists(it.aepPath)) {
-                        try { await _AEFS.deleteFile(dst); } catch (_) {}
-                        res.failures.push({ id: it.id, name: it.name, error: AEI18n.t('原文件删除失败（已回滚，原位置保留）') });
-                        continue;
-                    }
-                    if (!delF) {
-                        // 通道假失败但源已不存在：不删 dst，按移动完成继续，如实警告（不静默）
-                        res.failures.push({ id: it.id, name: it.name, error: AEI18n.t('删除通道回报失败但源已不存在，已按移动完成处理，副本保留') });
-                    }
-                    newAepPath = dst;
-                    moved = true;
-                    movedAsFile = true;
-                }
-                if (!moved) continue;
-                undo.push({ kind: 'flag', it: it, saved: saved });
-                it.archivedFrom = saved.targetFolder || '';
-                // 裸件（无 targetFolder）归档**不写 targetFolder**——它的语义是"归档的那个目录"，
-                // 下游以它作目录判据：restore 走 copyDirAsync、_deleteArchivedPackages 走 _removeDir+rmdir。
-                // 曾把 .aep 文件路径写进 targetFolder → 裸件既恢复不了（copyDir 空失败）也清扫不掉（rmdir 非目录）。
-                it.targetFolder = movedAsFile ? '' : dst;
-                it.aepPath = newAepPath;
-                it.archived = true;
-                it.archivedAt = ts;
-                res.archived.push({ id: it.id, name: it.name, folder: it.folder, archivePath: dst });
+                } catch (_) { target = null; }
+                if (!target) { fail(it); continue; }
+                planned.add(_pathKey(target));
+                jobs.push({ it: it, target: target });
             }
-            if (undo.length) await _flushAfterMove();   // 不回滚：物理状态已变更（见 _flushAfterMove 注释）
+            if (restoring && jobs.length) {
+                var reserved = jobs.map(function (j) { return j.target; });
+                scope = await _publishArchiveMoves(new Map(), scope, reserved);
+            }
+            for (var plan of jobs) {
+                it = plan.it;
+                var move = null;
+                try { if (scope) move = await _stageArchiveMove(it, plan.target, scope); } catch (_) {}
+                if (!move) {
+                    if (restoring && await _probePathState(it.targetFolder || it.aepPath) === 'gone') {
+                        fail(it, AEI18n.t('归档副本已丢失（疑被外部清理），无法恢复: ') + (it.targetFolder || it.aepPath));
+                    } else fail(it);
+                    continue;
+                }
+                changes.set(it, _archiveRecord(it, move, restoring, ts));
+                staged.push({ it: it, move: move });
+            }
+            if (!changes.size) return res;
+            // 先原子发布整批索引，再清理已核对的源版本。写入失败时不动原件。
+            scope = await _publishArchiveMoves(changes, scope);
+            for (var job of staged) {
+                var m = job.move, original = job.it;
+                job.state = await _settleArchiveMove(m, scope);
+                if (job.state === 'intact' || (job.state === 'changed' && !m.deleted)) {
+                    revert.set(changes.get(original), original);
+                    continue;
+                }
+                if (job.state === 'gone') fail(original, AEI18n.t('删除通道回报失败但源已不存在，已按移动完成处理，副本保留'));
+                else if (job.state === 'partial') {
+                    var remaining = m.source.files.length - m.deleted;
+                    fail(original, restoring
+                        ? AEI18n.t('归档副本仅部分删除（残留 ') + remaining + AEI18n.t(' 项）；已恢复到新位置')
+                        : AEI18n.t('原目录仅部分删除（残留 ') + remaining + AEI18n.t(' 项，源已不可逆变更）；归档副本已保留'));
+                } else if (job.state !== 'ok') { fail(original); continue; }
+                if (!restoring && (job.state === 'ok' || job.state === 'gone')) released.push(m.dir);
+                var receipt = { id: original.id, name: original.name, folder: original.folder };
+                if (restoring) { receipt.to = m.target; res.restored.push(receipt); }
+                else { receipt.archivePath = m.target; res.archived.push(receipt); }
+            }
+            if (revert.size) {
+                scope = await _publishArchiveMoves(revert, scope, null, released);
+                for (var item of staged) {
+                    if (!revert.has(changes.get(item.it))) continue;
+                    if (item.state !== 'intact' || !await _undoArchiveCopy(item.move, scope)) fail(item.it);
+                    else fail(item.it, restoring ? AEI18n.t('归档副本清理失败（已回滚，保持归档态）')
+                        : item.move.bundle ? AEI18n.t('原目录删除失败（已回滚，原位置保留）') : AEI18n.t('原文件删除失败（已回滚，原位置保留）'));
+                }
+            }
+            if (!revert.size && released.length && scope && await scope.current()) {
+                // 清理标记失败时，加载器仍会在确认原路径不存在后清理。
+                try { await _publishArchiveMoves(new Map(), scope, null, released); } catch (_) {}
+            }
             return res;
-        }
-
-        // 恢复目标：优先 archivedFrom（父目录在且目标未被占）；否则回落 _ensureUniqueDir(name, _base)
-        async function _resolveRestoreTarget(it) {
-            var from = String(it.archivedFrom || '').replace(/\\/g, '/').replace(/\/+$/, '');
-            if (from && _inProjectAssets(from)) {
-                var parent = from.replace(/\/[^\/]+$/, '');
-                var parentOk = false;
-                try { parentOk = await _AEFS.existsAsync(parent); } catch (_) { parentOk = false; }
-                var taken = true;
-                try { taken = await _AEFS.existsAsync(from); } catch (_) { taken = true; }
-                if (parentOk && !taken) return from;
-            }
-            // 名称/路径防线：name 来自索引（可被篡改）——先过 invalidNameSeg，
-            // 再由 _inProjectAssets 复核落点，防止 _base/<name> 拼出库外路径
-            var badName = global.AEAssetsShared.badNameSeg
-                ? global.AEAssetsShared.badNameSeg(it.name) : null;
-            if (badName) return null;
-            var fb = await _ensureUniqueDir(it.name, null);
-            if (!fb || !_inProjectAssets(fb)) return null;
-            return fb;
-        }
-
-        async function restore(ids) { return _serialized(function () { return _restoreInner(ids); }); }
-        async function _restoreInner(ids) {
-            var list = Array.isArray(ids) ? ids : [ids];
-            var res = { restored: [], failures: [] };
-            var undo = [];
-            for (var i = 0; i < list.length; i++) {
-                var it = getById(list[i]);
-                if (!it) { res.failures.push({ id: list[i], error: AEI18n.t('条目不存在') }); continue; }
-                if (!_isArch(it)) { res.failures.push({ id: it.id, name: it.name, error: AEI18n.t('条目未归档') }); continue; }
-                var saved = {
-                    targetFolder: it.targetFolder, aepPath: it.aepPath,
-                    archived: it.archived, archivedAt: it.archivedAt,
-                    hadAt: ('archivedAt' in it), hadFrom: ('archivedFrom' in it), archivedFrom: it.archivedFrom
-                };
-                var srcPath = it.targetFolder;
-                var aepBase = String(it.aepPath || '').split('/').pop();
-                if (srcPath) {
-                    var target = await _resolveRestoreTarget(it);
-                    if (!target) { res.failures.push({ id: it.id, name: it.name, error: AEI18n.t('恢复目标越界或名称非法，已拒绝（自查索引中的 name/archivedFrom）') }); continue; }
-                    var cpOk = false;
-                    try { cpOk = await _AEFS.copyDirAsync(srcPath, target); } catch (_) { cpOk = false; }
-                    if (!cpOk) {
-                        // 文案精确化：归档包被外部清理与"复制通道失败"是两种事实，不得混报
-                        var pkgAlive = true;
-                        try { pkgAlive = await _AEFS.existsAsync(srcPath); } catch (_) { pkgAlive = true; }
-                        res.failures.push({
-                            id: it.id, name: it.name,
-                            error: pkgAlive ? AEI18n.t('目录恢复失败（归档副本仍在，可重试）') : AEI18n.t('归档副本已丢失（疑被外部清理），无法恢复: ') + srcPath
-                        });
-                        continue;
-                    }
-                    var rmRes = await _removeDir(srcPath, { skipRecycle: true });
-                    if (!(rmRes && rmRes.success === true)) {
-                        // 同归档分支——归档副本已被部分删除时不得再删新位置副本（否则已删残留
-                        // 无源可取回）；deleted===0（副本一点没动）才可能走回滚删新位置、保持归档态
-                        if (!(rmRes && rmRes.deleted > 0)) {
-                            // 同归档分支——归档副本整体消失（外部清理/网络盘掉线）时
-                            // deleted===0，删 target 会把刚恢复的唯一副本也删掉（源与副本双失）。
-                            // 与文件级同口径：exists(源) 复核，源已不存在则保留 target 按恢复完成继续。
-                            var srcGone = false;
-                            try { srcGone = !(await _AEFS.exists(srcPath)); } catch (_) { srcGone = false; }
-                            if (!srcGone) {
-                                try { await _removeDir(target, { skipRecycle: true }); } catch (_) {}
-                                res.failures.push({ id: it.id, name: it.name, error: AEI18n.t('归档副本清理失败（已回滚，保持归档态）') });
-                                continue;
-                            }
-                            res.failures.push({ id: it.id, name: it.name, error: AEI18n.t('删除通道回报失败但源已不存在，已按移动完成处理，副本保留') });
-                        } else {
-                            res.failures.push({
-                                id: it.id, name: it.name,
-                                error: AEI18n.t('归档副本仅部分删除（残留 ') + rmRes.failures.length + AEI18n.t(' 项）；已恢复到新位置')
-                            });
-                        }
-                    }
-                    it.targetFolder = target;
-                    it.aepPath = target + '/' + aepBase;
-                } else {
-                    // 裸文件归档（无 targetFolder）：恢复到 _base 下
-                    var tfb = await _ensureUniqueDirFile(it.name + '.aep');
-                    if (!tfb || !_inProjectAssets(tfb)) {
-                        res.failures.push({ id: it.id, name: it.name, error: AEI18n.t('恢复目标越界或名称非法，已拒绝') });
-                        continue;
-                    }
-                    var targetFile = tfb;
-                    var cpF = false;
-                    try { cpF = await _AEFS.copyFileAsync(it.aepPath, targetFile); } catch (_) { cpF = false; }
-                    if (!cpF) { res.failures.push({ id: it.id, name: it.name, error: AEI18n.t('文件恢复失败（归档副本仍在）') }); continue; }
-                    var delF = false;
-                    try { delF = await _AEFS.deleteFile(it.aepPath); } catch (_) { delF = false; }
-                    // 数据安全：同归档分支——deleteFile 回报 false ≠「源还在」，exists(源) 复核防
-                    // Bridge 假失败时把已恢复的唯一副本（targetFile）当回滚对象删掉。
-                    if (!delF && await _AEFS.exists(it.aepPath)) {
-                        try { await _AEFS.deleteFile(targetFile); } catch (_) {}
-                        res.failures.push({ id: it.id, name: it.name, error: AEI18n.t('归档副本清理失败（已回滚，保持归档态）') });
-                        continue;
-                    }
-                    if (!delF) {
-                        // 通道假失败但归档副本已不存在：不删 targetFile，按恢复完成继续，如实警告（不静默）
-                        res.failures.push({ id: it.id, name: it.name, error: AEI18n.t('删除通道回报失败但源已不存在，已按移动完成处理，副本保留') });
-                    }
-                    it.aepPath = targetFile;
-                }
-                undo.push({ kind: 'flag', it: it, saved: saved });
-                it.archived = false;
-                delete it.archivedAt;
-                delete it.archivedFrom;
-                res.restored.push({ id: it.id, name: it.name, folder: it.folder, to: it.targetFolder || it.aepPath });
-            }
-            if (undo.length) await _flushAfterMove();   // 不回滚：物理状态已变更（见 _flushAfterMove 注释）
-            return res;
-        }
-
-        // 裸文件恢复目标（_ensureUniqueDir 为目录语义，文件版本局部实现）
-        async function _ensureUniqueDirFile(fileName) {
-            var candidate = _base + '/' + fileName;
-            var n = 0;
-            while (await _AEFS.existsAsync(candidate)) {
-                n++;
-                candidate = _base + '/' + fileName.replace(/\.aep$/i, '') + '_' + n + '.aep';
-            }
-            return candidate;
         }
 
         async function archiveFolder(folder, nowMs) { return _serialized(function () { return _archiveFolderInner(folder, nowMs); }); }
@@ -1953,6 +1843,7 @@
                 throw new Error(AEI18n.t('本次展开 ') + ids.length + AEI18n.t(' 条，超过单次上限 ') + SH.ARCHIVE_MAX_FOLDER + AEI18n.t('，请分批'));
             }
             var res = await _archiveInner(ids, nowMs);
+            if (res.failures.length) { res.folderRecordsRemoved = []; return res; }
             // 记录移除失败不得让整个整夹归档报错（条目已归档成功）：软降级为回执附注
             try { res.folderRecordsRemoved = await _fm.removeFolderRecords(fN); }
             catch (e) {
@@ -1986,10 +1877,10 @@
         // （下次 scanMissing 标 missing），归档件成"未登记"孤儿且永不被清扫认领。
         // 重试一次（瞬时故障）；仍失败则保留与磁盘一致的内存态并抛错，等下次任意成功写入
         // （含下次 load 的收尾 _flushIndex）补齐——错误码 FLUSH_FAILED_AFTER_MOVE 便于上层如实措辞。
-        async function _flushAfterMove(tailMsg) {
-            try { await _flushIndex(); return; }
+        async function _flushAfterMove(tailMsg, options) {
+            try { await _flushIndex(options); return; }
             catch (e1) {
-                try { await _flushIndex(); return; }
+                try { await _flushIndex(options); return; }
                 catch (e2) {
                     var err = new Error(AEI18n.t('磁盘状态已变更但索引落盘失败（') + (e2 && e2.message ? e2.message : e2)
                         + AEI18n.t('）：本次操作已生效，索引将在下次成功写入时补齐；')
@@ -2047,9 +1938,10 @@
 
         // 删除核（sweep 与 purgeArchive 共用）：物理删归档包 + 删索引。
         // 第三道防线在此复核：只删位于本库 ___archive__ 下的路径（篡改索引 ⇒ 跳过计入 failed）。
-        async function _deleteArchivedPackages(targets) {
+        async function _deleteArchivedPackages(targets, automatic, prepared) {
             if (!targets.length) return { deleted: 0, failed: [] };
             var SH = global.AEAssetsShared;
+            var cleanup = await SH.prepareArchiveCleanup(_AEFS, dataDir, _base, _items, prepared);
             var del = [];
             var failed = [];
             for (var j = 0; j < targets.length; j++) {
@@ -2059,20 +1951,21 @@
                     failed.push({ id: it.id, name: it.name, path: p, error: AEI18n.t('路径不在归档区，跳过') });
                     continue;
                 }
+                if (!cleanup || !cleanup.owns(it)) {
+                    failed.push({ id: it.id, name: it.name, path: p, error: AEI18n.t('未能核对归档记录或文件版本，已跳过清理。') });
+                    continue;
+                }
                 var okOne = false;
-                if (it.targetFolder) {
-                    var rmRes = await _removeDir(it.targetFolder, { skipRecycle: true });
-                    okOne = !!(rmRes && rmRes.success === true);
-                    // 目录包也可能已被外部删除/崩溃中断：与裸文件同口径做"真不存在"复核，
-                    // 否则 purge/sweep 对已消失的包永远失败，条目成僵尸；用父目录列表交叉校验，
-                    // 避免瞬态 exists 失败被当成"已消失"而移除索引
-                    if (!okOne) okOne = await _probeArchiveDirGone(it.targetFolder);
-                } else {
-                    try { okOne = await _AEFS.deleteFile(it.aepPath); } catch (_) { okOne = false; }
-                    if (!okOne) okOne = await _probePathGone(it.aepPath);
+                try { okOne = await cleanup.remove(it, automatic); } catch (_) {}
+                if (!okOne) {
+                    okOne = it.targetFolder ? await _probeArchiveDirGone(it.targetFolder) : await _probePathGone(it.aepPath);
                 }
                 if (!okOne) { failed.push({ id: it.id, name: it.name, path: p, error: AEI18n.t('归档包删除失败') }); continue; }
                 del.push(it);
+            }
+            if (del.length && !await cleanup.current()) {
+                for (var entry of del) failed.push({ id: entry.id, name: entry.name, error: AEI18n.t('未能核对归档记录或文件版本，已跳过清理。') });
+                return { deleted: 0, failed: failed };
             }
             var undo = [];
             for (var k = 0; k < del.length; k++) {
@@ -2081,7 +1974,7 @@
                 undo.push({ kind: 'drop', it: del[k], idx: idx });
             }
             if (undo.length) {
-                try { await _flushAfterMove(AEI18n.t('若在补齐前重启面板，归档区可能仍显示这些条目（物理文件已删除，重新清理即可）')); }   // 不回滚：物理状态已变更（见 _flushAfterMove 注释）
+                try { await _flushAfterMove(AEI18n.t('若在补齐前重启面板，归档区可能仍显示这些条目（物理文件已删除，重新清理即可）'), cleanup.writeOptions); }   // 不回滚：物理状态已变更（见 _flushAfterMove 注释）
                 catch (e) {
                     // 物理删除已完成、索引未落盘：把部分结果挂在错误上，调用方据真实结果合并回执
                     e.partial = { deleted: del.length, failed: failed };
@@ -2092,7 +1985,7 @@
             var _pvDel = _previewStore();
             if (_pvDel) {
                 for (var pd = 0; pd < del.length; pd++) {
-                    try { await _pvDel.deleteOne(del[pd].id); } catch (_) {}
+                    try { await _pvDel.deleteOne(del[pd].id, _indexPath, _items); } catch (_) {}
                 }
             }
             if (del.length) {
@@ -2101,7 +1994,7 @@
                     var leftF = await _AEFS.listFilesAsync(_archiveDirPath());
                     var leftD = await _AEFS.listDirsAsync(_archiveDirPath());
                     if ((leftF || []).length === 0 && (leftD || []).length === 0) {
-                        try { await _AEFS.rmdir(_archiveDirPath()); } catch (_) {}
+                        try { if (cleanup.active()) await _AEFS.rmdir(_archiveDirPath(), { strict: true }); } catch (_) {}
                     }
                 } catch (_) {}
             }
@@ -2120,7 +2013,7 @@
                 if (SH.archiveExpiredAt(_items[i], t)) expired.push(_items[i]);
                 else kept++;
             }
-            var r = await _deleteArchivedPackages(expired);
+            var r = await _deleteArchivedPackages(expired, true);
             _lastSweep = { at: new Date(t).toISOString(), deleted: r.deleted, failed: r.failed.length, kept: kept };
             return { deleted: r.deleted, failed: r.failed, kept: kept };
         }
@@ -2140,7 +2033,7 @@
                 else if (fN !== '' && !global.AEAssetsShared.folderUnder(_items[i].folder, fN)) continue;
                 targets.push(_items[i]);
             }
-            return _deleteArchivedPackages(targets);
+            return _deleteArchivedPackages(targets, false, opts.prepared);
         }
 
         return {
@@ -2177,6 +2070,11 @@
             archiveFolder: archiveFolder,
             restoreFolder: restoreFolder,
             sweepArchive: sweepArchive,
+            prepareArchivePurge: function (ids) {
+                return _serialized(function () {
+                    return global.AEAssetsShared.prepareArchivePurge(_AEFS, dataDir, _base, _items, ids);
+                });
+            },
             purgeArchive: purgeArchive,
             listUnregisteredArchive: listUnregisteredArchive
         };

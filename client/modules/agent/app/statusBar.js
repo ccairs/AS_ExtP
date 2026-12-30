@@ -38,29 +38,121 @@
         }
     }
 
-    // 给状态条应用短促动效，强化用户感知
-    function animateStatus(el) {
-        if (typeof window.anime === 'function') {
-            window.anime({
-                targets: el,
-                opacity: [0, 1],
-                translateX: [10, 0],
-                duration: 280,
-                easing: 'easeOutCubic'
-            });
+    let panel = null;
+    let toggle = null;
+    let autoOpen = true;
+    let manualOpen = null;
+    let source = '';
+    let reading = false;
+
+    // 手动操作只对当前消息生效。同一任务的进度更新保留展开状态。
+    function syncFold(newMessage = false) {
+        if (!panel) return;
+        const next = panel.classList.contains('has-notice') ? 'notice'
+            : panel.classList.contains('is-hint') ? 'hint'
+            : panel.classList.contains('is-generating') ? 'busy' : '';
+        if (newMessage || next !== source) manualOpen = null;
+        if (!next || (newMessage && !panel.classList.contains('is-generating'))) reading = false;
+        source = next;
+        const open = !!source && !reading && (manualOpen === null ? autoOpen : manualOpen);
+        panel.classList.toggle('is-auto-open', autoOpen);
+        panel.classList.toggle('is-folded', !open && (!!source || !autoOpen));
+        toggle.disabled = !source;
+        const message = autoOpen && open && (source === 'notice' ? noticeSlot() : document.getElementById('status'));
+        toggle.title = (message && message.title) || toggle.getAttribute('aria-label') || '';
+        toggle.setAttribute('aria-expanded', String(open));
+        panel.querySelector('.ae-agent-status-bubble').setAttribute('aria-hidden', String(!open));
+    }
+
+    function setAutoOpen(enabled) {
+        const next = enabled !== false;
+        if (next === autoOpen) return;
+        autoOpen = next;
+        syncFold(true);
+    }
+
+    function setReading(value) {
+        if (reading === value) return;
+        if (value && (!source || panel.classList.contains('is-folded'))) return;
+        reading = value;
+        syncFold();
+    }
+
+    // 两侧各按 100 单位计长。短而细的亮线在前，渐宽的半透明线向后叠出光尾。
+    function bindOutline(svg) {
+        if (!svg) return;
+        const span = 22;
+        const layers = 24;
+        svg.style.setProperty('--trace-span', span + 'px');
+        const paths = Array.from({ length: layers }, (_, index) => {
+            const t = (index + 1) / layers;
+            const path = document.createElementNS('http://www.w3.org/2000/svg', 'path');
+            const rear = span * t;
+            const front = span * .46 * t * t;
+            path.setAttribute('pathLength', '200');
+            path.setAttribute('stroke-dasharray', `0 ${span - rear} ${rear - front} 120`);
+            path.setAttribute('stroke-width', .14 + 1.44 * t);
+            path.setAttribute('stroke-opacity', .006 + .6 * (1 - t) ** 2);
+            svg.appendChild(path);
+            return path;
+        });
+        function measure() {
+            const w = svg.clientWidth;
+            const h = svg.clientHeight;
+            const edge = .5;
+            const r = Math.min(14, w / 2, h / 2) - edge;
+            if (r <= 0) return;
+            const mid = w / 2;
+            const bottom = h - edge;
+            function half(side, sweep) {
+                const corner = sweep ? side + r : side - r;
+                const arc = `A${r} ${r} 0 0 ${sweep}`;
+                return `M${mid} ${bottom} H${corner} ${arc} ${side} ${bottom - r} V${edge + r} ${arc} ${corner} ${edge} H${mid}`;
+            }
+            const d = half(edge, 1) + ' ' + half(w - edge, 0);
+            paths.forEach(path => path.setAttribute('d', d));
         }
+        if (global.ResizeObserver) new global.ResizeObserver(measure).observe(svg);
+        else global.addEventListener('resize', measure);
+        measure();
+    }
+
+    function bindFloating() {
+        if (panel) return;
+        toggle = document.getElementById('aeAgentStatusToggle');
+        if (!toggle) return;
+        panel = _currentStatusPanel();
+        if (!panel) return;
+        panel.classList.toggle('is-low-perf', !!global.AE_ExtP_LowPerfMode);
+        toggle.addEventListener('click', () => {
+            if (toggle.disabled) return;
+            manualOpen = panel.classList.contains('is-folded');
+            reading = false;
+            syncFold();
+        });
+        syncFold();
+        bindOutline(panel.querySelector('.ae-agent-status-outline'));
+    }
+
+    // 通知使用独立槽位，超时回调不清除引擎写入的执行状态。
+    function noticeSlot() {
+        return document.getElementById('aeAgentInlineStatus') || document.getElementById('status');
     }
 
     function hideStatus() {
-        const status = document.getElementById('status');
+        clearStatusTimers();
+        const panel = _currentStatusPanel();
+        if (panel) panel.classList.remove('has-notice');
+        syncFold();
+        const status = noticeSlot();
         if (!status) {
             return;
         }
         status.textContent = '';
-        status.style.display = 'flex';
+        status.title = '';
+        status.style.display = 'none';
         status.style.visibility = 'hidden';
-        status.style.opacity = '1';
-        status.className = 'status-inline';
+        status.className = 'ae-agent-inline-status status-inline';
     }
 
     // 状态条的宿主面板。团队模式的 lane 也写这条
@@ -80,8 +172,6 @@
             var dom = (lanes && typeof lanes.domFor === 'function') ? lanes.domFor(laneId) : null;
             var lanePanel = (dom && dom.statusPanelId) ? document.getElementById(dom.statusPanelId) : null;
             if (lanePanel) return lanePanel;
-            // 该 lane 的面板缺席（骨架变体 / 尚未渲染）：**回落单例**——状态文案 #status 就在
-            // 单例面板里，脉冲凭空消失比打在"上一层"更糟（用户得不到任何可见反馈）。
         }
         return document.getElementById('aeAgentStatusPanel');
     }
@@ -91,8 +181,17 @@
         if (!panel) {
             return;
         }
+        const repeat = panel.classList.contains('has-notice') || panel.classList.contains('is-generating');
+        panel.classList.add('has-notice');
+        syncFold(true);
         panel.classList.remove('is-highlight');
         requestAnimationFrame(() => {
+            if (repeat && !panel.classList.contains('is-folded')) {
+                const outline = panel.querySelector('.ae-agent-status-outline');
+                if (outline && outline.getAnimations) {
+                    outline.getAnimations({ subtree: true }).forEach(animation => { animation.currentTime = 0; });
+                }
+            }
             panel.classList.add('is-highlight');
             setTimeout(() => {
                 panel.classList.remove('is-highlight');
@@ -118,33 +217,22 @@
         });
     }
 
-    // 音效节流：状态条为单槽显示（新消息覆盖旧消息），模块挂载等场景会
-    // 短时间内连弹多条状态，音效需同步合并——常规音效 1 秒窗口内只响第一声，
-    // 避免连成"叮叮叮"；error 级别不受长窗口限制（仅 300ms 防错误级联重叠），保证错误不被吞。
+    // 状态条的常规通知合并为每秒一次。警告与错误由共享音效按优先级合并。
     var _beepLastAt = 0;
-    var _beepErrLastAt = 0;
     var BEEP_GAP_MS = 1000;
-    var BEEP_ERR_GAP_MS = 300;
 
     function beepForStatus(type, tone) {
         if (typeof global.aeBeep !== 'function') return;
         if (type !== 'success' && type !== 'error' && type !== 'warn' && type !== 'info') return;
         const now = Date.now();
-        if (type === 'error') {
-            if (now - _beepErrLastAt < BEEP_ERR_GAP_MS) return;
-            _beepErrLastAt = now;
-            _beepLastAt = now;
-            global.aeBeep(tone === 'status-tone-fatal' ? 'danger' : 'error');
-            return;
-        }
-        if (now - _beepLastAt < BEEP_GAP_MS) return;
+        if ((type === 'info' || type === 'success') && now - _beepLastAt < BEEP_GAP_MS) return;
         _beepLastAt = now;
-        global.aeBeep(type);
+        global.aeBeep(tone === 'status-tone-fatal' ? 'danger' : type);
     }
 
     // 显示状态提示；支持 sticky 模式并可按 debug 策略过滤 info
     function showStatus(message, type, options = {}) {
-        const status = document.getElementById('status');
+        const status = noticeSlot();
         if (!status) {
             return;
         }
@@ -156,6 +244,7 @@
         const sticky = !!options.sticky;
         const autoHideMs = Number.isFinite(options.autoHideMs) ? options.autoHideMs : 3500;
         const rawMessage = String(message || '');
+        if (!rawMessage.trim()) return hideStatus();
 
         // 每次展示新状态前先清理旧计时器，避免旧 hideTimer 抢先把新消息隐藏。
         if (statusState.hideTimer) {
@@ -172,10 +261,9 @@
         status.textContent = rawMessage.replace(/\s+/g, ' ').trim();
         status.title = rawMessage;
         const tone = resolveStatusTone(message, type);
-        status.className = `status-inline ${type} ${tone}`;
+        status.className = `ae-agent-inline-status status-inline ${type} ${tone}`;
         status.style.display = 'flex';
         status.style.visibility = 'visible';
-        animateStatus(status);
         pulseStatusPanel();
 
         // 音效反馈：对齐共享 toast 的按类型播报；致命错误（fatal tone）升级为更重的 danger 音效
@@ -208,6 +296,10 @@
     global.AEAgentApp = global.AEAgentApp || {};
     global.AEAgentApp.statusBar = {
         state: statusState,
+        bindFloating,
+        setAutoOpen,
+        syncFold,
+        setReading,
         showStatus,
         hideStatus,
         clearStatusTimers,

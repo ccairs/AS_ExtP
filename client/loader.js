@@ -12,7 +12,26 @@
         console.error('[loader] SCRIPTS_MANIFEST 缺失或为空，脚本未加载');
         return;
     }
+    var readyKey = 'as_extp_panel_started';
+    try { manifest.fastStartup = global.localStorage.getItem(readyKey) === '1'; }
+    catch (_) { manifest.fastStartup = false; }
+    manifest.markReady = function () {
+        try { global.localStorage.setItem(readyKey, '1'); } catch (_) {}
+    };
+    function include(file) {
+        document.write('<script src="' + file + '"><\/script>');
+    }
+    // 首次启动预载语言包供声明页切换。后续只注入清单中的当前语言。
+    var locales = Object.create(null);
+    if (manifest.fastStartup) {
+        manifest.loadLocale = function (id) {
+            if (locales[id] && document.readyState === 'loading') include(locales[id]);
+        };
+    }
     for (var i = 0; i < manifest.files.length; i++) {
-        document.write('<script src="' + manifest.files[i] + '"><\/script>');
+        var file = manifest.files[i];
+        var locale = /^shared\/i18n\/locales\/([^/]+)\.js$/.exec(file);
+        if (manifest.fastStartup && locale) locales[locale[1]] = file;
+        else include(file);
     }
 })(window);

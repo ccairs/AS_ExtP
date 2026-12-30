@@ -1,4 +1,4 @@
-// previewSheet.js — getPreviewFrame 面板侧后处理（多时间点联系表 + 局部裁切放大）
+// previewSheet.js — getPreviewFrame 面板侧后处理（多时间点联系表、局部裁切放大、合成坐标网格）
 //
 // 位置与职责：aeTools.jsx 的 _getPreviewFrames 逐时间点抓出的是一堆 PNG（AE 侧没有 canvas，
 // 拼不了图）；本模块在**面板侧**把它们拼成一张带时间标签的网格图并落盘，再把工具结果里
@@ -19,7 +19,7 @@
 //   - 合成失败不吞结果：原样返回多帧回执并加 contactSheet:false + sheetError，顶层 filePath
 //     退化为第一帧（与单帧路径同形）；裁切失败只加 cropError，注入整帧，工具仍算成功。
 //   - 纯函数（gridFor/computeSheetLayout/formatTimeLabel/buildSheetResult/parseCropRequest/
-//     cropOutputSize/cropMeta）无 DOM，可 vm 单测；canvas 编排（composeSheet/cropSingleFrame）
+//     cropOutputSize/cropMeta）无 DOM，可 vm 单测；canvas 编排（composeSheet/renderSingleFrame）
 //     依赖浏览器 Image/canvas，真机验证。
 (function (global) {
     'use strict';
@@ -84,13 +84,17 @@
     // 布局：按第一帧尺寸等比缩放到单格 ≤ maxCellWidth，各格同尺寸（同合成抓帧，宽高一致）。
     // 裁切模式下 frameW/H 传裁切输出尺寸；裁切输出长边 > MAX_CELL_WIDTH 时仍会被等比缩到这里
     // 的单格上限（整表总预算优先，不因裁切把整表撑到图片链 4096 上限之外）。
-    function computeSheetLayout(count, frameW, frameH, maxCellWidth) {
+    function computeSheetLayout(count, frameW, frameH, maxCellWidth, maxSheetHeight) {
         var g = gridFor(count);
         var cap = maxCellWidth || MAX_CELL_WIDTH;
         var w = Math.max(1, Number(frameW) || 1);
         var h = Math.max(1, Number(frameH) || 1);
         var cellW = Math.max(1, Math.round(w * Math.min(1, cap / w)));
         var cellH = Math.max(1, Math.round(h * (cellW / w)));
+        if (maxSheetHeight && cellH * g.rows > maxSheetHeight) {
+            cellH = Math.max(1, Math.floor(maxSheetHeight / g.rows));
+            cellW = Math.max(1, Math.round(w * (cellH / h)));
+        }
         return {
             cols: g.cols, rows: g.rows,
             cellW: cellW, cellH: cellH,
@@ -275,11 +279,51 @@
         };
     }
 
+    // width/height 由面板按 PNG 修正前是合成尺寸，旧回执没有 compWidth/compHeight 时可用。
+    function previewGrid(args, payload) {
+        if (!args || args.grid === undefined || args.grid === false) return null;
+        if (!global.AECoordinateGrid || typeof global.AECoordinateGrid.parse !== 'function'
+            || typeof global.AECoordinateGrid.draw !== 'function') {
+            return { error: '坐标网格模块不可用' };
+        }
+        var req = global.AECoordinateGrid.parse(args);
+        if (!req || req.error) return req;
+        return {
+            size: req.size,
+            compWidth: payload.compWidth || payload.width,
+            compHeight: payload.compHeight || payload.height
+        };
+    }
+
+    // 从实际绘制的 PNG 像素矩形映射到原合成，保留裁切取整及非等比降采样的影响。
+    function drawPreviewGrid(ctx, grid, target, iw, ih, crop, topInset) {
+        if (!(iw > 0 && ih > 0)) throw new Error('无法确定预览帧像素尺寸');
+        var cw = grid.compWidth || iw, ch = grid.compHeight || ih;
+        var source = crop ? {
+            x: crop.x * cw / iw, y: crop.y * ch / ih,
+            width: crop.width * cw / iw, height: crop.height * ch / ih
+        } : { x: 0, y: 0, width: cw, height: ch };
+        if (!global.AECoordinateGrid.draw(ctx, target, source, grid.size, topInset)) {
+            grid.error = '预览区域太小，无法完整显示坐标网格。';
+        }
+    }
+
+    function withGridResult(payload, grid, error) {
+        if (!grid) return payload;
+        var out = _copy(payload);
+        if (error || grid.error) {
+            out.gridError = error || grid.error;
+        } else {
+            out.grid = true;
+            out.gridSize = grid.size;
+            out.gridNote = '网格数字为原合成像素坐标，左上角为原点，X 向右、Y 向下。过密时按整倍数抽稀。';
+        }
+        return out;
+    }
+
     // 单格左上角时间标签（半透明底 + 白字）：让多帧联系表自证「哪一格是哪个时刻」。
-    function drawLabel(ctx, label, x, y, layout) {
+    function drawLabel(ctx, label, x, y, layout, fs, pad) {
         if (!label || typeof ctx.fillText !== 'function') return;
-        var fs = Math.max(14, Math.round(layout.cellH / 18));
-        var pad = Math.round(fs * 0.35);
         ctx.font = fs + 'px sans-serif';
         var barW = Math.min(layout.cellW, Math.round(ctx.measureText(label).width) + pad * 2);
         var barH = fs + pad * 2;
@@ -287,7 +331,7 @@
         ctx.fillRect(x, y, barW, barH);
         ctx.fillStyle = '#ffffff';
         ctx.textBaseline = 'top';
-        ctx.fillText(label, x + pad, y + pad);
+        ctx.fillText(label, x + pad, y + pad, Math.max(1, layout.cellW - 2 * pad));
     }
 
     // items: [{url, label, crop?}]（按格子顺序）。crop = {x,y,width,height,outWidth,outHeight}
@@ -295,7 +339,7 @@
     // 源矩形按各帧**实际解码尺寸**再钳一次：若 PNG 实际像素与回执 width/height 不一致，
     // 正常路径（两者相同）逐像素不变，异常路径也不会把源矩形画到图外。
     // deps 可选（测试注入）：{createImage, createCanvas, maxCellWidth}。
-    function composeSheet(items, deps) {
+    function composeSheet(items, deps, grid) {
         deps = deps || {};
         var mkImage = deps.createImage || function () { return new Image(); };
         var mkCanvas = deps.createCanvas || function (w, h) {
@@ -311,7 +355,14 @@
             var firstCrop = items[0] && items[0].crop;
             var baseW = firstCrop ? firstCrop.outWidth : first.w;
             var baseH = firstCrop ? firstCrop.outHeight : first.h;
-            var layout = computeSheetLayout(imgs.length, baseW, baseH, deps.maxCellWidth);
+            var layout = computeSheetLayout(imgs.length, baseW, baseH, deps.maxCellWidth, grid && MAX_CROP_H);
+            var fs = Math.max(14, Math.round(layout.cellH / 18));
+            var pad = Math.round(fs * 0.35);
+            // 小格缩短时间条，给两行坐标各留 10px。
+            if (grid && layout.cellH < fs + pad * 2 + 20) {
+                fs = 8;
+                pad = 2;
+            }
             var canvas = mkCanvas(layout.sheetW, layout.sheetH);
             var ctx = canvas.getContext('2d');
             ctx.fillStyle = '#000000';
@@ -320,21 +371,24 @@
                 var x = (i % layout.cols) * layout.cellW;
                 var y = Math.floor(i / layout.cols) * layout.cellH;
                 var c = items[i] && items[i].crop;
+                var sz = imageSizeOf(imgs[i]);
                 if (c && c.width > 0 && c.height > 0) {
-                    var sz = imageSizeOf(imgs[i]);
                     if (sz.w > 0 && sz.h > 0) {
                         var sx = Math.max(0, Math.min(c.x, sz.w - 1));
                         var sy = Math.max(0, Math.min(c.y, sz.h - 1));
                         var sw = Math.max(1, Math.min(c.width, sz.w - sx));
                         var sh = Math.max(1, Math.min(c.height, sz.h - sy));
-                        ctx.drawImage(imgs[i], sx, sy, sw, sh, x, y, layout.cellW, layout.cellH);
-                    } else {
-                        ctx.drawImage(imgs[i], c.x, c.y, c.width, c.height, x, y, layout.cellW, layout.cellH);
+                        c = { x: sx, y: sy, width: sw, height: sh };
                     }
+                    ctx.drawImage(imgs[i], c.x, c.y, c.width, c.height, x, y, layout.cellW, layout.cellH);
                 } else {
                     ctx.drawImage(imgs[i], x, y, layout.cellW, layout.cellH);
                 }
-                drawLabel(ctx, items[i].label, x, y, layout);
+                if (grid) {
+                    var target = { x: x, y: y, width: layout.cellW, height: layout.cellH };
+                    drawPreviewGrid(ctx, grid, target, sz.w, sz.h, c, items[i].label ? fs + pad * 2 : 0);
+                }
+                drawLabel(ctx, items[i].label, x, y, layout, fs, pad);
             }
             return canvasToBlob(canvas).then(function (blob) {
                 // canvas 一并回传：面板侧直接截同一个工具结果的调用方（如 shader 预览多帧
@@ -359,12 +413,15 @@
         return (p.lastIndexOf('\\') > p.lastIndexOf('/')) ? '\\' : '/';
     }
 
-    function sheetNameFor(nowMs) {
+    function sheetNameFor(nowMs, sources) {
         // 与单帧同前缀：面板 vision hook 按 /^ae_preview_\d+\.png$/ 识别预览帧，读完进保留池
         //（不即删，池内保留最新 30 张）；外接通道不删（客户端可能自读），
         // 残留由 tempSweep 按龄与保留池兜底清。改了前缀这里必须同步，否则联系表/裁切图
         // 不进池也不被清。
-        return 'ae_preview_' + nowMs + '.png';
+        var names = sources.map(function (f) { return String(f.filePath).split(/[\\/]/).pop().toLowerCase(); });
+        var name = 'ae_preview_' + nowMs + '.png';
+        while (names.indexOf(name) >= 0) name = 'ae_preview_' + (++nowMs) + '.png';
+        return name;
     }
 
     function withSheetError(payload, msg) {
@@ -431,6 +488,16 @@
         return { width: w, height: h };
     }
 
+    function withFrameSize(payload, size) {
+        if (!size || (size.width === payload.width && size.height === payload.height)) return payload;
+        var out = _copy(payload);
+        out.width = size.width;
+        out.height = size.height;
+        out.sizeNote = 'width/height 已按 PNG 实际像素校正（合成尺寸口径为 '
+            + payload.width + '×' + payload.height + '）';
+        return out;
+    }
+
     // 单帧无裁切：探测一次 PNG 实际像素。尺寸一致或探测失败 → 原样返回同一对象
     //（调用方依赖同一对象直通）；不一致 → 新对象校正 width/height + sizeNote。
     function _probeSingleFrameSize(payload, deps) {
@@ -438,31 +505,27 @@
         if (!aefs || typeof aefs.readImageBase64 !== 'function' || !payload.filePath) {
             return Promise.resolve(payload);
         }
-        return Promise.resolve(aefs.readImageBase64(payload.filePath)).then(function (r) {
+        return Promise.resolve().then(function () { return aefs.readImageBase64(payload.filePath); }).then(function (r) {
             if (!r || r.success !== true || !r.base64) return payload;
-            var size = pngSizeFromBase64(r.base64);
-            if (!size) return payload;
-            if (size.width === payload.width && size.height === payload.height) return payload;
-            var out = _copy(payload);
-            out.width = size.width;
-            out.height = size.height;
-            out.sizeNote = 'width/height 已按 PNG 实际像素校正（合成尺寸口径为 '
-                + payload.width + '×' + payload.height + '）';
-            return out;
+            return withFrameSize(payload, pngSizeFromBase64(r.base64));
         }).catch(function () {
             return payload;
         });
     }
 
-    // 单帧裁切：读原帧 → canvas 按源矩形重绘到裁切输出尺寸 → 写新 PNG → 回执改指新图。
-    // 失败一律回 withCropError（工具本身已成功，不因裁切失败报错）。
-    function cropSingleFrame(payload, crop, deps) {
+    // 单帧裁切与网格共用一次解码、绘制和写盘，原帧路径保留在 fullFramePath。
+    function renderSingleFrame(payload, crop, deps, grid) {
+        var frameSize;
+        function failed(msg) {
+            var original = withFrameSize(payload, frameSize);
+            return withGridResult(crop ? withCropError(original, msg) : original, grid, msg);
+        }
         var aefs = deps.aefs || global.AEFS;
         if (!aefs || typeof aefs.readImageBase64 !== 'function' || typeof aefs.writeBlob !== 'function') {
-            return Promise.resolve(withCropError(payload, 'AEFS 图片通道不可用，未做裁切放大'));
+            return Promise.resolve(failed('AEFS 图片通道不可用'));
         }
         var srcPath = payload.filePath;
-        if (!srcPath) return Promise.resolve(withCropError(payload, '结果里没有 filePath，无法裁切'));
+        if (!srcPath) return Promise.resolve(failed('结果里没有 filePath，无法读取预览帧'));
         var mkImage = deps.createImage || function () { return new Image(); };
         var mkCanvas = deps.createCanvas || function (w, h) {
             var c = document.createElement('canvas');
@@ -470,37 +533,56 @@
             c.height = h;
             return c;
         };
-        return Promise.resolve(aefs.readImageBase64(srcPath)).then(function (r) {
+        return Promise.resolve().then(function () { return aefs.readImageBase64(srcPath); }).then(function (r) {
             if (!r || r.success !== true || !r.base64) throw new Error('原帧读取失败');
+            frameSize = pngSizeFromBase64(r.base64);
             return loadImage(mkImage, 'data:' + (r.mime || 'image/png') + ';base64,' + r.base64);
         }).then(function (img) {
             var iw = img.naturalWidth || img.width || 0;
             var ih = img.naturalHeight || img.height || 0;
+            if (iw && ih) frameSize = { width: iw, height: ih };
+            if (crop && iw > 0 && ih > 0 && (iw !== crop.sourceWidth || ih !== crop.sourceHeight)) {
+                var mapped = remapCropToImage(crop, iw, ih);
+                if (!mapped) {
+                    var msg = '裁切区域与图像尺寸不匹配（图像 ' + iw + '×' + ih + '）';
+                    if (!grid) throw new Error(msg);
+                    payload = withCropError(payload, msg);
+                }
+                crop = mapped;
+            }
             var use = crop;
-            if (iw > 0 && ih > 0 && (iw !== crop.sourceWidth || ih !== crop.sourceHeight)) {
-                use = remapCropToImage(crop, iw, ih);
-                if (!use) throw new Error('裁切区域与图像尺寸不匹配（图像 ' + iw + '×' + ih + '）');
+            if (!crop) {
+                var cap = Math.min(1, MAX_CROP_W / iw, MAX_CROP_H / ih);
+                use = {
+                    x: 0, y: 0, width: iw, height: ih,
+                    outWidth: Math.max(1, Math.round(iw * cap)), outHeight: Math.max(1, Math.round(ih * cap))
+                };
             }
             var canvas = mkCanvas(use.outWidth, use.outHeight);
             var ctx = canvas.getContext('2d');
             ctx.drawImage(img, use.x, use.y, use.width, use.height, 0, 0, use.outWidth, use.outHeight);
+            if (grid) {
+                drawPreviewGrid(ctx, grid, { x: 0, y: 0, width: use.outWidth, height: use.outHeight }, iw, ih, use);
+                if (!crop && grid.error) throw new Error(grid.error);
+            }
             return canvasToBlob(canvas).then(function (blob) {
                 return { blob: blob, use: use };
             });
         }).then(function (made) {
             var blob = made.blob, use = made.use;
             var nowMs = (typeof deps.now === 'number') ? deps.now : (new Date()).getTime();
-            var name = sheetNameFor(nowMs);
+            var name = sheetNameFor(nowMs, [payload]);
             var path = dirOf(srcPath) + sepOf(srcPath) + name;
             return Promise.resolve(aefs.writeBlob(path, blob)).then(function (ok) {
-                if (ok !== true) throw new Error('裁切图写盘失败: ' + path);
-                var out = _copy(payload);
+                if (ok !== true) throw new Error((crop ? '裁切图' : '网格图') + '写盘失败: ' + path);
+                var out = grid ? withGridResult(payload, grid) : _copy(payload);
                 out.fullFramePath = payload.filePath;
                 out.filePath = path;
                 out.fileName = name;
                 out.width = use.outWidth;
                 out.height = use.outHeight;
                 out.fileSize = (blob && blob.size) || 0;
+                if (!crop) return out;
                 out.crop = cropMeta(use);
                 out.cropNote = '图已裁切放大：整帧 ' + use.sourceWidth + '×' + use.sourceHeight
                     + ' → 区域 x=' + use.x + ' y=' + use.y + ' ' + use.width + '×' + use.height
@@ -511,20 +593,20 @@
                 return out;
             });
         }).catch(function (e) {
-            return withCropError(payload, String((e && e.message) || e));
+            return failed(String((e && e.message) || e));
         });
     }
 
     // 多时间点 + 裁切：每帧读一次，按同一源矩形重绘到格子（格子取裁切输出尺寸、再受单格上限约束），
     // 再拼带时间标签的联系表。合成/读取失败沿用既有降级语义（contactSheet:false + sheetError），
     // 同时补 cropError（裁切未生效时让 LLM 知道看的是整帧）。
-    function _postProcessFrames(payload, deps, crop, cropErr) {
+    function _postProcessFrames(payload, deps, crop, cropErr, grid) {
         var aefs = deps.aefs || global.AEFS;
         if (!aefs || typeof aefs.readImageBase64 !== 'function' || typeof aefs.writeBlob !== 'function') {
             var failedNoAefs = withSheetError(payload, 'AEFS 图片通道不可用，未合成联系表');
             if (cropErr) failedNoAefs.cropError = cropErr;
             else if (crop) failedNoAefs.cropError = '裁切未生效：AEFS 图片通道不可用';
-            return Promise.resolve(failedNoAefs);
+            return Promise.resolve(withGridResult(failedNoAefs, grid, failedNoAefs.sheetError));
         }
         var frames = payload.frames;
         var sizeFailed = false;
@@ -532,7 +614,7 @@
         var sizeFailIdx = [];
         var firstSize = null;
         return Promise.all(frames.map(function (f) {
-            return Promise.resolve(aefs.readImageBase64(f.filePath));
+            return Promise.resolve().then(function () { return aefs.readImageBase64(f.filePath); });
         })).then(function (reads) {
             // 按 PNG 实际像素（IHDR）校正 frames[].width/height；请求了裁切时把源矩形
             // 重映射到实际图像尺寸（合成尺寸口径可能与抓帧分辨率不一致）
@@ -570,10 +652,10 @@
                     } : null
                 });
             }
-            return composeSheet(items, deps);
+            return composeSheet(items, deps, grid);
         }).then(function (sheet) {
             var nowMs = (typeof deps.now === 'number') ? deps.now : (new Date()).getTime();
-            var sheetName = sheetNameFor(nowMs);
+            var sheetName = sheetNameFor(nowMs, frames);
             var sheetPath = dirOf(frames[0].filePath) + sepOf(frames[0].filePath) + sheetName;
             return Promise.resolve(aefs.writeBlob(sheetPath, sheet.blob)).then(function (ok) {
                 if (ok !== true) throw new Error('联系表写盘失败: ' + sheetPath);
@@ -602,11 +684,11 @@
                         + ' → 每格 ' + sheet.layout.cellW + '×' + sheet.layout.cellH
                         + scaleNote(crop.scale)
                         + (capped ? '（裁切输出 ' + crop.outWidth + '×' + crop.outHeight
-                            + ' 超过 ' + MAX_CELL_WIDTH + ' 单格上限，已缩到单格）' : '')
+                            + ' 超过' + (grid ? '联系表' : ' ' + MAX_CELL_WIDTH + ' ') + '单格上限，已缩到单格）' : '')
                         + '；全帧仍在 frames[].filePath。核对整帧构图时不要传 region/zoom。';
                 }
                 if (cropErr) out.cropError = cropErr;
-                return out;
+                return withGridResult(out, grid);
             });
         }).catch(function (e) {
             var msg = String((e && e.message) || e);
@@ -616,16 +698,14 @@
             failed.height = frames[0].height;
             if (cropErr) failed.cropError = cropErr;
             else if (crop) failed.cropError = '裁切未生效：' + msg;
-            return failed;
+            return withGridResult(failed, grid, msg);
         });
     }
 
     // 工具结果后处理入口。签名与 imageAnalysis.postProcessAnalyzeImage 同形：
     // (payload, args, deps)。args = 本次工具调用的入参（region/zoom 在这里读）；
     // deps 仅测试注入（{aefs, now, createImage, createCanvas, maxCellWidth}），生产为 undefined。
-    // 单帧：未请求裁切时探测一次 PNG 实际像素——尺寸一致（或探测失败）原样返回同一对象，
-    // 不一致则新对象校正 width/height；请求了裁切则产出裁切图。
-    // 多帧：在原联系表流程上叠加「按同一区域裁各帧」与 IHDR 尺寸校正。
+    // 单帧未请求裁切或网格时只探测尺寸。多帧网格先于各格的时间标签绘制。
     function postProcessPreviewFrames(payload, args, deps) {
         deps = deps || {};
         if (!payload || payload.status !== 'success') return Promise.resolve(payload);
@@ -641,12 +721,20 @@
         var req = parseCropRequest(args, frameW, frameH);
         var cropErr = (req && req.error) ? req.error : '';
         var crop = (req && !req.error) ? req : null;
-        if (frames) return _postProcessFrames(payload, deps, crop, cropErr);
-        if (!crop) {
-            if (cropErr) return Promise.resolve(withCropError(payload, cropErr));
+        var grid = previewGrid(args, payload);
+        if (grid && grid.error) {
+            payload = withGridResult(payload, grid, grid.error);
+            grid = null;
+        }
+        if (frames) return _postProcessFrames(payload, deps, crop, cropErr, grid);
+        if (cropErr) {
+            payload = withCropError(payload, cropErr);
+            if (!grid) return Promise.resolve(payload);
+        }
+        if (!crop && !grid) {
             return _probeSingleFrameSize(payload, deps);
         }
-        return cropSingleFrame(payload, crop, deps);
+        return renderSingleFrame(payload, crop, deps, grid);
     }
 
     global.AEPreviewSheet = {

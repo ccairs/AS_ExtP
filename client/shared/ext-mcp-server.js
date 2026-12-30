@@ -1,31 +1,8 @@
 /**
- * ext-mcp-server.js — AS_ExtP 对外 MCP Server（stdio 传输）
- *
- * 由外部 Agent 软件（Claude Code / Cursor / VS Code Copilot 等）按其 MCP 配置拉起：
- *   command: node <项目>/client/shared/ext-mcp-server.js [--name <客户端名>]
- *
- * 链路：
- *   外部 Agent ⇄ (stdio ndjson JSON-RPC 2.0) ⇄ 本进程 ⇄ (WS) ⇄ Bridge(ext-mcp-relay)
- *   ⇄ 面板 ext_dispatch ⇄ toolExecutor('external-mcp') ⇄ AE
- *
- * 协议面（MCP 2025-06 起的规范版本，更早版本按子集兼容）：
- *   - initialize：回 capabilities（tools + elicitation）+ instructions（external-guidelines.js）
- *   - tools/list：经 relay 向面板拉取白名单投影（组开关 + per-tool 开关过滤后）
- *   - tools/call：两阶段——ext_check（面板判定是否需确认）→ 需确认且客户端支持
- *     elicitation 则 elicitation/create 软件内确认（60s 超时按拒绝处理）→ ext_call 执行
- *   - 不支持 elicitation 的客户端：需确认操作默认拒绝（确认门无人应答不得放行；
- *     用户显式跳过的出口是面板外接设置切 auto 档）
- *   - notifications/tools/list_changed：relay 推送 ext_tools_changed 时转发给客户端；
- *     面板上线（panelOnline false→true，含注册即在线）同样补发——AE 未开时严格客户端
- *     的首次 tools/list 只会拿到 BRIDGE_OFFLINE，无此通知则永远显示无工具
- *
- * 连接策略：initialize 不依赖 Bridge（离线可握手）；tools/list/call 需 Bridge+面板在线，
- *   否则回结构化错误。Bridge 端口发现：9877-9886 逐个 /health 探测（对齐面板侧 bridge.js），
- *   且只认「有活面板的桥」——extMcp.panelOnline 为假即跳过，旧桥无该字段回退 ext_registered
- * 校验（防绑到无面板的孤儿桥后所有调用落 PANEL_OFFLINE）。
- *
- * 执行模型：tools/call 走进程内 FIFO 队列串行（AE evalScript 单线程，串行是硬约束）；
- *   initialize/ping/tools/list 等非执行类请求即时处理不入队。
+ * MCP stdio 服务通过本地 Bridge 向面板请求工具清单、权限预检和执行结果。
+ * 面板离线时工具清单为空，重新上线时通知客户端刷新清单。
+ * 工具调用串行执行，握手与清单请求不进入执行队列。
+ * 调用日志优先使用 --name 指定的客户端名，其次使用初始化时的 clientInfo。
  */
 
 'use strict';
@@ -39,6 +16,9 @@ var crypto = require('crypto');
 // 是同一条图片投递链的相邻两环（形状认知必须一致），stdio（本文件）与 bridge 内嵌 HTTP
 // （ext-mcp-http.js）两个 Node 通道共用同一实现，保证同一 content 经两通道逐字节一致。
 var hoistInlineImages = require('./imageTranscode.js').hoistInlineImages;
+// 面板 hello 的唤醒信号：Bridge 写、本进程监听；文件只是提示，仍走 /health 与 ext_registered 校验。
+var extWakeSignal = require('./extWakeSignal.js');
+var { createCall, cleanClientName, clientDisplayName } = require('./ext-mcp-call.js');
 
 var PROJECT_ROOT = path.resolve(__dirname, '../..');
 
@@ -61,7 +41,11 @@ var DEFAULT_PROTOCOL_VERSION = '2025-06-18';
 
 var BRIDGE_HOST = '127.0.0.1';
 var BRIDGE_PORT_RANGE = 10;          // 9877..9886，对齐 bridge-server start() 的 maxPort
-var BRIDGE_RECONNECT_MS = 5000;      // Bridge 离线重连间隔
+var BRIDGE_RECONNECT_MS = 30000;
+var RETRY_DELAYS = [1000, 2000, 5000, 10000, BRIDGE_RECONNECT_MS];
+var WS_HANDSHAKE_MS = 5000;
+var DEFAULT_FRAME_BYTES = 16 * 1024 * 1024;   // 未在欢迎帧中声明上限的 Bridge
+var WS_REGISTER_MS = 3000;
 var RELAY_TIMEOUT_MS = 100 * 1000;   // relay 往返超时（面板有 ext_progress 心跳时按心跳续期；
                                      // 绝对上限由 relay 侧兜底——见 ext-mcp-relay.js 双闸门）
 var ELICITATION_TIMEOUT_MS = 60 * 1000;   // 确认等待超时（超时后按「未确认=拒绝」回错误）
@@ -70,18 +54,19 @@ var BRIDGE_READY_POLL_MS = 50;         // 等待轮询间隔
 var LEGACY_VERIFY_TIMEOUT_MS = 2000;   // 旧桥（无 extMcp 字段）面板兜底校验超时，对齐 /health 单端口探测的 2s
 
 var clientId = 'ext-' + process.pid + '-' + Date.now().toString(36);
-var clientName = 'unknown';
+var configuredName = '';
 
 // 命令行参数：--name <客户端名>（外部 Agent 配置里可标识自己，仅用于日志/展示）
 (function parseArgs() {
     var argv = process.argv.slice(2);
     for (var i = 0; i < argv.length; i++) {
         if (argv[i] === '--name' && argv[i + 1]) {
-            clientName = String(argv[i + 1]).slice(0, 64);
+            configuredName = cleanClientName(argv[i + 1]);
             i++;
         }
     }
 })();
+var clientName = configuredName;
 
 function log() {
     try {
@@ -133,13 +118,16 @@ function WsClient(host, port) {
     this.port = port;
     this.socket = null;
     this.frameBuffer = Buffer.alloc(0);
+    this.maxFrameBytes = DEFAULT_FRAME_BYTES;
     this.handshakeDone = false;
     this.onMessage = null;     // fn(payloadString)
-    this.onClose = null;       // fn()
+    this.onClose = null;       // fn(reason)
+    this.heartbeatTimer = null;
+    this.silentTicks = 0;
 }
 
 // 客户端→服务端帧必须 mask（RFC 6455 5.1 节）
-WsClient.prototype._encodeFrame = function (payload) {
+WsClient.prototype._encodeFrame = function (payload, opcode) {
     var len = payload.length;
     var mask = crypto.randomBytes(4);
     var header;
@@ -155,7 +143,7 @@ WsClient.prototype._encodeFrame = function (payload) {
         header[1] = 0x80 | 127;
         header.writeBigUInt64BE(BigInt(len), 2);
     }
-    header[0] = 0x81;   // FIN + text
+    header[0] = 0x80 | (opcode || 1);
     var masked = Buffer.alloc(len);
     for (var i = 0; i < len; i++) masked[i] = payload[i] ^ mask[i % 4];
     return Buffer.concat([header, mask, masked]);
@@ -184,9 +172,13 @@ WsClient.prototype._decodeFrame = function (buf) {
 };
 
 WsClient.prototype.send = function (obj) {
-    if (!this.socket || !this.handshakeDone) return false;
+    if (!this.socket || !this.handshakeDone || this.socket.destroyed || this.socket.writableEnded) return false;
+    var json = JSON.stringify(obj);
+    if (Buffer.byteLength(json) > this.maxFrameBytes) {
+        throw new Error('EXT_REQUEST_TOO_LARGE: 请求超过 Bridge 单帧上限 ' + this.maxFrameBytes + ' 字节，本次调用未下发，请缩小参数');
+    }
     try {
-        this.socket.write(this._encodeFrame(Buffer.from(JSON.stringify(obj))));
+        this.socket.write(this._encodeFrame(Buffer.from(json)));
         return true;
     } catch (e) {
         log('ws send failed: ' + (e && e.message));
@@ -194,7 +186,18 @@ WsClient.prototype.send = function (obj) {
     }
 };
 
+WsClient.prototype.watchHeartbeat = function () {
+    var self = this;
+    if (self.heartbeatTimer) return;
+    self.heartbeatTimer = setInterval(function () {
+        if (++self.silentTicks >= 4 && self.socket) self.socket.destroy(new Error('bridge heartbeat timeout'));
+    }, 20000);
+    self.heartbeatTimer.unref();
+};
+
 WsClient.prototype.close = function () {
+    clearInterval(this.heartbeatTimer);
+    this.heartbeatTimer = null;
     if (this.socket) {
         try { this.socket.destroy(); } catch (_) {}
         this.socket = null;
@@ -220,51 +223,71 @@ WsClient.prototype.connect = function (cb) {
         '\r\n';
 
     var hsBuffer = Buffer.alloc(0);
+    var handshakeSettled = false;
+    var reason = 'tcp close';
+    var hsTimer = setTimeout(function () {
+        fail(new Error('ws handshake timeout'));
+    }, WS_HANDSHAKE_MS);
+
+    function fail(err) {
+        if (handshakeSettled) return;
+        handshakeSettled = true;
+        clearTimeout(hsTimer);
+        socket.destroy();
+        if (cb) cb(err);
+    }
 
     socket.on('connect', function () {
         socket.write(handshake);
     });
 
     socket.on('data', function (data) {
+        if (self.socket !== socket || socket.destroyed) return;
+        self.silentTicks = 0;
         if (!self.handshakeDone) {
             // 握手响应阶段：累积到 \r\n\r\n
             hsBuffer = Buffer.concat([hsBuffer, data]);
             var idx = hsBuffer.indexOf('\r\n\r\n');
             if (idx === -1) {
-                if (hsBuffer.length > 8192) { socket.destroy(); if (cb) cb(new Error('handshake response too large')); }
+                if (hsBuffer.length > 8192) fail(new Error('handshake response too large'));
                 return;
             }
             var head = hsBuffer.slice(0, idx).toString();
-            if (head.indexOf('101') === -1) {
-                socket.destroy();
-                if (cb) cb(new Error('ws handshake rejected: ' + head.split('\r\n')[0]));
+            if (!/^HTTP\/1\.[01] 101\b/.test(head)) {
+                fail(new Error('ws handshake rejected: ' + head.split('\r\n')[0]));
                 return;
             }
             // 校验 Sec-WebSocket-Accept（防连到非 WS 服务）
             var expect = crypto.createHash('sha1').update(key + WS_GUID).digest('base64');
             if (head.indexOf(expect) === -1) {
-                socket.destroy();
-                if (cb) cb(new Error('ws handshake accept mismatch'));
+                fail(new Error('ws handshake accept mismatch'));
                 return;
             }
+            handshakeSettled = true;
+            clearTimeout(hsTimer);
             self.handshakeDone = true;
             var rest = hsBuffer.slice(idx + 4);
             if (cb) cb(null);
-            if (rest.length) self._onData(rest);
+            if (self.socket === socket && rest.length) self._onData(rest);
             return;
         }
         self._onData(data);
     });
 
     socket.on('error', function (err) {
-        if (!self.handshakeDone && cb) cb(err);
+        reason = err.code || err.message;
+        fail(err);
     });
-
+    socket.on('end', function () {
+        reason = 'tcp end';
+        socket.destroy();
+    });
     socket.on('close', function () {
+        fail(new Error('ws closed before handshake'));
+        if (self.socket !== socket) return;
         var wasDone = self.handshakeDone;
-        self.handshakeDone = false;
-        self.socket = null;
-        if (wasDone && self.onClose) self.onClose();
+        self.close();
+        if (wasDone && self.onClose) self.onClose(reason);
     });
 };
 
@@ -282,16 +305,21 @@ WsClient.prototype._onData = function (data) {
         }
         if (!frame) break;
         self.frameBuffer = frame.remaining;
-        if (frame.opcode === 0x9) {          // ping → pong
-            try { self.socket.write(Buffer.from([0x8A, 0x00])); } catch (_) {}
-        } else if (frame.opcode === 0x8) {   // close
-            try { self.socket.destroy(); } catch (_) {}
+        if (frame.opcode === 0x9 || frame.opcode === 0x8) {
+            if (!self.socket || self.socket.writableEnded) return;
+            if (frame.payload.length > 125) { self.socket.destroy(); return; }
+            if (frame.opcode === 0x8) {
+                self.socket.end(self._encodeFrame(frame.payload, 8));
+                self.socket.destroySoon();
+                return;
+            }
+            self.socket.write(self._encodeFrame(frame.payload, 10));
         } else if (frame.opcode === 0x1 || frame.opcode === 0x2) {
             if (self.onMessage) {
                 try { self.onMessage(frame.payload.toString()); } catch (e) { log('onMessage error: ' + e.message); }
             }
         }
-        // 0x0 continuation / 0xA pong：忽略（Bridge 不分片不发 ping）
+        if (!self.socket) return;
     }
 };
 
@@ -303,9 +331,17 @@ var ws = null;
 var wsConnected = false;
 var panelOnline = false;
 var reconnectTimer = null;
-var relayPending = {};     // requestId → { resolve, reject, timer }
-var firstConnectAttempted = false;   // connectBridge 是否已启动过（区分首次尝试与后续重连）
-var firstConnectPending = false;     // 首次连接尝试进行中（tools 请求等待窗口的开启条件）
+var relayPending = Object.create(null);     // requestId → { resolve, reject, timer }
+var retryIndex = 0;
+var lastDisconnect = 0;
+var connectedAt = 0;
+var panelGeneration = 0;
+var offlineLogSuppressed = false;    // 连续离线重试只记首次日志，连接成功清零
+var connectInFlight = false;         // 一次端口发现 + WS 握手进行中（防信号与兜底重叠触发）
+var wakePending = false;             // 连接进行中收到的面板就绪信号，落定后立即再试一次
+var wakeWatcher = null;
+var exiting = false;
+var discovery = null;               // 只中断端口探测，不关闭正在注册的 WebSocket
 
 // 探测单个端口的 /health：回 null = 该端口不可用（连接失败/非 200/非本桥，与旧判据一致）；
 // 可用则回 { panelOnline }——从 /health 的 extMcp.panelOnline 读取（bridge-server.js
@@ -313,21 +349,35 @@ var firstConnectPending = false;     // 首次连接尝试进行中（tools 请�
 // 三态：true / false / undefined（旧桥无 extMcp 字段——判定交 findBridgePort 兜底）。
 // 额外成本：对同一个响应体多做一次 JSON.parse（数百字节），不新增 HTTP 往返，
 // 候选端口的探测预算不变。
-function probeHealth(port, cb) {
-    var req = http.get({ host: BRIDGE_HOST, port: port, path: '/health', timeout: 2000 }, function (res) {
+function probeHealth(port, cb, signal) {
+    var settled = false;
+    var deadline = setTimeout(function () { req.destroy(); finish(null); }, 2000);
+    function finish(result) {
+        if (settled) return;
+        clearTimeout(deadline);
+        settled = true;
+        cb(result);
+    }
+    var req = http.get({ host: BRIDGE_HOST, port: port, path: '/health', timeout: 2000, signal: signal }, function (res) {
         var body = '';
-        res.on('data', function (c) { body += c; });
+        res.on('data', function (c) {
+            body += c;
+            if (body.length > 65536) { req.destroy(); finish(null); }
+        });
+        res.on('aborted', function () { finish(null); });
         res.on('end', function () {
-            if (res.statusCode !== 200 || body.indexOf('"ok"') === -1) { cb(null); return; }
+            if (res.statusCode !== 200 || body.indexOf('"ok"') === -1) { finish(null); return; }
             var parsed = null;
             try { parsed = JSON.parse(body); } catch (_) {}
             var po = (parsed && parsed.extMcp && typeof parsed.extMcp.panelOnline === 'boolean')
                 ? parsed.extMcp.panelOnline : undefined;
-            cb({ panelOnline: po });
+            finish({ panelOnline: po });
         });
+        res.on('error', function () { finish(null); });
     });
-    req.on('error', function () { cb(null); });
-    req.on('timeout', function () { req.destroy(); cb(null); });
+    req.on('error', function () { finish(null); });
+    // timeout 后 destroy 会再触发 error（同一请求两次回调）；findBridgePort 依赖单次落定。
+    req.on('timeout', function () { req.destroy(); finish(null); });
 }
 
 // 旧桥兜底校验：候选端口无 extMcp 字段时，用既有 WS 能力读面板在线态——
@@ -337,7 +387,7 @@ function probeHealth(port, cb) {
 // 往返（上限 LEGACY_VERIFY_TIMEOUT_MS，对齐 /health 的 2s 单端口预算）；新桥走 /health
 // 快路径不受影响。注册 id 带 -probe 后缀，不占用真实 clientId（桥侧 extClients 表按
 // 连接生命周期清理，收线即注销）。
-function verifyPanelOnline(port, cb) {
+function verifyPanelOnline(port, cb, signal) {
     var probe = new WsClient(BRIDGE_HOST, port);
     var settled = false;
     var timer = setTimeout(function () { finish(false); }, LEGACY_VERIFY_TIMEOUT_MS);
@@ -345,9 +395,12 @@ function verifyPanelOnline(port, cb) {
         if (settled) return;
         settled = true;
         clearTimeout(timer);
+        if (signal) signal.removeEventListener('abort', abort);
         probe.close();      // 判定落定即收线（close 置 handshakeDone=false，不再回调 onClose）
         cb(online);
     }
+    function abort() { finish(false); }
+    if (signal) signal.addEventListener('abort', abort, { once: true });
     probe.onMessage = function (payload) {
         var msg;
         try { msg = JSON.parse(payload); } catch (_) { return; }
@@ -366,7 +419,7 @@ function verifyPanelOnline(port, cb) {
 //   - panelOnline === false：该桥确认自己无面板 → 跳过，继续探测后续端口；
 //   - panelOnline === true：选用（单实例正常场景=首个候选即选，行为/错误码不变）；
 //   - 无该字段（旧桥）：verifyPanelOnline 用既有 WS 注册能力轻校验，确认不了则跳过。
-// 全部候选都不过 → cb(null)，走既有「bridge offline, retry in 5s」重连语境（不新增死路文案）。
+// 全部候选都不过 → cb(null)，走既有「bridge offline」重连语境（不新增死路文案）。
 // deps（端口表 + 两个探测函数）仅为测试注入点：行为级回归在不起真 socket 的前提下驱动
 // 三段判定，生产调用不传（connectBridge 即单参调用）。
 function findBridgePort(cb, deps) {
@@ -379,78 +432,189 @@ function findBridgePort(cb, deps) {
     var probe = deps.probeHealth || probeHealth;
     var verifyPanel = deps.verifyPanel || verifyPanelOnline;
     var idx = 0;
+    var finished = false;
+    function finish(port) {
+        if (finished) return;
+        finished = true;
+        cb(port);
+    }
     function next() {
-        if (idx >= ports.length) { cb(null); return; }
+        if (finished) return;
+        if ((deps.signal && deps.signal.aborted) || idx >= ports.length) { finish(null); return; }
         var port = ports[idx++];
+        var probeSettled = false;
         probe(port, function (health) {
+            if (finished || probeSettled) return;
+            probeSettled = true;
+            if (deps.signal && deps.signal.aborted) { finish(null); return; }
             if (!health) { next(); return; }
             if (health.panelOnline === false) {
-                log('port ' + port + ': bridge has no panel online, skipping');
+                if (!offlineLogSuppressed) log('port ' + port + ': bridge has no panel online, skipping');
                 next();
                 return;
             }
-            if (health.panelOnline === true) { cb(port); return; }
+            if (health.panelOnline === true) { finish(port); return; }
+            var verifySettled = false;
             verifyPanel(port, function (online) {
-                if (online) { cb(port); return; }
-                log('port ' + port + ': panel not confirmed via ext_registered, skipping');
+                if (finished || verifySettled) return;
+                verifySettled = true;
+                if (online) { finish(port); return; }
+                if (!offlineLogSuppressed) log('port ' + port + ': panel not confirmed via ext_registered, skipping');
                 next();
-            });
-        });
+            }, deps.signal);
+        }, deps.signal);
     }
     next();
 }
 
-function connectBridge() {
-    if (reconnectTimer) { clearTimeout(reconnectTimer); reconnectTimer = null; }
-    // 首次尝试标记：进行中开启 tools 请求等待窗口（waitForBridge），任一路径落定即关闭
-    var isFirst = !firstConnectAttempted;
-    firstConnectAttempted = true;
-    if (isFirst) firstConnectPending = true;
-    findBridgePort(function (port) {
-        if (!port) {
-            if (isFirst) firstConnectPending = false;
-            log('bridge offline, retry in ' + (BRIDGE_RECONNECT_MS / 1000) + 's');
-            reconnectTimer = setTimeout(connectBridge, BRIDGE_RECONNECT_MS);
-            return;
-        }
-        ws = new WsClient(BRIDGE_HOST, port);
-        ws.onMessage = onRelayMessage;
-        ws.onClose = function () {
-            wsConnected = false;
-            panelOnline = false;
-            failAllRelayPending('BRIDGE_DISCONNECTED: Bridge connection lost');
-            log('bridge ws closed, reconnect in ' + (BRIDGE_RECONNECT_MS / 1000) + 's');
-            reconnectTimer = setTimeout(connectBridge, BRIDGE_RECONNECT_MS);
-        };
-        ws.connect(function (err) {
-            if (isFirst) firstConnectPending = false;
-            if (err) {
-                log('bridge ws connect failed: ' + err.message);
-                reconnectTimer = setTimeout(connectBridge, BRIDGE_RECONNECT_MS);
-                return;
-            }
-            wsConnected = true;
-            log('bridge connected on port ' + port);
-            // 注册身份 → relay 回 ext_registered（含面板在线态）
-            ws.send({ type: 'ext_register', clientId: clientId, clientName: clientName });
-        });
+function clearRetry() {
+    if (reconnectTimer) clearTimeout(reconnectTimer);
+    reconnectTimer = null;
+}
+
+function scheduleRetry(immediate) {
+    clearRetry();
+    var delay = immediate ? 0 : RETRY_DELAYS[Math.min(retryIndex++, RETRY_DELAYS.length - 1)];
+    if (!offlineLogSuppressed || delay < BRIDGE_RECONNECT_MS) log('retry in ' + delay + 'ms');
+    offlineLogSuppressed = true;
+    reconnectTimer = setTimeout(connectBridge, delay);
+}
+
+function handleBridgeClosed(reason) {
+    var previous = ws;
+    var duration = connectedAt ? Date.now() - connectedAt : 0;
+    ws = null;
+    wsConnected = false;
+    if (previous && previous.close) previous.close();
+    failAllRelayPending('BRIDGE_DISCONNECTED: Bridge connection lost（已派发的调用可能仍在执行，勿盲目重试）');
+    setPanelOnline(false);
+    log('bridge disconnected, reason=' + (reason || 'close') + ', durationMs=' + duration);
+    var immediate = Date.now() - lastDisconnect >= 10000;
+    lastDisconnect = Date.now();
+    if (immediate) retryIndex = 0;
+    scheduleRetry(immediate);
+}
+
+// 在线面板不受重复信号影响。只有桥在线时，重新发现有面板的端口。
+function wakeBridgeConnect() {
+    if (wsConnected && panelOnline) return;
+    clearRetry();
+    if (connectInFlight) {
+        wakePending = true;
+        if (discovery) discovery.abort();
+        return;
+    }
+    if (wsConnected) handleBridgeClosed('panel offline');
+    retryIndex = 0;
+    connectBridge();
+}
+
+function stopWakeWatcher() {
+    if (wakeWatcher) wakeWatcher.close();
+    wakeWatcher = null;
+}
+
+function startWakeWatcher() {
+    if (wakeWatcher || exiting || require.main !== module) return;
+    wakeWatcher = extWakeSignal.watchPanelReady(extWakeSignal.defaultSignalPath(), function () {
+        log('panel-ready signal received');
+        wakeBridgeConnect();
     });
 }
 
-// ── Bridge 就绪等待（启动竞态修复）──
-// 客户端拉起本进程后 initialize→initialized→tools/list 毫秒级连发，而 connectBridge 的
-// 端口探测 + WS 握手需数十 ms；首次尝试进行中时等待其落定而非立即拒绝（最长 BRIDGE_READY_WAIT_MS）。
-// 非等待窗口（已连上 / connectBridge 从未启动（require 测试场景）/ 首次尝试已落定）立即
-// 返回当前态——重连窗口中的调用与测试微任务级联语义保持不变。
-function waitForBridge() {
+function connectBridge(completeScan) {
+    clearRetry();
+    if (wsConnected || connectInFlight) return;
+    connectInFlight = true;
+    var ports = [];
+    for (var p = 9877; p < 9877 + BRIDGE_PORT_RANGE; p++) ports.push(p);
+
+    function offline() {
+        connectInFlight = false;
+        if (wakePending) { wakePending = false; connectBridge(true); return; }
+        scheduleRetry(false);
+    }
+
+    function scan() {
+        // 就绪信号触发的重扫会走完候选端口，期间的新信号合并到下一轮。
+        discovery = completeScan ? null : new AbortController();
+        findBridgePort(function (port) {
+            discovery = null;
+            if (!port) { offline(); return; }
+            ports = ports.slice(ports.indexOf(port) + 1);
+            var candidate = new WsClient(BRIDGE_HOST, port);
+            var timer;
+            var settled = false;
+
+            function rejectCandidate(reason) {
+                if (settled) return;
+                settled = true;
+                clearTimeout(timer);
+                candidate.close();
+                log('bridge registration failed on port ' + port + ': ' + reason);
+                if (wakePending && !completeScan) offline();
+                else scan();
+            }
+
+            candidate.onClose = rejectCandidate;
+            candidate.connect(function (err) {
+                if (err) { rejectCandidate(err.message); return; }
+                timer = setTimeout(function () { rejectCandidate('ext_registered timeout'); }, WS_REGISTER_MS);
+                candidate.onMessage = function (text) {
+                    var msg;
+                    try { msg = JSON.parse(text); } catch (_) { return; }
+                    if (settled || !msg) return;
+                    if (msg.type === 'connected' && Number.isInteger(msg.maxFrameBytes) && msg.maxFrameBytes >= 1024) {
+                        candidate.maxFrameBytes = msg.maxFrameBytes;
+                    }
+                    if (msg.type !== 'ext_registered') return;
+                    if (msg.ok !== true || msg.panelOnline !== true || (msg.clientId && msg.clientId !== clientId)) {
+                        rejectCandidate('registration rejected or panel offline');
+                        return;
+                    }
+                    settled = true;
+                    clearTimeout(timer);
+                    ws = candidate;
+                    ws.panelGeneration = msg.panelGeneration;
+                    ws.onMessage = onRelayMessage;
+                    ws.onClose = handleBridgeClosed;
+                    if (msg.heartbeat === true) ws.watchHeartbeat();
+                    wsConnected = true;
+                    connectedAt = Date.now();
+                    connectInFlight = false;
+                    wakePending = false;
+                    offlineLogSuppressed = false;
+                    log('bridge registered on port ' + port);
+                    setPanelOnline(true);
+                };
+                if (!candidate.send({ type: 'ext_register', clientId: clientId, clientName: clientName, heartbeat: true })) {
+                    rejectCandidate('registration send failed');
+                }
+            });
+        }, { ports: ports, signal: discovery ? discovery.signal : undefined });
+    }
+
+    scan();
+}
+
+// 启动与重连均等到注册结束。等待上限只结束本次请求的等待，不终止后台重连。
+function waitForBridge(signal) {
     return new Promise(function (resolve) {
-        if (wsConnected || !firstConnectPending) { resolve(wsConnected); return; }
+        if (signal && signal.aborted) { resolve(false); return; }
+        if (wsConnected || !connectInFlight) { resolve(wsConnected); return; }
         var waited = 0;
+        function finish(ready) {
+            clearInterval(iv);
+            if (signal) signal.removeEventListener('abort', abort);
+            resolve(ready);
+        }
+        function abort() { finish(false); }
         var iv = setInterval(function () {
-            if (wsConnected || !firstConnectPending) { clearInterval(iv); resolve(wsConnected); return; }
+            if (wsConnected || !connectInFlight) { finish(wsConnected); return; }
             waited += BRIDGE_READY_POLL_MS;
-            if (waited >= BRIDGE_READY_WAIT_MS) { clearInterval(iv); resolve(false); }
+            if (waited >= BRIDGE_READY_WAIT_MS) finish(false);
         }, BRIDGE_READY_POLL_MS);
+        if (signal) signal.addEventListener('abort', abort, { once: true });
     });
 }
 
@@ -464,27 +628,43 @@ function armRelayTimeout(rid) {
     clearTimeout(entry.timer);
     var ms = entry.timeoutMs || RELAY_TIMEOUT_MS;
     entry.timer = setTimeout(function () {
-        delete relayPending[rid];
+        if (relayPending[rid] !== entry) return;
+        if (wsConnected && ws) ws.send({ type: 'ext_cancel', requestId: rid });
         // 超时错误如实说明「可能仍在执行」——AE evalScript 不可取消，面板侧
         // 可能已收到派发并执行中，仅回包迟到。提示外部 Agent 勿盲目重试造成重复副作用
-        entry.reject(new Error('RELAY_TIMEOUT: no response within ' + (ms / 1000) +
-            's（面板可能仍在执行本调用，请先查询确认结果，勿盲目重试）'));
+        settleRelay(rid, 'RELAY_TIMEOUT: no response within ' + (ms / 1000) +
+            's（面板可能仍在执行本调用，请先查询确认结果，勿盲目重试）');
     }, ms);
 }
 
-function relayRequest(frame, timeoutMs) {
+function relayRequest(frame, timeoutMs, call) {
     return new Promise(function (resolve, reject) {
+        if (call && call.signal.aborted) { reject(new Error('EXT_CANCELLED')); return; }
+        if (call && call.generation !== null && call.generation !== panelGeneration) {
+            reject(new Error('PANEL_OFFLINE: 面板连接已变更，本次调用未派发'));
+            return;
+        }
         if (!wsConnected || !ws) {
             reject(new Error('BRIDGE_OFFLINE: Bridge is not connected'));
             return;
         }
         var rid = frame.requestId;
         frame.clientId = clientId;
+        if (call && ws.panelGeneration !== undefined) frame.panelGeneration = ws.panelGeneration;
         if (!ws.send(frame)) {
             reject(new Error('BRIDGE_OFFLINE: Bridge connection lost'));
             return;
         }
-        relayPending[rid] = { resolve: resolve, reject: reject, timer: null, timeoutMs: timeoutMs || RELAY_TIMEOUT_MS };
+        var entry = { resolve: resolve, reject: reject, timer: null, timeoutMs: timeoutMs || RELAY_TIMEOUT_MS };
+        relayPending[rid] = entry;
+        if (call) {
+            entry.call = call;
+            entry.abort = function () {
+                if (wsConnected && ws) ws.send({ type: 'ext_cancel', requestId: rid });
+                settleRelay(rid, 'EXT_CANCELLED');
+            };
+            call.signal.addEventListener('abort', entry.abort, { once: true });
+        }
         armRelayTimeout(rid);
     });
 }
@@ -494,6 +674,7 @@ function settleRelay(rid, err, result) {
     if (!entry) return;
     delete relayPending[rid];
     clearTimeout(entry.timer);
+    if (entry.call) entry.call.signal.removeEventListener('abort', entry.abort);
     if (err) entry.reject(new Error(err));
     else entry.resolve(result);
 }
@@ -506,38 +687,65 @@ function failAllRelayPending(message) {
 // ── relay → 本进程 消息分发 ──
 // 工具清单变更通知单点（复用既有构造与发送路径）：
 //   ① relay 推送 ext_tools_changed（面板策略变更）；
-//   ② 面板上线（panelOnline false→true，含注册即在线）——AE 未开时客户端 tools/list
-//      只会拿到 BRIDGE_OFFLINE，严格客户端只认 notifications/tools/list_changed，
-//      不补发就永远显示无工具。重复上线（relay 每次 hello 都广播
-//      状态）由跳变判定挡掉，不刷屏；initialize 握手前不发。
+//   ② 面板在线态变化（含注册即在线、Bridge 断开）：离线时 tools/list 回空清单，
+//      上线后通知客户端重新拉取。重复状态不刷屏；initialize 握手前不发。
 function notifyToolsListChanged() {
     if (initialized) rpcNotify('notifications/tools/list_changed');
+}
+
+function invalidatePanel() {
+    panelGeneration++;
+    Object.keys(elicitationPending).forEach(function (id) {
+        rpcNotify('notifications/cancelled', { requestId: id });
+        settleElicitation(id, 'offline');
+    });
+}
+
+function setPanelOnline(online) {
+    var next = !!online;
+    if (next === panelOnline) return;
+    panelOnline = next;
+    // 在线时已有面板状态推送，离线时才监听文件唤醒。
+    if (next) stopWakeWatcher();
+    else startWakeWatcher();
+    invalidatePanel();
+    if (next) {
+        // 一起等待注册的请求都属于本次上线的面板，即使还未到队头。
+        if (activeCall && activeCall.generation === null) activeCall.generation = panelGeneration;
+        callQueue.forEach(function (call) {
+            if (call.generation === null) call.generation = panelGeneration;
+        });
+    }
+    if (wsConnected) {
+        clearRetry();
+        if (!next) reconnectTimer = setTimeout(wakeBridgeConnect, 250);
+    }
+    notifyToolsListChanged();
 }
 
 function onRelayMessage(text) {
     var msg;
     try { msg = JSON.parse(text); } catch (e) { log('bad relay json: ' + text.slice(0, 80)); return; }
-    var prevPanelOnline;
+    if (!msg) return;
     switch (msg.type) {
         case 'ext_registered':
-            prevPanelOnline = panelOnline;
-            panelOnline = !!msg.panelOnline;
+            if (ws) ws.panelGeneration = msg.panelGeneration;
+            setPanelOnline(msg.panelOnline);
             log('registered at relay, panelOnline=' + panelOnline);
-            // 注册即在线（面板 hello 早于本客户端接入，如客户端后于面板重连）：
-            // 补发一次，覆盖「先失败过一次 tools/list 的严格客户端」
-            if (panelOnline && !prevPanelOnline) notifyToolsListChanged();
             return;
         case 'ext_panel_status':
-            prevPanelOnline = panelOnline;
-            panelOnline = !!msg.online;
+            if (ws) ws.panelGeneration = msg.panelGeneration;
+            if (msg.replaced && panelOnline) invalidatePanel();
+            setPanelOnline(msg.online);
             log('panel status: online=' + panelOnline);
-            if (panelOnline && !prevPanelOnline) notifyToolsListChanged();
             return;
         case 'ext_progress':
             // 面板心跳：该调用仍在执行 → 续期本条等待计时（relay 已先行续期其 pending）
             if (msg.requestId && relayPending[msg.requestId]) {
                 log('progress: ' + msg.requestId + ' still running, wait extended');
                 armRelayTimeout(msg.requestId);
+                var call = relayPending[msg.requestId].call;
+                if (call) call.onProgress();
             }
             return;
         case 'ext_tools_response':
@@ -561,17 +769,23 @@ function onRelayMessage(text) {
 //  elicitation（确认弹在 Agent 软件内，MCP 2025-06-18 规范）
 // ════════════════════════════════════════════════════════
 
-var elicitationPending = {};   // id → { resolve, timer }
+var elicitationPending = Object.create(null);   // id → { resolve, timer }
 
-function requestElicitation(message) {
+function requestElicitation(message, call) {
     return new Promise(function (resolve) {
         if (!clientSupportsElicitation) { resolve('unsupported'); return; }
         var id = newLocalId();
+        function abort() {
+            rpcNotify('notifications/cancelled', { requestId: id });
+            settleElicitation(id, 'decline');
+        }
+        call.signal.addEventListener('abort', abort, { once: true });
         var timer = setTimeout(function () {
+            call.signal.removeEventListener('abort', abort);
             delete elicitationPending[id];
             resolve('timeout');           // 超时按未确认处理（拒绝执行）
         }, ELICITATION_TIMEOUT_MS);
-        elicitationPending[id] = { resolve: resolve, timer: timer };
+        elicitationPending[id] = { resolve: resolve, timer: timer, call: call, abort: abort };
         process.stdout.write(JSON.stringify({
             jsonrpc: '2.0',
             id: id,
@@ -592,27 +806,18 @@ function settleElicitation(id, action) {
     var entry = elicitationPending[id];
     if (!entry) return;
     delete elicitationPending[id];
+    entry.call.signal.removeEventListener('abort', entry.abort);
     clearTimeout(entry.timer);
-    entry.resolve(action === 'accept' ? 'accept' : 'decline');
+    entry.resolve(action === 'accept' || action === 'offline' ? action : 'decline');
 }
 
 // ════════════════════════════════════════════════════════
 //  MCP 方法实现
 // ════════════════════════════════════════════════════════
 
-function getInstructions() {
-    try {
-        var g = require('./external-guidelines.js');
-        if (g && typeof g.getInstructions === 'function') return g.getInstructions();
-        if (g && typeof g.INSTRUCTIONS === 'string') return g.INSTRUCTIONS;
-    } catch (e) {
-        log('external-guidelines load failed: ' + e.message);
-    }
-    return '';
-}
-
 function handleInitialize(id, params) {
     params = params || {};
+    clientName = configuredName || clientDisplayName(params.clientInfo);
     var caps = params.capabilities || {};
     clientSupportsElicitation = !!(caps.elicitation && (caps.elicitation.create !== false));
     // 版本协商：客户端请求版本在支持清单内则跟随，否则回落默认（协议允许服务端回自己的版本）
@@ -624,19 +829,42 @@ function handleInitialize(id, params) {
             tools: { listChanged: true },
             elicitation: {}
         },
-        serverInfo: { name: SERVER_NAME, version: SERVER_VERSION },
-        instructions: getInstructions()
+        serverInfo: { name: SERVER_NAME, version: SERVER_VERSION }
     });
+}
+
+// Bridge / 面板不可达是可恢复状态：tools/list 回空清单而不是 JSON-RPC 错误，
+// 否则 MCP 客户端会把整个 stdio 连接判为同步失败并进入重连退避。
+function isPanelUnavailableError(err) {
+    var msg = (err && err.message) ? err.message : String(err || '');
+    return /^(?:BRIDGE_OFFLINE|BRIDGE_DISCONNECTED|PANEL_OFFLINE)(?::|$)/.test(msg);
+}
+
+function queryToolsViaRelay() {
+    return relayRequest({ type: 'ext_tools_query', requestId: newLocalId() })
+        .then(function (res) { return { tools: res.tools || [] }; });
 }
 
 function handleToolsList(id) {
     waitForBridge()
         .then(function (ready) {
-            if (!ready) throw new Error('BRIDGE_OFFLINE: Bridge is not connected');
-            return relayRequest({ type: 'ext_tools_query', requestId: newLocalId() });
+            if (!ready || !panelOnline) return { tools: [] };
+            return queryToolsViaRelay().catch(function (err) {
+                if (!isPanelUnavailableError(err)) throw err;
+                var msg = (err && err.message) ? err.message : '';
+                // 新面板顶替旧面板时，旧连接名下的查询会回 PANEL_OFFLINE，但在线态仍为 true
+                // （同值广播被去重）；再查一次可拿到新面板清单，避免本次 list 变空后不再刷新。
+                if (wsConnected && panelOnline && /^PANEL_OFFLINE(?::|$)/.test(msg)) {
+                    return queryToolsViaRelay().catch(function (retryErr) {
+                        if (isPanelUnavailableError(retryErr)) return { tools: [] };
+                        throw retryErr;
+                    });
+                }
+                return { tools: [] };
+            });
         })
-        .then(function (res) {
-            rpcResult(id, { tools: res.tools || [] });
+        .then(function (result) {
+            rpcResult(id, result);
         })
         .catch(function (err) {
             rpcError(id, -32003, err.message);
@@ -644,28 +872,34 @@ function handleToolsList(id) {
 }
 
 // tools/call 主链：check → (elicitation) → call；done 在终态输出后回调（FIFO 放行）
-function runToolsCall(id, params, done) {
-    params = params || {};
+function runToolsCall(call, done) {
+    var id = call.id;
+    var params = call.params;
     var toolName = params.name;
     var args = params.arguments || {};
     if (!toolName) { rpcError(id, -32602, 'params.name required'); done(); return; }
 
     var confirmReason = '';
     var confirmState = '';   // ''=无需确认 / 'granted'=用户已确认（'skipped' 已随 unsupported 收紧退役，relay/面板侧兼容保留）
-    waitForBridge()
+    waitForBridge(call.signal)
         .then(function (ready) {
             if (!ready) throw new Error('BRIDGE_OFFLINE: Bridge is not connected');
-            return relayRequest({ type: 'ext_check', requestId: newLocalId(), clientId: clientId, tool: toolName, args: args });
+            if (!panelOnline) throw new Error('PANEL_OFFLINE: 面板未连接');
+            if (call.generation === null) call.generation = panelGeneration;
+            return relayRequest({ type: 'ext_check', requestId: newLocalId(), clientId: clientId, tool: toolName, args: args }, null, call);
         })
         .then(function (check) {
+            if (call.signal.aborted) throw new Error('EXT_CANCELLED');
+            if (call.generation !== panelGeneration) throw new Error('PANEL_OFFLINE: 面板连接已变更，本次调用未派发');
             if (!check.confirm) return 'pass';        // 无需确认，直接执行
             confirmReason = check.reason || '';
             // 需确认 → elicitation（客户端不支持/拒绝/超时均不执行）
             return requestElicitation(
                 '外部工具调用确认：' + toolName + (confirmReason ? '\n' + confirmReason : '') +
-                '\n来源：' + clientName + '（经 AS_ExtP 外接模式）'
+                '\n来源：' + (call.clientName || 'unknown') + '（经 AS_ExtP 外接模式）', call
             ).then(function (action) {
                 if (action === 'accept') { confirmState = 'granted'; return 'pass'; }
+                if (action === 'offline') throw new Error('PANEL_OFFLINE: 面板连接已变更，本次确认已撤回');
                 if (action === 'unsupported') {
                     // 客户端不支持 elicitation → 默认拒绝——
                     // balanced 档确认门的承诺是「高危操作有人把关」，无人应答不得静默
@@ -685,11 +919,13 @@ function runToolsCall(id, params, done) {
         })
         .then(function (go) {
             if (go !== 'pass') throw new Error('INTERNAL: unexpected flow state');
-            var frame = { type: 'ext_call', requestId: newLocalId(), tool: toolName, args: args };
+            var frame = { type: 'ext_call', requestId: newLocalId(), tool: toolName, args: args, clientName: call.clientName };
             if (confirmState) frame.confirm = confirmState;   // 面板日志/toast 留痕
-            return relayRequest(frame);
+            call.dispatched();
+            return relayRequest(frame, null, call);
         })
         .then(function (res) {
+            if (call.signal.aborted) return;
             // 面板回包：result 为 toolExecutor 的 mcpResult 形态 { success, isError, content }
             var r = res.result;
             var content;
@@ -703,9 +939,11 @@ function runToolsCall(id, params, done) {
             // 内联图片（getShaderPreview/getPreviewFrame/analyzeImage 抓帧模式的 imageDataUrl）
             // 提升为 MCP image block：否则整幅 base64 作为纯文本下行，撞客户端结果预算被截断。
             // 实现在 shared/imageTranscode.js，与 HTTP 通道（ext-mcp-http.js）共用同一单点。
+            if (r && r.isError === true) stats.totalErrors++;
             rpcResult(id, { content: hoistInlineImages(content, log), isError: !!(r && r.isError === true) });
         })
         .catch(function (err) {
+            if (call.signal.aborted) return;
             stats.totalErrors++;
             rpcResult(id, {
                 content: [{ type: 'text', text: 'ERROR: ' + (err && err.message ? err.message : String(err)) }],
@@ -721,7 +959,7 @@ function runToolsCall(id, params, done) {
 
 var MAX_PENDING_CALLS = 32;   // 排队上限（防恶意客户端无限堆积占满队列）
 var callQueue = [];
-var callBusy = false;
+var activeCall = null;
 
 // 诊断计数器（排队诊断）：日志输出 + 测试断言 + 诊断面板数据源
 var stats = { totalCalls: 0, rejectedCalls: 0, queuePeak: 0, totalErrors: 0 };
@@ -733,7 +971,7 @@ function getStats() {
         queuePeak: stats.queuePeak,
         totalErrors: stats.totalErrors,
         queueNow: callQueue.length,
-        busy: callBusy,
+        busy: !!activeCall,
         bridgeConnected: wsConnected,
         panelOnline: panelOnline
     };
@@ -749,20 +987,34 @@ function enqueueToolsCall(id, params) {
         });
         return;
     }
-    callQueue.push({ id: id, params: params });
+    var call = createCall(id, params, function (progress) {
+        rpcNotify('notifications/progress', progress);
+    });
+    call.clientName = clientName;
+    call.generation = panelOnline ? panelGeneration : null;
+    callQueue.push(call);
     if (callQueue.length > stats.queuePeak) stats.queuePeak = callQueue.length;
     drainCallQueue();
 }
 
 function drainCallQueue() {
-    if (callBusy || callQueue.length === 0) return;
-    callBusy = true;
-    var item = callQueue.shift();
-    // 串行保证：runToolsCall 终态输出后 done 放行下一个（AE evalScript 单线程硬约束）
-    runToolsCall(item.id, item.params, function () {
-        callBusy = false;
+    if (activeCall || callQueue.length === 0) return;
+    activeCall = callQueue.shift();
+    runToolsCall(activeCall, function () {
+        activeCall.finish();
+        activeCall = null;
         drainCallQueue();
     });
+}
+
+function cancelCall(id) {
+    if (typeof id !== 'string' && !Number.isInteger(id)) return;
+    if (activeCall && activeCall.id === id) {
+        activeCall.cancel();
+        return;
+    }
+    var index = callQueue.findIndex(function (call) { return call.id === id; });
+    if (index >= 0) callQueue.splice(index, 1)[0].cancel();
 }
 
 function handleStdioLine(line) {
@@ -780,6 +1032,7 @@ function handleStdioLine(line) {
     // notification（无 id）
     if (msg.id === undefined) {
         if (msg.method === 'notifications/initialized') initialized = true;
+        if (msg.method === 'notifications/cancelled' && msg.params) cancelCall(msg.params.requestId);
         return;
     }
 
@@ -815,11 +1068,22 @@ function startStdio() {
             if (line) handleStdioLine(line);
         }
     });
-    process.stdin.on('end', function () {
-        log('stdin closed, exiting');
-        process.exit(0);
-    });
-    process.stdin.on('error', function () { process.exit(0); });
+    function shutdown(reason) {
+        if (exiting) return;
+        exiting = true;
+        log(reason + ', exiting');
+        clearRetry();
+        stopWakeWatcher();
+        if (!wsConnected || !ws || !ws.socket || ws.socket.destroyed) { process.exit(0); return; }
+        // 给 Bridge 发送正常关闭帧，避免 Agent 正常退出被记录为连接重置。
+        ws.onClose = function () { process.exit(0); };
+        ws.onMessage = null;
+        setTimeout(function () { process.exit(0); }, 300);
+        if (!ws.socket.writableEnded) ws.socket.end(ws._encodeFrame(Buffer.from([3, 232]), 8));
+    }
+    process.stdin.on('end', function () { shutdown('stdin closed'); });
+    process.stdin.on('error', function (err) { shutdown('stdin ' + err.code); });
+    process.stdout.on('error', function (err) { shutdown('stdout ' + err.code); });
 }
 
 // ════════════════════════════════════════════════════════
@@ -830,6 +1094,7 @@ function startStdio() {
 // 时仅暴露内部件不自启——避免测试进程被重连定时器与 stdin 监听拖挂
 if (require.main === module) {
     startStdio();
+    startWakeWatcher();
     connectBridge();
     log('ext-mcp-server started, clientName=' + clientName + ', pid=' + process.pid);
 }
@@ -851,6 +1116,25 @@ module.exports = {
     _onRelayMessage: onRelayMessage,
     _relayPending: function () { return relayPending; },
     _armRelayTimeout: armRelayTimeout,
+    // 测试注入口：直接设置传输状态与 ws 桩，不经过真实连接；调用方负责还原。
+    _setTransportForTests: function (fakeWs, connected, online, inFlight, pending) {
+        if (reconnectTimer) { clearTimeout(reconnectTimer); reconnectTimer = null; }
+        ws = fakeWs || null;
+        wsConnected = !!connected;
+        panelOnline = !!online;
+        connectInFlight = !!inFlight;
+        wakePending = !!pending;
+        retryIndex = 0;
+        lastDisconnect = 0;
+        connectedAt = 0;
+    },
+    _isPanelUnavailableError: isPanelUnavailableError,
+    _onBridgeClosed: handleBridgeClosed,
+    _wakeBridgeConnect: wakeBridgeConnect,
+    _getConnectState: function () {
+        return { connectInFlight: connectInFlight, wakePending: wakePending,
+            wsConnected: wsConnected, panelOnline: panelOnline };
+    },
     // 同上口径：端口发现的面板在线门用注入端口表/探测函数做行为级断言
     // （不起真 socket、不真等超时）；_probeHealth 直接对本地 /health 桩验字段读取。
 

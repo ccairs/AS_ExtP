@@ -8,8 +8,7 @@
     function _firstSeg(p) { return String(p || '').replace(/\\/g, '/').replace(/^\/+/, '').split('/')[0]; }
     // 归档态判定（热路径内联判据；语义与 AEAssetsShared.isArchived 一致）
     function _isArch(it) { return !!(it && it.archived); }
-    // 系统目录（归档区/垃圾区）判定：孤儿收编与空目录扫描一律跳过——
-    // 不跳过则归档的 .ffx 下次 load 被 _discoverOrphans 收编回正常条目（假归档）
+    // 孤儿收编与空目录扫描均跳过归档区和垃圾区。
     function _isSystemDirName(name) {
         var n = String(name || '');
         var SH = global.AEAssetsShared;
@@ -68,22 +67,25 @@
         // 详情里的「大小 / KF / EXP / FX」恒为 0/false（不可信）；改从 .ffx 字节本体
         // 静态读出（判据与真机 11 样本对照见 ffxMeta.js 头注释）；探测失败（桥离线/解析不了）
         // 返回 null，调用方保留旧行为——不编造元数据。
-        // 同一层目录的候选并行探测，避免大库首扫逐文件串行等桥。
-        function _probeOrphanMetas(paths) {
+        // 限制同时读取的 .ffx 数量，按原路径顺序返回。
+        async function _probeOrphanMetas(paths) {
             var SH = global.AEAssetsShared;
-            if (!SH.readFfxMeta) return Promise.resolve(paths.map(function () { return null; }));
-            return Promise.all(paths.map(function (p) {
-                try {
-                    return Promise.resolve(SH.readFfxMeta(_AEFS, p)).catch(function () { return null; });
-                } catch (e) { return null; }
-            })).then(function (metas) {
-                // 探测失败的如实留痕（一次一条，不逐文件刷屏）：通道故障/格式不认识时
-                // 元数据会退回 0/false，日志是唯一线索
-                var failed = 0;
-                for (var i = 0; i < metas.length; i++) if (!metas[i]) failed++;
-                if (failed) console.warn('[presetStore] ' + failed + '/' + paths.length + ' 个新收编预设元数据探测失败（大小/KF/EXP/FX 暂缺）');
-                return metas;
-            });
+            var metas = new Array(paths.length).fill(null);
+            if (!SH.readFfxMeta) return metas;
+            var next = 0, failed = 0;
+            async function probe() {
+                while (next < paths.length) {
+                    var index = next++;
+                    try { metas[index] = await SH.readFfxMeta(_AEFS, paths[index]); }
+                    catch (_) { metas[index] = null; }
+                    if (!metas[index]) failed++;
+                }
+            }
+            var workers = [];
+            for (var i = 0; i < Math.min(4, paths.length); i++) workers.push(probe());
+            await Promise.all(workers);
+            if (failed) console.warn('[presetStore] ' + failed + '/' + paths.length + ' 个预设元数据探测失败（大小/KF/EXP/FX 暂缺）');
+            return metas;
         }
         // 统一形状：探测成功用真值，失败保留旧行为（0/false）
         function _metaFields(meta) {
@@ -119,12 +121,7 @@
             return _preview;
         }
 
-        var _writeQueue = Promise.resolve();
-        function _serialized(fn) {
-            var p = _writeQueue.then(fn, fn);
-            _writeQueue = p.then(function () {}, function () {});
-            return p;
-        }
+        var _serialized = global.AEAssetsShared.createWriteQueue();
 
         function getBaseDir() { return _base; }
         function getIndexPath() { return _indexPath; }
@@ -159,38 +156,33 @@
         }
         function listEmptyFolders() { return _emptyDirs.slice(); }
 
-        // ── 扫描物理空目录（无 .ffx 的目录一律列入，含中间目录）──
-        // 归档区/垃圾区子树整体跳过（系统目录不参与"空文件夹"呈现，也不该被空目录清理 rmdir）
-        async function _scanEmptyDirs(dirPath, relativePath, out) {
+        // 无直属 .ffx 的目录列入空目录。仅加载索引时传入 indexedPaths 并收编孤儿。
+        async function _scanPresetDirs(dirPath, relativePath, out, indexedPaths) {
             if (relativePath && _isSystemDirName(_firstSeg(relativePath))) return;
             var hasFfx = false;
-            try {
-                var files = await _AEFS.listFilesAsync(dirPath);
-                if (Array.isArray(files)) {
-                    for (var i = 0; i < files.length; i++) {
-                        if (/\.ffx$/i.test(files[i])) { hasFfx = true; break; }
-                    }
+            var files = [];
+            try { files = await _AEFS.listFilesAsync(dirPath); } catch (_) {}
+            if (Array.isArray(files)) {
+                for (var i = 0; i < files.length; i++) {
+                    if (!/\.ffx$/i.test(files[i])) continue;
+                    hasFfx = true;
+                    if (!indexedPaths) break;
+                    _discoverOrphan(dirPath, relativePath, files[i], indexedPaths);
                 }
-            } catch (_) {}
+            }
             var subDirs = [];
             try { subDirs = await _AEFS.listDirsAsync(dirPath); } catch (_) {}
             if (Array.isArray(subDirs)) {
                 for (var d = 0; d < subDirs.length; d++) {
                     var subRel = relativePath ? relativePath + '/' + subDirs[d] : subDirs[d];
-                    await _scanEmptyDirs(dirPath + '/' + subDirs[d], subRel, out);
+                    await _scanPresetDirs(dirPath + '/' + subDirs[d], subRel, out, indexedPaths);
                 }
             }
             if (!hasFfx && relativePath) out.push(relativePath);
         }
 
-        async function _refreshEmptyDirs() {
-            var out = [];
-            await _scanEmptyDirs(_base, '', out);
-            _emptyDirs = out;
-        }
-
         // 局部更新空文件夹缓存：只重判给定相对路径目录是否为空（目录自身是否有 .ffx）。
-        // "空"定义与 _scanEmptyDirs 一致（!hasFfx && relativePath），且与子目录无连锁，
+        // "空"定义与 _scanPresetDirs 一致（!hasFfx && relativePath），且与子目录无连锁，
         // 故移动/增删单个预设只影响其所在目录，无需全树扫描（避免每次操作 O(树) 的 XHR 累积）。
         // 传入 dirRels 为相对 _base 的路径数组（如 ['a/b']）；''（根目录）不参与缓存。
         async function _refreshEmptyFolders(dirRels) {
@@ -265,67 +257,82 @@
         }
 
         // ── 加载 ──
-        async function load() { return _serialized(function () { return _loadInner(); }); }
+        async function load() { return _serialized.load(_loadInner); }
         async function _loadInner() {
-            // 三态读取（单点助手 readManifestThreeState）——读失败
-            // （CHANNEL_FAILURE/REJECTED）时中止本次加载：旧路径把读失败折叠为空索引，
-            // 随后 _discoverOrphans 按磁盘重建 + _flushIndex 覆盖 index.json，用户维护的
-            // notes/来源图层/hasKeyframes 元数据永久丢失（且此分支
-            // 无 .corrupt.bak 保护）。NOT_FOUND（真没有）/ok('')（空文件，数据已失，
-            // 重建即恢复）按空重建，与旧 readFile null 折叠口径逐字等价。
+            // 三态读取（单点助手 readManifestThreeState）遇通道故障或拒绝读取时中止，避免覆盖用户元数据。
             var rs = await global.AEAssetsShared.readManifestThreeState(_AEFS, _indexPath);
             if (rs.state === 'failed') {
                 throw new Error(AEI18n.t('预设库 index.json 读取失败(') + rs.code + (rs.channel ? '@' + rs.channel : '') + AEI18n.t(')，已中止加载以防覆盖'));
             }
             var raw = rs.raw;
-            if (!raw) { _items = []; }
+            var canCleanPreviews = !!raw && await global.AEAssetsShared.canCleanPreviews(_AEFS, _indexPath);
+            var indexChanged = !raw;
+            if (raw == null) { _items = []; }
             else {
                 try {
                     var data = JSON.parse(raw);
-                    _items = Array.isArray(data && data.items) ? data.items : [];
+                    if (!data || !Array.isArray(data.items)) throw new Error('Invalid asset manifest');
+                    indexChanged = !data.version;
+                    _items = data.items;
                 } catch (e) {
-                    // 解析失败先保留 .corrupt.bak 再置空（不再静默）——其后
-                    // _discoverOrphans + _flushIndex 会立即用重建数据覆盖损坏文件，
-                    // .bak 必须在覆盖前完成保留（按磁盘 .ffx 重建只救回文件条目，
-                    // 用户维护的 notes/来源图层/hasKeyframes 元数据仅存 .bak）
-                    console.warn('[presetStore] index.json 解析失败，已保留损坏文件为 ' + _indexPath + '.corrupt.bak，按空重建: ' + (e && e.message ? e.message : e));
+                    canCleanPreviews = false;
+                    if (!await global.AEAssetsShared.backupCorruptFile(_AEFS, _indexPath)) {
+                        throw new Error(AEI18n.t('素材清单损坏，无法备份，已暂停写入') + ' ' + _indexPath);
+                    }
+                    console.warn('[Assets] 已备份损坏的清单:', _indexPath);
                     _items = [];
-                    await global.AEAssetsShared.backupCorruptFile(_AEFS, _indexPath);
+                    indexChanged = true;
                 }
             }
             // 迁移：folder 从物理路径推导，覆盖旧虚拟 folder
             // 归档条目例外：其 ffxPath 指向 ___archive__，重算会把恢复目标
             // （原位置）冲掉——归档条目的 folder 恒保留归档前的位置
+            var indexedPaths = new Set();
             for (var i = 0; i < _items.length; i++) {
-                // tags 字段已废弃：载入即剔除旧值，
-                // 随下方 _flushIndex 从 index.json 里消失（不做字段就永远留着死数据）
-                delete _items[i].tags;
-                if (_isArch(_items[i])) continue;
-                _items[i].folder = _folderFromPath(_items[i].ffxPath, _base);
+                var item = _items[i];
+                indexedPaths.add(item.ffxPath);
+                if (Object.prototype.hasOwnProperty.call(item, 'tags')) {
+                    delete item.tags;
+                    indexChanged = true;
+                }
+                if (_isArch(item)) continue;
+                var folder = _folderFromPath(item.ffxPath, _base);
+                if (item.folder !== folder) {
+                    item.folder = folder;
+                    indexChanged = true;
+                }
             }
-            await _discoverOrphans(_base, '');
-            await _backfillMeta();
-            await _refreshEmptyDirs();
-            try { await _flushIndex(); } catch (_) {}
+            var initialCount = _items.length;
+            var emptyDirs = [];
+            await _scanPresetDirs(_base, '', emptyDirs, indexedPaths);
+            _emptyDirs = emptyDirs;
+            var added = _items.length - initialCount;
+            var filled = await _backfillMeta();
+            if (indexChanged || added || filled) {
+                var attempts = added ? 2 : 1;
+                for (var attempt = 0; attempt < attempts; attempt++) {
+                    try {
+                        await _flushIndex();
+                        if (added) console.log('[presetStore] 发现 ' + added + ' 个孤儿 .ffx，已自动索引');
+                        break;
+                    } catch (e) { console.warn('[presetStore] 索引写入失败: ' + (e && e.message ? e.message : e)); }
+                }
+            }
             // 预览回收：保留集合 = 当前索引持有的全部 id（存活 ∪ 已归档——归档→恢复往返期间
             // 条目仍在 _items 里带 archived 标志，预览必须留着）。
             // 兜住所有删除挂点够不到的角落：崩溃中断的删除、cleanMissing、missing 分支的归档、
-            // _discoverOrphans 重新收编（换 id）、索引损坏后重建。
+            // 重新收编（换 id）、索引损坏后重建。
             try {
-                var _pvGc = _previewStore();
+                var _pvGc = canCleanPreviews && _previewStore();
                 if (_pvGc) {
                     var _keepIds = [];
                     for (var _pi = 0; _pi < _items.length; _pi++) _keepIds.push(_items[_pi].id);
-                    await _pvGc.gc(_keepIds);
+                    await _pvGc.gc(_keepIds, _indexPath, _items);
                 }
             } catch (_) {}
         }
 
-        // ── 元数据补测（存量侧）──
-        // 收编时未探测元数据的条目 size 恒为 0（写死的 0/false），刷新时给这些「从未探测成功」
-        // 的条目补一次静态探测——判据是 size 为 0/缺失：真 .ffx 恒非空，探测成功必得 >0，
-        // 故此标记天然幂等（已探测成功的不重复读盘）。只补派生字段（大小/三标志），
-        // 用户维护的 notes/source 一律不动；归档/missing 条目不碰（文件可能已不在原位）。
+        // 非空 .ffx 探测成功后 size 大于零。每次加载只补测缺大小的活动条目。
         async function _backfillMeta() {
             var pending = [];
             for (var i = 0; i < _items.length; i++) {
@@ -347,75 +354,34 @@
                 pending[k].hasEffects = mf.hasEffects;
                 filled++;
             }
-            if (filled) console.log('[presetStore] 元数据补测 ' + filled + '/' + pending.length + ' 条（历史收编无大小/KF/EXP/FX）');
+            if (filled) console.log('[presetStore] 元数据补测 ' + filled + '/' + pending.length + ' 条');
             return filled;
         }
 
-        // ── 自动发现孤儿 .ffx ──
-        // 归档区/垃圾区跳过（不跳过则归档条目下次 load 被收编回正常条目——假归档）
-        async function _discoverOrphans(dirPath, relativePath) {
-            if (relativePath && _isSystemDirName(_firstSeg(relativePath))) return;
-            var files = [];
-            try { files = await _AEFS.listFilesAsync(dirPath); } catch (_) { files = []; }
-            var candidates = [];   // 通过全部过滤的候选 → 批量探测元数据后再落条目
-            for (var i = 0; i < files.length; i++) {
-                var fn = files[i];
-                if (!/\.ffx$/i.test(fn)) continue;
-                var ffxPath = dirPath + '/' + fn;
-                // 归档标识防线（纵深防御）：路径落在 ___archive__ 之下即不收编——
-                // 目录名防线（_isSystemDirName）之外再按路径判一次，防归档区被改名/嵌套布局
-                // 变化时未登记归档件被收编成"活"条目（其后的清扫判据又不认它，成永久僵尸）
-                if (global.AEAssetsShared.underArchiveDir(_base, ffxPath)) continue;
-                var alreadyIndexed = false;
-                for (var j = 0; j < _items.length; j++) {
-                    if (_items[j].ffxPath === ffxPath) { alreadyIndexed = true; break; }
-                }
-                if (alreadyIndexed) continue;
-                // 收编前校验文件名合法性（对齐 projectAssetStore._standardize）——
-                // 含 %/引号等受限字符的 .ffx 被 AEFS._checkPath 全拒（deleteFile/exists 恒
-                // false），收编后成为「删除后自动复活」的幽灵条目（删除复核误判已删净→
-                // 索引删成功、磁盘残留→下次刷新再收编）
-                var _orphanBad = global.AEAssetsShared.invalidNameSeg
-                    ? global.AEAssetsShared.invalidNameSeg(presetBaseName(fn)) : null;
-                if (_orphanBad) {
-                    console.warn('[presetStore] 跳过非法文件名孤儿（不收编，请手动重命名）: ' + ffxPath + ' — ' + _orphanBad);
-                    continue;
-                }
-                candidates.push({ fn: fn, ffxPath: ffxPath });
+        // 新条目与索引内缺元数据的条目统一由 _backfillMeta 探测。
+        function _discoverOrphan(dirPath, relativePath, fn, indexedPaths) {
+            var ffxPath = dirPath + '/' + fn;
+            if (indexedPaths.has(ffxPath)) return;
+            if (global.AEAssetsShared.underArchiveDir(_base, ffxPath)) return;
+            var name = presetBaseName(fn);
+            var bad = global.AEAssetsShared.invalidNameSeg ? global.AEAssetsShared.invalidNameSeg(name) : null;
+            if (bad) {
+                console.warn('[presetStore] 跳过非法文件名孤儿（不收编，请手动重命名）: ' + ffxPath + ' — ' + bad);
+                return;
             }
-            var newItems = [];
-            if (candidates.length) {
-                var metas = await _probeOrphanMetas(candidates.map(function (c) { return c.ffxPath; }));
-                for (var ci = 0; ci < candidates.length; ci++) {
-                    var fxc = candidates[ci];
-                    var mf = _metaFields(metas[ci]);
-                    _items.push({
-                        id: _genId(), name: presetBaseName(fxc.fn),
-                        folder: _norm(relativePath || ''), ffxPath: fxc.ffxPath,
-                        source: { layerName: '', propertyPath: '' }, createdAt: _now(),
-                        notes: '',
-                        hasKeyframes: mf.hasKeyframes, hasExpressions: mf.hasExpressions,
-                        hasEffects: mf.hasEffects, size: mf.size
-                    });
-                    newItems.push(_items[_items.length - 1]);
-                }
-            }
-            if (newItems.length) {
-                try { await _flushIndex(); console.log('[presetStore] 发现 ' + newItems.length + ' 个孤儿 .ffx，已自动索引'); }
-                catch (e) { console.warn('[presetStore] 孤儿索引写入失败: ' + (e && e.message ? e.message : e)); }
-            }
-            var subDirs = [];
-            try { subDirs = await _AEFS.listDirsAsync(dirPath); } catch (_) { subDirs = []; }
-            for (var d = 0; d < subDirs.length; d++) {
-                var subRel = relativePath ? (relativePath + '/' + subDirs[d]) : subDirs[d];
-                await _discoverOrphans(dirPath + '/' + subDirs[d], subRel);
-            }
+            indexedPaths.add(ffxPath);
+            _items.push({
+                id: _genId(), name: name,
+                folder: _norm(relativePath || ''), ffxPath: ffxPath,
+                source: { layerName: '', propertyPath: '' }, createdAt: _now(),
+                notes: '',
+                hasKeyframes: false, hasExpressions: false, hasEffects: false, size: 0
+            });
         }
 
-        async function _flushIndex() {
-            // 原子写（.tmp → rename）——写盘窗口中断不再截断 index.json
-            // （否则损坏 → 静默置空 → _discoverOrphans 重建 + 立即覆盖，元数据归零固化）
-            var ok = await global.AEAssetsShared.atomicWriteJson(_AEFS, _indexPath, JSON.stringify({ version: 1, items: _items }, null, 2));
+        async function _flushIndex(options) {
+            // 索引使用原子写，避免写盘中断截断 index.json。
+            var ok = await global.AEAssetsShared.atomicWriteJson(_AEFS, _indexPath, JSON.stringify({ version: 1, items: _items }, null, 2), options);
             if (!ok) { console.warn('[presetStore] 写 index.json 失败'); throw new Error(AEI18n.t('写入 index.json 失败')); }
         }
 
@@ -430,7 +396,7 @@
 
         // ── 删除旧 .ffx 失败的补偿记录 ──
         // 索引已指向新路径后旧文件删除失败时，把旧路径记入索引（missing 条目）：
-        // _discoverOrphans 按 ffxPath 全等判重，索引中有记录（无论 missing）就不会把旧文件
+        // _discoverOrphan 按 ffxPath 全等判重，索引中有记录（无论 missing）就不会把旧文件
         // 重新索引成重复条目；残留记录由用户经 scanMissing/cleanMissing 清理
         // skipFlush=true 时只改内存不落盘（批量场景由调用方收尾统一写 1 次）
         async function _recordUndeleted(paths, skipFlush) {
@@ -744,7 +710,7 @@
                     if (dedupCounter > 0) _items[i].name = nameStem + '_' + dedupCounter;
                     // 批量（skipFlush）跳过逐条 flush（moveBatch 收尾统一写）；删除旧文件
                     // 对单条/批量都必须执行——批量若在此提前返回，移动退化为复制，旧文件会被
-                    // 下次 load 的 _discoverOrphans 重新索引成重复条目
+                    // 下次 load 的 _discoverOrphan 重新索引成重复条目
                     if (!skipFlush) {
                         try { await _flushIndex(); }
                         catch (e) {
@@ -843,7 +809,7 @@
                     // 文件确认已删 → 连带删预览目录。挂在 exists 三态复核**之后**：复核失败会
                     // 恢复索引（条目仍在），此时预览不能提前删。
                     var _pv1 = _previewStore();
-                    if (_pv1) { try { await _pv1.deleteOne(removed.id); } catch (_) {} }
+                    if (_pv1) { try { await _pv1.deleteOne(removed.id, _indexPath, _items); } catch (_) {} }
                     // 局部刷新：被删文件所在目录可能因此变空，重判该目录即可
                     await _refreshEmptyFolders([_folderFromPath(removed.ffxPath, _base)]);
                     break;
@@ -877,50 +843,31 @@
         // 扫描所有条目检测 ffx 文件是否存在，更新 missing 标记
         async function scanMissing() { return _serialized(function () { return _scanMissingInner(); }); }
         async function _scanMissingInner() {
-            var changed = false;
-            // 批量探测：一次真异步往返判全部 ffx 存在性，替代逐条同步 XHR（几万预设时不冻结 UI）
-            // 归档条目跳过（其文件在归档区，存在性由清扫负责）
-            var active = _items.filter(function (x) { return !_isArch(x); });
-            var paths = active.map(function (x) { return x.ffxPath; });
-            var results;
-            try { results = await _AEFS.existsBatch(paths); }
-            catch (_) { return { missingCount: _items.filter(function (x) { return !!x.missing && !_isArch(x); }).length }; }
-            for (var i = 0; i < active.length; i++) {
-                var exists = !!(results && results[i]);
-                var shouldMissing = !exists;
-                if (active[i].missing !== shouldMissing) {
-                    active[i].missing = shouldMissing;
-                    changed = true;
-                }
-            }
-            if (changed) {
-                try { await _flushIndex(); } catch (_) {}
-            }
-            return { missingCount: _items.filter(function (x) { return !!x.missing && !_isArch(x); }).length };
+            return global.AEAssetsShared.scanAssetPaths(_AEFS, _items, 'ffxPath', _flushIndex);
         }
-        async function cleanMissing() { return _serialized(function () { return _cleanMissingInner(); }); }
-        async function _cleanMissingInner() {
+        async function cleanMissing(ids) { return _serialized(function () { return _cleanMissingInner(ids); }); }
+        async function _cleanMissingInner(ids) {
+            var probe = await global.AEAssetsShared.probeAssets(_AEFS, _items, 'ffxPath', ids, true);
             var removed = [];
             for (var i = _items.length - 1; i >= 0; i--) {
-                if (_items[i].missing && !_isArch(_items[i])) {
+                if (probe.states.get(_items[i]) === false) {
                     removed.push({ item: _items[i], idx: i });
                     _items.splice(i, 1);
                 }
             }
-            if (removed.length === 0) return { cleaned: 0 };
+            if (removed.length === 0) return { cleaned: 0, unknownIds: probe.unknownIds };
             try { await _flushIndex(); }
             catch (e) {
                 // 回滚：removed 是倒序收集的（idx 递减），倒序遍历 = idx 递增顺序插回
                 for (var r = removed.length - 1; r >= 0; r--) _items.splice(removed[r].idx, 0, removed[r].item);
                 throw e;
             }
-            return { cleaned: removed.length };
+            return { cleaned: removed.length, unknownIds: probe.unknownIds };
         }
 
         // ── 文件夹操作（物理目录，不再使用 .folders.json 虚拟文件夹体系）──
 
-        // 入 _serialized 队列——mkdir + 局部刷新若与队列内 load() 的全量重扫
-        // （_refreshEmptyDirs 整体覆盖 _emptyDirs）交错，会丢失新建目录或残留已删目录的幽灵显示
+        // 新建目录与 load 串行执行，避免全量扫描结果覆盖局部刷新。
         async function createFolder(folderPath) {
             var fp = _norm(folderPath);
             if (!fp) return false;
@@ -1185,7 +1132,7 @@
                 if (!rmDirOk) {
                     console.warn('[presetStore] renameFolder: 旧目录删除失败 ' + oldN + '，残留 .ffx 已记入 missing 条目防孤儿重索引');
                     // 空目录物理上可能含未索引 .ffx 孤儿文件（copyDir 已复制到新目录），
-                    // 残留旧文件须记入索引防 _discoverOrphans 把旧目录孤儿重新索引进来与新目录副本成重复对
+                    // 残留旧文件记入索引，避免重复收编。
                     var leftover = [];
                     await _collectFfxPaths(_base + '/' + oldN, leftover);
                     await _recordUndeleted(leftover, skipHousekeeping);
@@ -1262,7 +1209,7 @@
             _emptyDirs = _emptyDirs.filter(function (e) { return e !== oldN && e.indexOf(oldN + '/') !== 0; });
             // ④ 新子树 scoped 扫描入缓存
             var newOut = [];
-            await _scanEmptyDirs(_base + '/' + newN, newN, newOut);
+            await _scanPresetDirs(_base + '/' + newN, newN, newOut);
             for (var i = 0; i < newOut.length; i++) {
                 if (_emptyDirs.indexOf(newOut[i]) === -1) _emptyDirs.push(newOut[i]);
             }
@@ -1437,13 +1384,13 @@
                 var _pvF = _previewStore();
                 if (_pvF && removed.length) {
                     for (var pr = 0; pr < removed.length; pr++) {
-                        try { await _pvF.deleteOne(removed[pr].item.id); } catch (_) {}
+                        try { await _pvF.deleteOne(removed[pr].item.id, _indexPath, _items); } catch (_) {}
                     }
                 }
                 // 归档件永久清理：文件夹被永久删除后，归档条目的"原位置"已不存在；失败如实并入回执
                 var archPurged = { deleted: 0, failed: [], flushError: '', flushCode: '' };
                 if (archivedUnder.length) {
-                    try { archPurged = await _deleteArchivedItems(archivedUnder); }
+                    try { archPurged = await _deleteArchivedItems(archivedUnder, true); }
                     catch (e2) {
                         // 物理删除已完成、索引落盘失败：_deleteArchivedItems 把真实结果挂在 e.partial，
                         // 按其结果合并（未挂时按内存是否已 splice 兜底），逐条原因保留
@@ -1557,6 +1504,7 @@
             var stamp = SH.archiveStamp(nowMs);
             var archiveDir = _archiveDirPath();
             var res = { archived: [], missing: [], failures: [] };
+            var probe = await global.AEAssetsShared.probeAssets(_AEFS, _items, 'ffxPath', list, true);
             var undo = [];
             var dirRels = [];
             var dirReady = false;
@@ -1564,6 +1512,10 @@
                 var it = getById(list[i]);
                 if (!it) { res.failures.push({ id: list[i], error: AEI18n.t('条目不存在') }); continue; }
                 if (_isArch(it)) { res.failures.push({ id: it.id, name: it.name, error: AEI18n.t('条目已是归档态') }); continue; }
+                if (it.missing && !_isArch(it) && probe.states.get(it) !== false) {
+                    res.failures.push({ id: it.id, name: it.name, error: AEI18n.t('文件状态未确认或已变化，请重新扫描') });
+                    continue;
+                }
                 if (it.missing) {
                     // 文件已丢失：无实体可归档 → 移除索引（回执单列 missing）
                     var idx = _items.indexOf(it);
@@ -1608,6 +1560,7 @@
                 it.ffxPath = dst;
                 it.archived = true;
                 it.archivedAt = ts;
+                it.archiveVersion = await SH.archiveVersion(_AEFS, it.ffxPath);
                 res.archived.push({ id: it.id, name: it.name, folder: it.folder, archivePath: dst });
                 dirRels.push(_folderFromPath(srcPath, _base));
             }
@@ -1679,6 +1632,7 @@
                 it.ffxPath = target;
                 it.archived = false;
                 delete it.archivedAt;
+                delete it.archiveVersion;
                 res.restored.push({ id: it.id, name: it.name, folder: it.folder, to: target });
                 dirRels.push(it.folder);
             }
@@ -1689,19 +1643,21 @@
             return res;
         }
 
-        // 收编子树内未登记 .ffx（口径对齐 _discoverOrphans：按 ffxPath 判重、非法名跳过）
+        // 收编子树内未登记 .ffx，按 ffxPath 判重、非法名跳过。
         async function _adoptOrphansInFolder(dirPath, fN) {
             var SH = global.AEAssetsShared;
             var paths = [];
             try { await _collectFfxPaths(dirPath, paths); } catch (_) {}
             var valid = [];
             var skipped = 0;
+            var indexedPaths = new Set(_items.map(function (item) { return item.ffxPath; }));
             for (var i = 0; i < paths.length; i++) {
                 var p = paths[i];
-                if (_indexedAt(p)) continue;   // 已索引（含 missing/归档态）不收编
+                if (indexedPaths.has(p)) continue;
                 var fn = _baseNameFromFile(p);
                 var bad = SH.invalidNameSeg ? SH.invalidNameSeg(presetBaseName(fn)) : null;
                 if (bad) { skipped++; continue; }
+                indexedPaths.add(p);
                 valid.push({ p: p, fn: fn });
             }
             var added = [];
@@ -1759,7 +1715,7 @@
             var res = await _archiveInner(ids, nowMs);
             res.adopted = adopt.adopted;
             res.skippedInvalid = adopt.skipped;
-            // 自底向上 rmdir 空目录（部分归档失败时目录非空，不会被删）+ 祖先空链
+            if (res.failures.length || res.skippedInvalid) { res.cleanedDirs = 0; return res; }
             var removedDirs = [];
             try { await _cleanupEmptyDirs(dirPath, fN, removedDirs); } catch (_) {}
             try { await _pruneEmptyAncestors(fN, removedDirs); } catch (_) {}
@@ -1806,10 +1762,10 @@
         // 重试一次（瞬时故障）；仍失败则保留与磁盘一致的内存态并抛错，等下次任意成功写入
         // （含下次 load 的收尾 _flushIndex）补齐——错误码 FLUSH_FAILED_AFTER_MOVE 便于上层如实措辞。
         // tailMsg：本次物理变更的真实后果（不同调用点落盘失败的影响不同），缺省为归档/恢复后的后果。
-        async function _flushAfterMove(tailMsg) {
-            try { await _flushIndex(); return; }
+        async function _flushAfterMove(tailMsg, options) {
+            try { await _flushIndex(options); return; }
             catch (e1) {
-                try { await _flushIndex(); return; }
+                try { await _flushIndex(options); return; }
                 catch (e2) {
                     var err = new Error(AEI18n.t('磁盘状态已变更但索引落盘失败（') + (e2 && e2.message ? e2.message : e2)
                         + AEI18n.t('）：本次操作已生效，索引将在下次成功写入时补齐；')
@@ -1824,9 +1780,10 @@
 
         // 删除核（sweep 与 purgeArchive 共用）：物理删归档件 + 删索引。
         // 第三道防线在此复核：只删位于本库 ___archive__ 下的路径（篡改索引 ⇒ 跳过计入 failed）。
-        async function _deleteArchivedItems(targets) {
+        async function _deleteArchivedItems(targets, automatic, prepared) {
             if (!targets.length) return { deleted: 0, failed: [] };
             var SH = global.AEAssetsShared;
+            var cleanup = await SH.prepareArchiveCleanup(_AEFS, dataDir, _base, _items, prepared);
             var del = [];
             var failed = [];
             for (var j = 0; j < targets.length; j++) {
@@ -1836,15 +1793,24 @@
                     failed.push({ id: it.id, name: it.name, path: p, error: AEI18n.t('路径不在归档区，跳过') });
                     continue;
                 }
-                var ok = false;
-                try { ok = await _AEFS.deleteFile(p); } catch (_) { ok = false; }
-                if (!ok) {
-                    // 删除失败复核：文件确已不存在（外部已清）也算清理成功；仍存在则保留等下次
-                    var exists = true;
-                    try { exists = await _AEFS.existsAsync(p); } catch (_) { exists = true; }
-                    if (exists) { failed.push({ id: it.id, name: it.name, path: p, error: AEI18n.t('文件删除失败') }); continue; }
+                if (!cleanup || !cleanup.owns(it)) {
+                    failed.push({ id: it.id, name: it.name, path: p, error: AEI18n.t('未能核对归档记录或文件版本，已跳过清理。') });
+                    continue;
                 }
+                var ok = false;
+                try { ok = await cleanup.remove(it, automatic); } catch (_) {}
+                if (!ok) {
+                    try {
+                        var state = await _AEFS.existsResult(p);
+                        ok = !!(state && state.ok === false && state.error && state.error.code === 'NOT_FOUND');
+                    } catch (_) {}
+                }
+                if (!ok) { failed.push({ id: it.id, name: it.name, path: p, error: AEI18n.t('文件删除失败') }); continue; }
                 del.push(it);
+            }
+            if (del.length && !await cleanup.current()) {
+                for (var entry of del) failed.push({ id: entry.id, name: entry.name, error: AEI18n.t('未能核对归档记录或文件版本，已跳过清理。') });
+                return { deleted: 0, failed: failed };
             }
             var undo = [];
             for (var k = 0; k < del.length; k++) {
@@ -1853,7 +1819,7 @@
                 undo.push({ kind: 'drop', it: del[k], idx: idx });
             }
             if (undo.length) {
-                try { await _flushAfterMove(AEI18n.t('若在补齐前重启面板，归档区可能仍显示这些条目（物理文件已删除，重新清理即可）')); }   // 不回滚：物理状态已变更（见 _flushAfterMove 注释）
+                try { await _flushAfterMove(AEI18n.t('若在补齐前重启面板，归档区可能仍显示这些条目（物理文件已删除，重新清理即可）'), cleanup.writeOptions); }   // 不回滚：物理状态已变更（见 _flushAfterMove 注释）
                 catch (e) {
                     // 物理删除已完成、索引未落盘：把部分结果挂在错误上，调用方据真实结果合并回执
                     e.partial = { deleted: del.length, failed: failed };
@@ -1864,7 +1830,7 @@
             var _pvA = _previewStore();
             if (_pvA && del.length) {
                 for (var pk = 0; pk < del.length; pk++) {
-                    try { await _pvA.deleteOne(del[pk].id); } catch (_) {}
+                    try { await _pvA.deleteOne(del[pk].id, _indexPath, _items); } catch (_) {}
                 }
             }
             if (del.length) {
@@ -1873,7 +1839,7 @@
                     var leftF = await _AEFS.listFilesAsync(_archiveDirPath());
                     var leftD = await _AEFS.listDirsAsync(_archiveDirPath());
                     if ((leftF || []).length === 0 && (leftD || []).length === 0) {
-                        try { await _AEFS.rmdir(_archiveDirPath()); } catch (_) {}
+                        try { if (cleanup.active()) await _AEFS.rmdir(_archiveDirPath(), { strict: true }); } catch (_) {}
                     }
                 } catch (_) {}
             }
@@ -1893,7 +1859,7 @@
                 if (SH.archiveExpiredAt(_items[i], t)) expired.push(_items[i]);
                 else kept++;
             }
-            var r = await _deleteArchivedItems(expired);
+            var r = await _deleteArchivedItems(expired, true);
             _lastSweep = { at: new Date(t).toISOString(), deleted: r.deleted, failed: r.failed.length, kept: kept };
             return { deleted: r.deleted, failed: r.failed, kept: kept };
         }
@@ -1913,7 +1879,7 @@
                 else if (fN !== '' && !global.AEAssetsShared.folderUnder(_items[i].folder, fN)) continue;
                 targets.push(_items[i]);
             }
-            return _deleteArchivedItems(targets);
+            return _deleteArchivedItems(targets, false, opts.prepared);
         }
 
         return {
@@ -1934,6 +1900,11 @@
             archiveFolder: archiveFolder,
             restoreFolder: restoreFolder,
             sweepArchive: sweepArchive,
+            prepareArchivePurge: function (ids) {
+                return _serialized(function () {
+                    return global.AEAssetsShared.prepareArchivePurge(_AEFS, dataDir, _base, _items, ids);
+                });
+            },
             purgeArchive: purgeArchive,
             listUnregisteredArchive: listUnregisteredArchive
         };

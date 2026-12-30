@@ -25,6 +25,8 @@ void runAcpNameTests();
 void runI18nTests();
 void runFrameWindowTests();
 void runParamKeyframePolicyTests();
+void runAeMasksTests();
+void runMaskSourceOutputTests();
 
 int main() {
     runGlslLoaderTests();
@@ -52,6 +54,8 @@ int main() {
     runI18nTests();
     runFrameWindowTests();
     runParamKeyframePolicyTests();
+    runAeMasksTests();
+    runMaskSourceOutputTests();
     std::cout << "ALL TESTS PASSED\n";
     return 0;
 }

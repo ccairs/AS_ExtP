@@ -69,7 +69,7 @@
 
         // 封面协作件：封面图由 Bridge ffmpeg 抽视频一帧产出（见
         // previewStore.ensureVideoCover），落点是库外独立根
-        // <dataDir>/assets/previews/asset-refs/<id>/preview.jpg；本 store 只负责**载入期回收**。
+        // <dataDir>/assets/previews/asset-refs/<封面标识>/preview.jpg；载入时按当前版本回收。
         // 引用库不挂删除钩子：这里没有 per-item 物理删除路径（删除=归档，条目留在 _items 里
         // 带 archived 标志），归档清扫 / purgeArchive / cleanMissing / 索引损坏重建全由
         // 保留集合（索引里全部 id）兜住——挂钩子只是把同一件事提前，徒增分支。
@@ -94,12 +94,7 @@
         // 写串行化：所有"改内存 + _save 整个数组"的操作必须排队执行。
         // 否则多文件 drop 的并发 add 各自 stringify 整个 _items 并发 writeFile，
         // 一个失败 splice 回滚抵不掉在途写入里已含本条目的 payload → 幽灵条目复活。
-        var _writeQueue = Promise.resolve();
-        function _serialized(fn) {
-            var p = _writeQueue.then(fn, fn);   // 前一步成败都不影响本步执行
-            _writeQueue = p.then(function () {}, function () {});  // 任一步失败都不斩断队列
-            return p;
-        }
+        var _serialized = global.AEAssetsShared.createWriteQueue();
 
         function getFilePath() { return _file; }
         // list() 默认排除归档条目（归档区对常规读路径/UI 树不可见；
@@ -107,7 +102,7 @@
         function list() { return _items.filter(function (x) { return !_isArch(x); }); }
 
         async function load() {
-            return _serialized(function () { return _loadInner(); });
+            return _serialized.load(_loadInner);
         }
         async function _loadInner() {
             // 三态读取（单点助手 readManifestThreeState）——读失败
@@ -121,45 +116,64 @@
                 throw new Error(AEI18n.t('素材库 refs.json 读取失败(') + rs.code + (rs.channel ? '@' + rs.channel : '') + AEI18n.t(')，已中止加载以防覆盖'));
             }
             var raw = rs.raw;
-            if (!raw) { _items = []; }
+            var canCleanPreviews = !!raw && await global.AEAssetsShared.canCleanPreviews(_AEFS, _file);
+            if (raw == null) { _items = []; }
             else {
                 try {
                     var o = JSON.parse(raw);
-                    _items = Array.isArray(o.items) ? o.items : [];
+                    if (!o || !Array.isArray(o.items)) throw new Error('Invalid asset manifest');
+                    _items = o.items;
                 } catch (e) {
+                    canCleanPreviews = false;
+                    if (!await global.AEAssetsShared.backupCorruptFile(_AEFS, _file)) {
+                        throw new Error(AEI18n.t('素材清单损坏，无法备份，已暂停写入') + ' ' + _file);
+                    }
+                    console.warn('[Assets] 已备份损坏的清单:', _file);
                     _items = [];
-                    // 解析失败先保留 .corrupt.bak 再置空——后续 add 等操作会用
-                    // 空+新条目覆盖清单，originalPath 等全部引用记录仅存 .bak 可手工恢复
-                    console.warn('[refStore] 清单解析失败，已保留损坏文件为 ' + _file + '.corrupt.bak，重置为空: ' + (e && e.message ? e.message : e));
-                    await global.AEAssetsShared.backupCorruptFile(_AEFS, _file);
                 }
             }
             await _fm.loadFolders();
-            // 封面回收：保留集合 = 索引里全部 id（存活 ∪ 已归档——归档→恢复往返期间条目
-            // 仍在 _items 里带 archived 标志，封面必须留着）
+            // 存活与已归档条目均保留当前封面，换源前的版本由同一次扫描回收。
             try {
-                var _pvGc = _previewStore();
+                var _pvGc = canCleanPreviews && _previewStore();
                 if (_pvGc) {
                     var _keepIds = [];
-                    for (var _pi = 0; _pi < _items.length; _pi++) _keepIds.push(_items[_pi].id);
-                    await _pvGc.gc(_keepIds);
+                    for (var _pi = 0; _pi < _items.length; _pi++) {
+                        var item = _items[_pi];
+                        _keepIds.push(global.AEAssetsShared.refCoverId(item.id, item.coverRevision));
+                    }
+                    await _pvGc.gc(_keepIds, _file, _items);
                 }
             } catch (_) {}
         }
 
-        async function _save() {
+        async function _save(items) {
             // 原子写（.tmp → rename）——写盘窗口中断不再截断 refs.json
             // （否则损坏 → 置空 → 后续覆盖，全部引用条目丢失）
-            var ok = await global.AEAssetsShared.atomicWriteJson(_AEFS, _file, JSON.stringify({ version: 1, items: _items }, null, 2));
+            var ok = await global.AEAssetsShared.atomicWriteJson(_AEFS, _file, JSON.stringify({ version: 1, items: items || _items }, null, 2));
             if (!ok) {
                 console.warn('[refStore] 写入失败: ' + _file);
                 throw new Error(AEI18n.t('写入失败'));
             }
         }
 
-        var createFolder = _fm.createFolder;
+        // 串行写入期间，查询与网格持有的条目引用始终指向已提交的数据。
+        async function _commitPatches(patches) {
+            var items = _items.slice();
+            patches.forEach(function (patch, index) {
+                items[index] = Object.assign(Object.create(null), _items[index], patch);
+            });
+            await _save(items);
+            patches.forEach(function (patch, index) { Object.assign(_items[index], patch); });
+        }
+
+        function createFolder(folder) {
+            return _serialized(function () { return _fm.createFolder(folder); });
+        }
         var listEmptyFolders = _fm.listEmptyFolders;
-        var deleteEmptyFolder = _fm.deleteEmptyFolder;
+        function deleteEmptyFolder(folder) {
+            return _serialized(function () { return _fm.deleteEmptyFolder(folder); });
+        }
 
         async function add(o) {
             return _serialized(function () {
@@ -497,22 +511,18 @@
             return result;
         }
 
-        async function setMissing(id, missing) {
-            return _serialized(function () { return _setMissingInner(id, missing); });
+        async function setMissing(id, missing, expected) {
+            var source = expected && { originalPath: expected.originalPath, coverRevision: expected.coverRevision };
+            return _serialized(function () { return _setMissingInner(id, missing, source); });
         }
-        async function _setMissingInner(id, missing) {
-            var found = false;
-            for (var i = 0; i < _items.length; i++) {
-                if (_items[i].id === id) {
-                    found = true;
-                    var saved = _items[i].missing;
-                    _items[i].missing = !!missing;
-                    try { await _save(); }
-                    catch (e) { _items[i].missing = saved; throw e; }
-                    break;
-                }
-            }
-            if (!found) throw new Error(AEI18n.t('条目不存在: ') + id);
+        async function _setMissingInner(id, missing, expected) {
+            var index = _items.findIndex(function (it) { return it.id === id; });
+            var it = _items[index];
+            // 异步探测只适用于发起时的源，排队期间可能发生重载或重新定位。
+            if (expected && (!it || _isArch(it) || it.originalPath !== expected.originalPath ||
+                it.coverRevision !== expected.coverRevision || it.missing === !!missing)) return false;
+            if (!it) throw new Error(AEI18n.t('条目不存在: ') + id);
+            await _commitPatches(new Map([[index, { missing: !!missing }]]));
         }
 
         // 序列帧首帧路径 → 新前缀/扩展名；路径无尾部连续数字时返回 null（调用方摘掉序列标记）
@@ -524,66 +534,56 @@
 
         // 重新定位：批量改写 originalPath、清除 missing，并按新路径校正 type/name/序列前缀
         //（size 仅在新值已知且大于 0 时更新）。
-        // 全部字段一次落盘；写盘失败回滚内存。未知 id、空路径与重复 id 计入 skipped。
+        // 全部字段一次落盘后更新条目引用。未知 id、空路径与重复 id 计入 skipped。
         async function relinkBatch(entries) {
             return _serialized(function () { return _relinkBatchInner(entries); });
         }
         async function _relinkBatchInner(entries) {
             var list = Array.isArray(entries) ? entries : [];
-            var applied = [];
-            var undo = [];
+            var byId = new Map();
+            _items.forEach(function (it, index) { byId.set(it.id, index); });
+            var patches = new Map();
             var seen = {};
             var skipped = 0;
+            var skippedList = [];
+            function skipEntry(id, reason) {
+                skipped++;
+                skippedList.push({ id: id == null ? null : String(id), reason: reason });
+            }
             for (var i = 0; i < list.length; i++) {
                 var e = list[i] || {};
                 var id = e.id;
-                if (!id) { skipped++; continue; }
-                if (seen[id]) { skipped++; continue; }
-                var it = getById(id);
+                if (!id) { skipEntry(null, 'missing-id'); continue; }
+                if (seen[id]) { skipEntry(id, 'duplicate'); continue; }
+                var index = byId.get(id);
+                var it = _items[index];
                 var path = String(e.path == null ? '' : e.path).trim();
-                if (!it || _isArch(it) || !path || path.indexOf('\u0000') !== -1) { skipped++; continue; }
+                if (!it) { skipEntry(id, 'not-found'); continue; }
+                if (_isArch(it)) { skipEntry(id, 'archived'); continue; }
+                if (!path) { skipEntry(id, 'empty-path'); continue; }
+                if (path.indexOf('\u0000') !== -1) { skipEntry(id, 'invalid-path'); continue; }
                 // 面板侧预校验之外再兜一层：AEFS 探不到的路径不得写回索引
                 var checkPath = global.AEAssetsShared && global.AEAssetsShared.checkOriginalPath;
-                if (typeof checkPath === 'function' && checkPath(path)) { skipped++; continue; }
+                if (typeof checkPath === 'function' && checkPath(path)) { skipEntry(id, 'path-rejected'); continue; }
                 seen[id] = true;
-                undo.push({
-                    it: it,
-                    originalPath: it.originalPath,
-                    missing: it.missing,
-                    type: it.type,
-                    size: it.size,
-                    name: it.name,
-                    sequence: it.sequence ? { count: it.sequence.count, prefix: it.sequence.prefix, ext: it.sequence.ext } : null
-                });
-                it.originalPath = path;
-                it.missing = false;
+                var patch = { originalPath: path, missing: false };
+                // 同一路径也可能换了内容。版本与路径一起写入，旧任务只能写入旧版本目录。
+                patch.coverRevision = Number.isSafeInteger(it.coverRevision) && it.coverRevision > 0 &&
+                    it.coverRevision < Number.MAX_SAFE_INTEGER ? it.coverRevision + 1 : 1;
                 var type = detectType(baseName(path));
-                if (type) it.type = type;
-                if (Number(e.size) > 0) it.size = Number(e.size);
+                if (type) patch.type = type;
+                if (Number(e.size) > 0) patch.size = Number(e.size);
                 // 新首帧不再符合「前缀+连续数字+扩展名」时摘掉序列标记，避免预览/导入继续按旧前缀找帧
                 if (it.sequence) {
                     var oldPrefix = it.sequence.prefix;
                     var seq = _seqPartsFromPath(path);
-                    it.sequence = seq ? { count: it.sequence.count, prefix: seq.prefix, ext: seq.ext } : null;
-                    if (seq && it.name === oldPrefix) it.name = seq.prefix;
+                    patch.sequence = seq ? { count: it.sequence.count, prefix: seq.prefix, ext: seq.ext } : null;
+                    if (seq && it.name === oldPrefix) patch.name = seq.prefix;
                 }
-                applied.push(it);
+                patches.set(index, patch);
             }
-            if (!applied.length) return { relinked: 0, skipped: skipped };
-            try { await _save(); }
-            catch (err) {
-                for (var k = undo.length - 1; k >= 0; k--) {
-                    var u = undo[k];
-                    u.it.originalPath = u.originalPath;
-                    u.it.missing = u.missing;
-                    u.it.type = u.type;
-                    u.it.size = u.size;
-                    u.it.name = u.name;
-                    u.it.sequence = u.sequence;
-                }
-                throw err;
-            }
-            return { relinked: applied.length, skipped: skipped };
+            if (patches.size) await _commitPatches(patches);
+            return { relinked: patches.size, skipped: skipped, skippedList: skippedList };
         }
 
         function listMissing() {
@@ -592,43 +592,25 @@
         }
         async function scanMissing() { return _serialized(function () { return _scanMissingInner(); }); }
         async function _scanMissingInner() {
-            var changed = false;
-            // 批量探测：一次真异步往返判全部 originalPath 存在性，替代逐条同步 XHR（几万引用素材时不冻结 UI）
-            // 归档条目跳过（原始文件本就不归素材库管，探测结果对归档态无意义）
-            var active = _items.filter(function (x) { return !_isArch(x); });
-            var paths = active.map(function (x) { return x.originalPath; });
-            var results;
-            try { results = await _AEFS.existsBatch(paths); }
-            catch (_) { return { missingCount: _items.filter(function (x) { return !!x.missing && !_isArch(x); }).length }; }
-            for (var i = 0; i < active.length; i++) {
-                var exists = !!(results && results[i]);
-                var shouldMissing = !exists;
-                if (active[i].missing !== shouldMissing) {
-                    active[i].missing = shouldMissing;
-                    changed = true;
-                }
-            }
-            if (changed) {
-                try { await _save(); } catch (_) {}
-            }
-            return { missingCount: _items.filter(function (x) { return !!x.missing && !_isArch(x); }).length };
+            return global.AEAssetsShared.scanAssetPaths(_AEFS, _items, 'originalPath', _save);
         }
-        async function cleanMissing() { return _serialized(function () { return _cleanMissingInner(); }); }
-        async function _cleanMissingInner() {
+        async function cleanMissing(ids) { return _serialized(function () { return _cleanMissingInner(ids); }); }
+        async function _cleanMissingInner(ids) {
+            var probe = await global.AEAssetsShared.probeAssets(_AEFS, _items, 'originalPath', ids, true);
             var removed = [];
             for (var i = _items.length - 1; i >= 0; i--) {
-                if (_items[i].missing && !_isArch(_items[i])) {
+                if (probe.states.get(_items[i]) === false) {
                     removed.push({ item: _items[i], idx: i });
                     _items.splice(i, 1);
                 }
             }
-            if (removed.length === 0) return { cleaned: 0 };
+            if (removed.length === 0) return { cleaned: 0, unknownIds: probe.unknownIds };
             try { await _save(); }
             catch (e) {
                 for (var r = removed.length - 1; r >= 0; r--) _items.splice(removed[r].idx, 0, removed[r].item);
                 throw e;
             }
-            return { cleaned: removed.length };
+            return { cleaned: removed.length, unknownIds: probe.unknownIds };
         }
 
         // ════════════════════════════════════════════════════════
@@ -703,10 +685,15 @@
             var list = Array.isArray(ids) ? ids : [ids];
             var ts = new Date(nowMs == null ? Date.now() : nowMs).toISOString();
             var res = { archived: [], missing: [], failures: [] };
+            var probe = await global.AEAssetsShared.probeAssets(_AEFS, _items, 'originalPath', list, true);
             var undo = [];
             for (var i = 0; i < list.length; i++) {
                 var it = getById(list[i]);
                 if (!it) { res.failures.push({ id: list[i], error: AEI18n.t('条目不存在') }); continue; }
+                if (it.missing && !_isArch(it) && probe.states.get(it) !== false) {
+                    res.failures.push({ id: it.id, name: it.name, error: AEI18n.t('文件状态未确认或已变化，请重新扫描') });
+                    continue;
+                }
                 _archiveOne(it, ts, res, undo);
             }
             if (undo.length) {
@@ -753,6 +740,7 @@
                 throw new Error(AEI18n.t('本次展开 ') + ids.length + AEI18n.t(' 条，超过单次上限 ') + SH.ARCHIVE_MAX_FOLDER + AEI18n.t('，请分批'));
             }
             var res = await _archiveInner(ids, nowMs);
+            if (res.failures.length) { res.folderRecordsRemoved = []; return res; }
             // 记录移除失败不得让整个整夹归档报错（条目已归档成功）：软降级为回执附注
             try { res.folderRecordsRemoved = await _fm.removeFolderRecords(fN); }
             catch (e) {

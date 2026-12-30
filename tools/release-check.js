@@ -8,6 +8,7 @@
  *   node tools/release-check.js                    # 检查仓库是否为可出包状态
  *   node tools/release-check.js --public <目录>    # 额外检查已导出的公开树（零二进制、无 vendor 等）
  *   node tools/release-check.js --public . --public-only   # 只查公开树（公开仓库 CI 用）
+ *   node tools/release-check.js --deps-only  # 校验安装所需的生产依赖
  *   npm run release:check
  *
  * 退出码：0 全部通过；1 有 FAIL（WARN 只提示，不阻断）。
@@ -35,6 +36,14 @@ function hashFile(absPath) {
 
 function readJson(rel) {
     return JSON.parse(fs.readFileSync(path.join(ROOT, rel), 'utf8'));
+}
+
+// 安装前只核对运行时依赖，不要求完整的分发目录。
+if (process.argv.includes('--deps-only')) {
+    checkDeps();
+    var errors = results.filter(function (item) { return item.level === 'FAIL'; });
+    errors.forEach(function (item) { console.error(item.label, item.detail); });
+    process.exit(errors.length ? 1 : 0);
 }
 
 // ── 1. 根证件：再分发时必须随包（公开树声明在 docs/；私有库真源在 overlay docs/）──
@@ -79,7 +88,7 @@ if (!PUBLIC_ONLY) {
 }
 
 // ── 5. npm 依赖：vendor/node_modules 与 package-lock 生产闭包逐包对齐 ──
-if (!PUBLIC_ONLY) (function checkDeps() {
+function checkDeps() {
     if (!exists('vendor/node_modules')) { fail('依赖目录 vendor/node_modules', '缺失：Bridge 依赖不可用'); return; }
     var lock;
     try { lock = readJson('package-lock.json'); }
@@ -118,6 +127,9 @@ if (!PUBLIC_ONLY) (function checkDeps() {
         fail('mammoth 嵌套依赖 xmlbuilder', '缺：require("mammoth") 会直接报错（docx 解析不可用）');
     }
 
+    if (!exists('vendor/node_modules/@wwek/xlsx/xlsx.js')) fail('XLSX 入口缺失');
+    if (process.argv.includes('--deps-only')) return;
+
     // 反向：vendor 顶层只应有生产闭包内的包（deploy/install 的 prune 失败会把 dev 包留在包里）
     function topNameOfKey(key) {
         var rel = key.slice('node_modules/'.length);
@@ -146,7 +158,8 @@ if (!PUBLIC_ONLY) (function checkDeps() {
     } else {
         pass('vendor 仅含生产闭包（无 dev 包残留）');
     }
-})();
+}
+if (!PUBLIC_ONLY) checkDeps();
 
 // ── 6. 第三方许可文本随包 ──
 if (exists('client/vendor/CSInterface.LICENSE.pdf')) { pass('CSInterface 的 Adobe 协议文本'); }

@@ -10,6 +10,27 @@
       "category": "project",
       "extendScript": "result = queryProject(__args);",
       "stub": false,
+      "modelDescription": "浏览 AE 工程，逐键值和曲线用 queryDetails。跨调用优先用稳定 ID，勿依赖 source.index。图层 anim 和 content.keyframes 只统计变换、音频电平、时间重映射和源文本，不计蒙版和效果；unscanned 或预合成 unknown 不代表无动画。stretch≠100 不给图层 spanFrames。contentOmitted 时缩小页重查。",
+      "modelParameterDescriptions": {
+        "target": "browse 项目树；layers 指定合成的图层；renderQueue 渲染队列；search 搜索；selected 选中；overview 逐合成扫全层统计动画",
+        "folderIndex": "browse 文件夹索引，从1起，默认根目录",
+        "depth": "browse 默认1，-1全递归，最多200项；各层受 itemLimit 限制，截断用 folderIndex 下钻",
+        "typeFilter": "browse 类型，始终保留文件夹",
+        "nameFilter": "browse/overview 名称子串，忽略大小写",
+        "compositionIndex": "合成索引，从1起；layers、overview 或限定 search",
+        "compositionId": "layers 必填此项或 compositionIndex；overview 可选。正整数，优先且不回退",
+        "compositionIds": "overview 非空正整数 ID 列表，任一失效整批报错",
+        "layerType": "layers 或 search(layer)，与名称取交集",
+        "layerName": "layers 层名子串，忽略大小写",
+        "searchType": "search 必填：合成名、层名或表达式",
+        "name": "search 必填子串，忽略大小写",
+        "scope": "selected 必填：项目面板或时间轴",
+        "layerOffset": "layers 从0起，续读用 nextOffset",
+        "layerLimit": "layers 每页默认30，最多100",
+        "itemOffset": "非 layers 从0起；续页 search 用 itemOffset+count，时间轴选中用 nextItemOffset",
+        "itemLimit": "非 layers 每页默认30，最多100；overview 默认20，最多50",
+        "includeContent": "layers/时间轴选中默认带 content、anim；样式只计启用项"
+      },
       "description": "模糊浏览 AE 项目结构：项目面板、图层、渲染队列、搜索、选中、动画总览。图层/合成条目带稳定键 layerId/compositionId（Layer.id / Item.id 可用时）：跨调用用 id 定位（索引/名字随增删、重排、改名变化）。browse 的 comp/footage/folder 与 layers 的 source（嵌套合成/素材来源）也带 id（Item.id），source.index 是面板顺序，增删后移位。browse 递归遍历受 200 条总上限保护：触发时结果带 truncated=true、truncatedFolder（触发时所在文件夹路径）与 truncatedReason。\n\n图层条目带 content 摘要与 anim 动画指纹（props 动画属性名上限 8、tracks 有键属性数、keys 总关键帧数、spanFrames 首末关键帧的合成帧、hasExpression、scanned/unscanned），layers 与 selected(timeline) 的条目都有：据此判断要不要 queryDetails 取详情、曲线与逐键值。\n\ncontent.keyframes 只计 5 个变换属性（Position/Scale/Rotation/Opacity/Anchor Point）+ Audio Levels + Time Remap（AVLayer 且已启用）+ Source Text 的关键帧数，与 anim.keys 同口径；蒙版/效果关键帧不计（看 masks/effects 计数）。另带 parent（{index,name}，无父层为 null）、hasTrackMatte 与 blendingMode（混合模式名）；nested 为 precomp 来源时 animation 恒 unknown、不递归子合成；扫描面只读关键帧数与表达式存在性，未扫族见 unscanned（不当 0）；stretch≠100 置 spanNonLinear 并省略 spanFrames。\n\nselected 的 timeline 条目只对返回页（itemOffset/itemLimit）算 content/anim，totalCount 报总选中数。\n\ntarget=overview 返回每合成一行（compositionId/name/width/height/frameRate/durationFrames/numLayers/layerTypeCounts/animatedLayers/tracks/keyframes/expressions/nestedLayers/spanFrames），扫该合成全部图层后按合成分页（itemOffset/itemLimit），nameFilter/compositionIds 收窄，或 compositionId/compositionIndex/compIndex 定位单个合成；结果级 scanScope 列本页实扫族（transform/timeRemap/sourceText），unscanned 固定列未扫五族（masks/effects/shapeContents/textAnimatorParams/layerStyles）；同一合成含 stretch≠100 层则置 spanNonLinear。\n\nlayers 与 selected(timeline) 的返回页各受 12KB 单页预算：超出时先剥该条 content/anim（contentOmitted=true），页置 bytesTruncated，仍超再截条目；续页 layers 用 nextOffset、selected 用 nextItemOffset。分页参数与 target 不匹配时结果带 warnings（字符串数组）。",
       "input_schema": {
         "type": "object",
@@ -105,14 +126,89 @@
       "category": "layer",
       "extendScript": "result = queryDetails(__args);",
       "stub": false,
-      "description": "查询单个/批量对象完整详情。target：comp=合成基本信息（尺寸/帧率/时长/图层数等）；layer=单层细节；footage=素材；selected=当前选中（scope=project/timeline）；effect=效果属性树（写入后回读）。对象用稳定键定位（引用 chip 给出的即 compositionId/layerId/footageId），索引与名字会随增删重排变化；id/index 参数传 null 等于未传。\n\nincludeTimeline:true 时 comp 附事件表 timeline：按合成帧排序的关键帧与图层入出/标记事件。扫描面看 timelineScope 与 timelineUnscanned（未扫族不计 0），分族条数看 timelineScopeCounts；timelineScannedTotal 是截断前真实事件数，timelineTotal 是截断后可翻页的事件总数（只受 5000 硬上限影响、不受本页字节预算影响，故逐页稳定；timelineCapped=false 时两者相等）。事件 time/frame 为合成时间（time=layer.startTime+keyTime，frame=round(time×frameRate)），layerTime 为层本地秒；stretch≠100 的层关键帧不产事件，索引列入 timelineNonLinearSkipped（上限 100，总数看 timelineNonLinearSkippedTotal）；蒙版事件带 maskIndex（1-based）与 maskName；嵌套合成只列不展开（nestedLayers），续页用 timelineOffset/timelineLimit，嵌套分页用 timelineNestedOffset（含 timelineNestedNextOffset）。分页不降低扫描成本：每次调用全量扫当前合成，多合成线性叠加。分页参数与 target 不匹配时结果带 warnings（字符串数组，说明哪些分页参数被忽略）。\n\ntarget=layer 与 selected(scope=timeline) 返回（条目带 parent，{index,name}，无父层为 null）：蒙版（形态与关键帧、羽化/不透明度/扩展；顶点需 includeMaskVertices:true，vertexLimit 默认 200、上限 2000，超出置 verticesTruncated）、文本（样式、Source Text 关键帧、Text Animator）、图层样式、效果清单、形状树 shapeContents（默认骨架 name/matchName/kind，叶子值需 includeShapeValues:true；受 shapeNodeLimit 约束，超出置 shapeTruncated；叶子关键帧只计形状预算）、trackMatte、timeMap、帧字段 inFrame/outFrame/startFrame/durationFrames（帧=秒×所属合成帧率）。关键帧带 interpolationIn/interpolationOut，空间属性另带 spatialIn/spatialOut。selected(scope=timeline) 只对返回页 itemOffset/itemLimit 提取详情，失败项原位 status=error，totalCount 为总选中数、extractedCount/failedCount 为页内计数。\n\n表达式字段为 <属性>Expression（空串=无）；三处表达式口径不同：图层变换六属性（含 audioLevels）与 Source Text 超 800 字符截断，给 <属性>ExpressionTruncated/Length（Source Text 为 sourceTextExpression 系字段）；timeMap.timeRemap 同 800，字段在 timeRemap 内（如 timeRemap.expressionTruncated）；shapeContents 叶子超 500 字符只给 expression/expressionTruncated；target=effect 另按节点体积截断，给 expressionTruncated/expressionLength。text 超 2000 字符截断，给 textTruncated/textLength。textAnimators 与 layerStyles 各受本层 6000B 约束（给 textAnimatorsTotal/textAnimatorsTruncated 与 layerStylesTotal/layerStylesTruncated，字节超限另置 textAnimatorsBytesTruncated/layerStylesBytesTruncated）；单条动画器自身超 6000B 时按本次响应剩余额度判定：够则上限抬到该条自身大小、本页优先返回该条（仍可能被结果级兜底收缩），不够则置 textAnimatorsStarved 并给 hint（不按 nextTextAnimatorOffset 重试）。includeEffectAnimation:true 时每效果给 effectAnimation（只计数；节点上限 300/层，超出置 effectAnimationCapped，字节超限置 effectAnimationTruncated）。\n\ntarget=effect 读效果（含 AS_Effect Host）属性树/关键帧/表达式，用于写入后回读；AS_Effect Host 参数上百，用 propertyFilter/propertyLimit/maxNodes 收窄。两层分页：顶层 propertyOffset/propertyLimit；组用 childrenOffset/childrenHasMore 或 groupPath+groupOffset（取上一页 nextGroupOffset，groupHasMore=false 即末页）；叶子关键帧明细用 keyframeOffset/keyframeLimit（默认 0/100、单属性上限 200），keyframesHasMore=true 时用 keyframeOffset = keyframesOffset + keyframes 续页。节点带 path（0-based 索引点分串）；顶层 hasMore 表示还有匹配属性未返回，nextOffset 为下一条偏移（byteBudgetExhausted/nodeBudgetExhausted=true 时也用它续读）。该 target 不接受 compName（用 compositionId/compositionIndex）。\n\nfields 只返回所列块，[\"*\"]=全量；不传=默认（layer 详情默认不含 content 摘要，要 content 需 fields 含 content 或 [\"*\"]）；出现 markers/references/tree(timeline) 等价开启对应开关，不出现的块即使 include* 为 true 也不返回；includeTextAnimators/includeLayerStyles/includeShapeContents 为 false 时整块关闭（与 fields 取交集）；合法组清单见参数说明。未知 field 返回 status=error 并列出合法清单；未知 keyframeOffsets 键回显到 keyframeOffsetsIgnored。\n\n关键帧分页与续页一律按回执字段，不要按固定步长猜：timeline→timelineOffset；masks→maskOffset；effects→effectOffset；textAnimators→textAnimatorOffset；关键帧→keyframeOffset 或逐属性 keyframeOffsets[属性]=该属性 KeyframesOffset+本页实际条数（各属性条数可能不同，不能用一个标量套），每属性给 <属性>KeyframesTotal/Limit/Offset/HasMore/Truncated（0 条另给 Dropped）；形状叶子同窗口。同页多层共用 offset：未返回完的层带 multiLayerPagination=true，续读改用 layerIndices 或单层查询。本页某组 0 条但组内有内容时置 masksStarved/effectsStarved/textAnimatorsStarved=true 并给对应 hint，HasMore=false，不要按 nextMaskOffset/nextEffectOffset/nextTextAnimatorOffset 重试；selected 时结果级另给 starvedLayerIndexes。\n\n预算（单位 JSON.stringify 字符数，非 UTF-8 字节）：动态部分 24000（固定字段不计），关键帧/形状/载荷/事件各另有 12KB 分项；分项超出各置对应标记（payloadBytesTruncated/keyframesBudgetExhausted/shapeBytesTruncated/timelineBytesTruncated），兜底收缩只置 responseBytesTruncated。masksTruncated/effectsTruncated 表示本页非全集（offset>0 也置位）；时间线本页 0 条但组内有内容时置 timelineEventsStarved，改用单个 compositionId 续读。markers 单层上限 100、references 每次上限 200（同 comp 各层共用）；layer 标记被裁时另给 markersTotal（该层真实总数），references 被裁时另给 referencesTotal（裁前条数 ≤200）；是否还有更多看各自 Truncated。",
+      "modelDescription": "查询 AE 详情，多对象优先合并。相同参数用 compositionIds、同合成 layerIds 或 footageIds，列表非空且任一无效整组报错。跨合成、不同参数或多个效果用 target=batch。ID/索引为正整数，优先稳定 ID，失效不回退。效果写后以 target=effect 回读。\n关键帧和事件 time 为合成秒，frame 为合成帧，layerTime=time-startTime；略过 stretch≠100 的键事件，不展开预合成。未扫或截断不代表空。\n偏移从0起，按 *HasMore 和下一偏移或实际条数续读。逐属性用 keyframeOffsets；multiLayerPagination 逐层查。*Starved 或偏移不变时缩小查询，勿原样重试。",
+      "modelParameterDescriptions": {
+        "target": "comp 合成；layer 合成内图层；footage 素材；selected 需 scope；effect 单层效果；batch 仅传 queries",
+        "queries": "每项含独立 target 和对应参数，禁嵌套。results 按序，失败保留；超限从 retryFrom（0起）缩小范围再查",
+        "compositionIndex": "comp/layer/effect 合成项目索引，从1起",
+        "compositionIndices": "合成索引列表",
+        "compositionId": "合成 ID 或 compositionIndex；仅 effect 默认活动合成，不支持 compName",
+        "compositionIds": "合成 ID 列表",
+        "layerId": "合成内的层 ID",
+        "layerIds": "同合成层 ID 列表",
+        "layerIndex": "层索引，从1起",
+        "layerIndices": "层索引列表",
+        "layerName": "层名子串，忽略大小写；effect 取首项，优先级 layerId > layerIndex > layerName",
+        "layerType": "layer 类型，与层名取交集",
+        "includeTree": "layer 父子树，默认关",
+        "references": "comp/layer/footage 上级引用链，默认关，最多200条",
+        "markers": "comp/layer 标记，默认关，每层最多100条",
+        "footageId": "素材 ID",
+        "footageIds": "素材 ID 列表",
+        "footageIndex": "素材项目索引，从1起",
+        "footageIndices": "素材索引列表",
+        "scope": "selected 必填：project 项目面板不接受 fields；timeline 时间轴选中层逐项查，失败项保留 status=error",
+        "layerOffset": "layer 图层偏移",
+        "layerLimit": "layer 每页默认5，最多10",
+        "includeMaskVertices": "图层蒙版顶点坐标，默认关",
+        "vertexLimit": "每条蒙版路径默认200个顶点，最多2000",
+        "maskOffset": "图层蒙版偏移，续用 nextMaskOffset",
+        "maskLimit": "每层蒙版默认20，最多100",
+        "effectOffset": "图层效果清单偏移，续用 nextEffectOffset",
+        "effectLimit": "每层效果默认20，最多100",
+        "textAnimatorOffset": "文本动画器偏移，续用 nextTextAnimatorOffset",
+        "textAnimatorLimit": "每层动画器默认20，最多100",
+        "includeTextAnimators": "图层文本动画器及选择器，默认开",
+        "includeTextAnimatorAnimation": "展开动画器和选择器参数关键帧，不展开选择器子组；默认关，需返回 textAnimators",
+        "includeLayerStyles": "图层样式与全局光，默认开；未启用样式只列骨架",
+        "includeDisabledLayerStyleParams": "展开未启用样式参数，默认关，需返回 layerStyles",
+        "includeLayerStyleAnimation": "展开样式参数关键帧，默认关，需返回 layerStyles",
+        "includeEffectAnimation": "统计有键或表达式的效果属性，不含键值；默认关，需返回 effects。每层预算300节点，截断逐项查 effect",
+        "includeShapeContents": "图层形状树，默认开，只列骨架",
+        "includeShapeValues": "形状叶子值、关键帧与表达式，默认关；路径只给顶点数和闭合状态",
+        "shapeNodeLimit": "形状节点默认200，最多2000；shapeBytesTruncated 时单层只查 shapeContents",
+        "fields": "仅返回所列块，[\"*\"]全选；取代 markers/references/includeTree/includeTimeline，其余 include* 仍生效。comp: base/markers/references/timeline；layer 和 selected(timeline): base/markers/references/content/transform/timeRemap/masks/text/textAnimators/layerStyles/effects/shapeContents/trackMatte/timeMap/frames。图层默认不含 content；仅 layer 可用 tree 获取 layerTree",
+        "itemOffset": "comp/footage/selected 条目偏移",
+        "itemLimit": "comp/footage/selected 每页默认5，最多10",
+        "includeTimeline": "comp 关键帧与图层入出事件，按合成帧排序，默认关。合成标记需另开 markers；用 fields 时同时选 timeline 和 markers。分页仍扫全层，未扫类别见 timelineUnscanned",
+        "timelineOffset": "comp 事件偏移，续用 timelineNextOffset",
+        "timelineLimit": "comp 事件每页默认100，最多500；timelineTotal 最多5000，截断前见 timelineScannedTotal",
+        "timelineNestedOffset": "comp 嵌套层每页最多100，续用 timelineNestedNextOffset，达 timelineNestedTotal 即停；偏移不动减小 timelineLimit",
+        "effectName": "effect 效果名或 matchName",
+        "effectIndex": "effect 层内效果序号，从1起；优先于 effectName，失效不回退",
+        "includeKeyframes": "effect 叶子关键帧明细及插值，默认开；keyframeDetailsDropped 时总数看 keyframesTotal",
+        "keyframeOffset": "effect/图层每属性关键帧偏移，未指定属性时用此值",
+        "keyframeOffsets": "图层逐属性偏移，如 {\"position\":30}。非负整数；键用精确 matchName 或以下前缀（忽略大小写）：position/scale/rotation/opacity/anchorPoint/audioLevels/timeRemap/sourceText/maskPath/maskOpacity/maskFeather/maskExpansion/shapeContents/layerStyle/textAnimator。样式与动画器逐参数优先于整块；未知键见 keyframeOffsetsIgnored",
+        "keyframeLimit": "每属性每页默认 effect 100、图层30，最多200；实际可更少",
+        "includeExpression": "effect 表达式、状态和错误，默认开",
+        "atTime": "effect 叶子求值时刻，秒",
+        "propertyFilter": "effect 顶层属性名或 matchName 子串，忽略大小写",
+        "propertyOffset": "effect 顶层偏移，续用 nextOffset",
+        "propertyLimit": "effect 顶层每页默认40，最多200",
+        "maxNodes": "effect 节点默认300，最多500；组模式至少2",
+        "groupPath": "effect 只展开指定组，传从0起的 path 如 2.0.1；与 propertyFilter、propertyOffset 互斥",
+        "groupOffset": "childrenHasMore 时搭配 groupPath 传 nextChildrenOffset；之后按 groupHasMore、nextGroupOffset 续读。groupEmptyPage 表示本页无子项，非读完",
+        "groupLimit": "组内每页默认沿用 propertyLimit，最多200"
+      },
+      "description": "查询单个/批量对象完整详情。target：comp=合成基本信息（尺寸/帧率/时长/图层数等）；layer=单层细节；footage=素材；selected=当前选中（scope=project/timeline）；effect=效果属性树（写入后回读）。对象用稳定键定位（引用 chip 给出的即 compositionId/layerId/footageId），索引与名字会随增删重排变化；id/index 参数传 null 等于未传。跨合成、不同对象或多个效果可用 target=batch 一次查询。queries 含 1–10 条独立查询，每条都要指定 target 和各自的参数，不能嵌套 batch。结果按输入顺序返回，单项失败不影响其余查询。\n\nincludeTimeline:true 时 comp 附事件表 timeline：按合成帧排序的关键帧与图层入出/标记事件。扫描面看 timelineScope 与 timelineUnscanned（未扫族不计 0），分族条数看 timelineScopeCounts；timelineScannedTotal 是截断前真实事件数，timelineTotal 是截断后可翻页的事件总数（只受 5000 硬上限影响、不受本页字节预算影响，故逐页稳定；timelineCapped=false 时两者相等）。事件 time/frame 为合成时间（time=keyTime，frame=round(time×frameRate)），layerTime=time-layer.startTime 为层本地秒；stretch≠100 的层关键帧不产事件，索引列入 timelineNonLinearSkipped（上限 100，总数看 timelineNonLinearSkippedTotal）；蒙版事件带 maskIndex（1-based）与 maskName；嵌套合成只列不展开（nestedLayers），续页用 timelineOffset/timelineLimit，嵌套分页用 timelineNestedOffset（含 timelineNestedNextOffset）。分页不降低扫描成本：每次调用全量扫当前合成，多合成线性叠加。分页参数与 target 不匹配时结果带 warnings（字符串数组，说明哪些分页参数被忽略）。\n\ntarget=layer 与 selected(scope=timeline) 返回（条目带 parent，{index,name}，无父层为 null）：蒙版（形态与关键帧、羽化/不透明度/扩展；顶点需 includeMaskVertices:true，vertexLimit 默认 200、上限 2000，超出置 verticesTruncated）、文本（样式、Source Text 关键帧、Text Animator）、图层样式、效果清单、形状树 shapeContents（默认骨架 name/matchName/kind，叶子值需 includeShapeValues:true；受 shapeNodeLimit 约束，超出置 shapeTruncated；叶子关键帧只计形状预算）、trackMatte、timeMap、帧字段 inFrame/outFrame/startFrame/durationFrames（帧=秒×所属合成帧率）。关键帧带 interpolationIn/interpolationOut，空间属性另带 spatialIn/spatialOut。selected(scope=timeline) 只对返回页 itemOffset/itemLimit 提取详情，失败项原位 status=error，totalCount 为总选中数、extractedCount/failedCount 为页内计数。\n\n表达式字段为 <属性>Expression（空串=无）；三处表达式口径不同：图层变换六属性（含 audioLevels）与 Source Text 超 800 字符截断，给 <属性>ExpressionTruncated/Length（Source Text 为 sourceTextExpression 系字段）；timeMap.timeRemap 同 800，字段在 timeRemap 内（如 timeRemap.expressionTruncated）；shapeContents 叶子超 500 字符只给 expression/expressionTruncated；target=effect 另按节点体积截断，给 expressionTruncated/expressionLength。text 超 2000 字符截断，给 textTruncated/textLength。textAnimators 与 layerStyles 各受本层 6000B 约束（给 textAnimatorsTotal/textAnimatorsTruncated 与 layerStylesTotal/layerStylesTruncated，字节超限另置 textAnimatorsBytesTruncated/layerStylesBytesTruncated）；单条动画器自身超 6000B 时按本次响应剩余额度判定：够则上限抬到该条自身大小、本页优先返回该条（仍可能被结果级兜底收缩），不够则置 textAnimatorsStarved 并给 hint（不按 nextTextAnimatorOffset 重试）。includeEffectAnimation:true 时每效果给 effectAnimation（只计数；节点上限 300/层，超出置 effectAnimationCapped，字节超限置 effectAnimationTruncated）。\n\ntarget=effect 读效果（含 AS_Effect Host）属性树/关键帧/表达式，用于写入后回读；AS_Effect Host 参数上百，用 propertyFilter/propertyLimit/maxNodes 收窄。两层分页：顶层 propertyOffset/propertyLimit；组用 childrenOffset/childrenHasMore 或 groupPath+groupOffset（取上一页 nextGroupOffset，groupHasMore=false 即末页）；叶子关键帧明细用 keyframeOffset/keyframeLimit（默认 0/100、单属性上限 200），keyframesHasMore=true 时用 keyframeOffset = keyframesOffset + keyframes 续页。节点带 path（0-based 索引点分串）；顶层 hasMore 表示还有匹配属性未返回，nextOffset 为下一条偏移（byteBudgetExhausted/nodeBudgetExhausted=true 时也用它续读）。该 target 不接受 compName（用 compositionId/compositionIndex）。\n\nfields 只返回所列块，[\"*\"]=全量；不传=默认（layer 详情默认不含 content 摘要，要 content 需 fields 含 content 或 [\"*\"]）；出现 markers/references/tree(timeline) 等价开启对应开关，不出现的块即使 include* 为 true 也不返回；includeTextAnimators/includeLayerStyles/includeShapeContents 为 false 时整块关闭（与 fields 取交集）；合法组清单见参数说明。未知 field 返回 status=error 并列出合法清单；未知 keyframeOffsets 键回显到 keyframeOffsetsIgnored。\n\n关键帧分页与续页一律按回执字段，不要按固定步长猜：timeline→timelineOffset；masks→maskOffset；effects→effectOffset；textAnimators→textAnimatorOffset；关键帧→keyframeOffset 或逐属性 keyframeOffsets[属性]=该属性 KeyframesOffset+本页实际条数（各属性条数可能不同，不能用一个标量套），每属性给 <属性>KeyframesTotal/Limit/Offset/HasMore/Truncated（0 条另给 Dropped）；形状叶子同窗口。同页多层共用 offset：未返回完的层带 multiLayerPagination=true，续读改用 layerIndices 或单层查询。本页某组 0 条但组内有内容时置 masksStarved/effectsStarved/textAnimatorsStarved=true 并给对应 hint，HasMore=false，不要按 nextMaskOffset/nextEffectOffset/nextTextAnimatorOffset 重试；selected 时结果级另给 starvedLayerIndexes。\n\n预算（单位 JSON.stringify 字符数，非 UTF-8 字节）：动态部分 24000（固定字段不计），关键帧/形状/载荷/事件各另有 12KB 分项；分项超出各置对应标记（payloadBytesTruncated/keyframesBudgetExhausted/shapeBytesTruncated/timelineBytesTruncated），兜底收缩只置 responseBytesTruncated。masksTruncated/effectsTruncated 表示本页非全集（offset>0 也置位）；时间线本页 0 条但组内有内容时置 timelineEventsStarved，改用单个 compositionId 续读。markers 单层上限 100、references 每次上限 200（同 comp 各层共用）；layer 标记被裁时另给 markersTotal（该层真实总数），references 被裁时另给 referencesTotal（裁前条数 ≤200）；是否还有更多看各自 Truncated。",
       "input_schema": {
         "type": "object",
         "properties": {
           "target": {
             "type": "string",
-            "enum": ["comp", "layer", "footage", "selected", "effect"],
-            "description": "查询目标（必须用 enum 精确值）：comp=合成详情（需 compositionIndex/Indices 或 compositionId/Ids）；layer=图层详情（需 compositionId+layerId 或 compositionIndex+layerIndex 等）；footage=素材详情（需 footageId/Ids 或 footageIndex/Indices）；selected=选中对象详情（需 scope）；effect=效果详情（需 compositionId+layerId 或 compositionIndex+layerIndex，+ effectName 或 effectIndex）"
+            "enum": ["comp", "layer", "footage", "selected", "effect", "batch"],
+            "description": "查询目标（必须用 enum 精确值）：comp=合成详情（需 compositionIndex/Indices 或 compositionId/Ids）；layer=图层详情（需 compositionId+layerId 或 compositionIndex+layerIndex 等）；footage=素材详情（需 footageId/Ids 或 footageIndex/Indices）；selected=选中对象详情（需 scope）；effect=效果详情（指定图层及 effectName 或 effectIndex）；batch=混合批量查询，仅传 queries"
+          },
+          "queries": {
+            "type": "array",
+            "minItems": 1,
+            "maxItems": 10,
+            "items": {
+              "type": "object",
+              "properties": { "target": { "type": "string", "enum": ["comp", "layer", "footage", "selected", "effect"] } },
+              "required": ["target"]
+            },
+            "description": "target=batch 时必填。每项使用单次查询的完整参数，不能嵌套。如 [{\"target\":\"layer\",\"compositionId\":10,\"layerId\":12,\"fields\":[\"base\"]},{\"target\":\"effect\",\"compositionId\":11,\"layerId\":24,\"effectIndex\":1}]。results 按原顺序返回，超出总量时从 retryFrom（从 0 起）缩小查询。"
           },
           "compositionIndex": {
             "type": "integer",
@@ -240,11 +336,11 @@
           },
           "includeTextAnimatorAnimation": {
             "type": "boolean",
-            "description": "layer/selected 用：文本动画器参数的关键帧是否展开，默认 false（只给 numKeys 与非空 expression，能看出「在动」但拿不到键值）。置 true 后动画器属性与范围选择器的直接子属性里每个有键的叶子带 keyframes 与 keyframesTotal/Offset/Limit/HasMore/Truncated（每属性一页：keyframeOffset 标量是默认起点，keyframeOffsets.textAnimator 是整块统一起点，逐参数起点用该参数的 matchName 作键、同时给两者时 matchName 优先；单属性上限同 keyframeLimit）；选择器子组（如 Advanced）不展开。只给 6000B 裁剪后保留的动画器补，字节计入 12KB 关键帧预算与 24000 总预算，被裁时按同口径标记；结果仍超线时兜底会整条丢动画器（值与 keyframes 一起丢），续读用 fields:['textAnimators'] 单层查并用 textAnimatorLimit/keyframeLimit 收窄。与 includeTextAnimators:false 同时用时不返回"
+            "description": "layer/selected 用：是否展开文本动画器及选择器叶子关键帧，默认 false（否则只给 numKeys/非空 expression）。开启后每个带键叶子返回 keyframes 和分页字段。keyframeOffset 为回退起点，keyframeOffsets.textAnimator 为整块起点，逐属性 matchName 优先，单属性上限为 keyframeLimit（最多 200）。选择器子组（如 Advanced）不展开。只给 6000B 裁剪后保留的动画器补键，且计入 12KB 关键帧/24000 总预算；仍超限时动画器可整体丢弃，单层用 fields:['textAnimators'] 并收窄限制重查。includeTextAnimators:false 时不返回。"
           },
           "includeLayerStyles": {
             "type": "boolean",
-            "description": "layer/selected 用：是否返回图层样式 layerStyles 与全局光 layerStyleLighting，默认 true。layerStyles 列出样式组内全部样式子组（混合选项不算样式），每条 {name, matchName, enabled, index, params?}：已启用的排在前面，未启用也返回但默认只给骨架并置 paramsUnread（参数要 includeDisabledLayerStyleParams:true）；index 是子组在图层样式组内的序号（1-based，混合选项占 1）。params 是参数树：子组（该样式的参数里存在子组时，如渐变类）带 kind:\"group\" 并递归 params（最多展开 2 层，第 3 层起只留骨架并带 depthCapped；整层节点上限 500，超限置 layerStylesNodeCapped），叶子给 {name, matchName, value}，有键时另给 numKeys，表达式非空时给 expression（超 800 字符截断并带 expressionTruncated/expressionLength）；叶子的关键帧要 includeLayerStyleAnimation:true。超出层内预算的条目退化为骨架（无 params、带 paramsTruncated；未启用且没展开参数的骨架只带 paramsUnread），不会整条消失——骨架不受 6000B 约束（整条预算通常已吃满），每层至多多出一条骨架。layerStylesTotal 是全部条数，layerStylesEnabledTotal 是其中已启用条数（两者都是任意裁剪前总数，与返回条数可能不等）；层内 6000B 预算从尾部裁（先丢未启用条目；关键帧在裁剪后只给保留条目补，不占这 6000B），截断看 layerStylesTruncated / layerStylesBytesTruncated"
+            "description": "layer/selected 用：是否返回图层样式 layerStyles 与全局光 layerStyleLighting，默认 true。列出全部样式子组（启用项在前），每项含 name/matchName/enabled/index；index 从 1 开始，混合选项占位。未启用项默认只返回骨架并置 paramsUnread，includeDisabledLayerStyleParams:true 可展开参数。params 为参数树，子组带 kind:\"group\"，最多递归 2 层，第三层起只给骨架并置 depthCapped；节点上限 500/层（layerStylesNodeCapped）。叶子含 value/numKeys/expression，关键帧需 includeLayerStyleAnimation:true。每层 6000B 预算从尾部裁（先丢未启用项），预算不足时参数退化为骨架并置 paramsTruncated；layerStylesTotal/layerStylesEnabledTotal 是裁剪前总数，截断看 layerStylesTruncated/layerStylesBytesTruncated。"
           },
           "includeDisabledLayerStyleParams": {
             "type": "boolean",
@@ -252,7 +348,7 @@
           },
           "includeLayerStyleAnimation": {
             "type": "boolean",
-            "description": "layer/selected 用：样式参数的关键帧是否展开，默认 false（只给 numKeys 与非空 expression，能看出「在动」但拿不到键值）。置 true 后每个有键的叶子带 keyframes 与 keyframesTotal/Offset/Limit/HasMore/Truncated（每属性一页：keyframeOffset 标量是默认起点，keyframeOffsets.layerStyle 是整块统一起点，逐参数起点用该参数的 matchName 作键、同时给两者时 matchName 优先；单属性上限同 keyframeLimit），只给 6000B 裁剪后保留的样式条目补，字节计入 12KB 关键帧预算与 24000 总预算，被裁时按同口径标记。结果仍超线时兜底会整条丢样式（params 一起丢，续读用 fields:['layerStyles'] 单层查）。与 includeLayerStyles:false 同时用时不返回"
+            "description": "layer/selected 用：是否展开样式参数关键帧，默认 false（否则只给 numKeys/非空 expression）。开启后有键叶子带 keyframes 和分页字段。keyframeOffset 为回退起点，keyframeOffsets.layerStyle 为整块起点，逐参数 matchName 优先，keyframeLimit 生效。只给 6000B 裁剪后保留的样式补键，且计入 12KB 关键帧/24000 总预算；仍超限时整条样式可丢弃，单层用 fields:['layerStyles'] 并收窄限制重查。includeLayerStyles:false 时不返回。"
           },
           "includeEffectAnimation": {
             "type": "boolean",
@@ -313,7 +409,7 @@
           },
           "keyframeOffset": {
             "type": "integer",
-            "description": "关键帧窗口偏移（0-based，按每个属性各自计；effect 与 layer/selected(scope=timeline) 用），默认 0。layer：每个关键帧属性各自一页（transform 六属性 / 蒙版四属性含 Mask Path / timeRemap / timeMap / Source Text / shapeContents 叶子），这是未点名属性的回退值，逐属性起点用 keyframeOffsets 对象。图层样式叶子属于该块内属性（要 includeLayerStyleAnimation:true 才有键），整块起点用 keyframeOffsets.layerStyle、逐参数用该参数 matchName；文本动画器参数同办（要 includeTextAnimatorAnimation:true 才有键），整块起点用 keyframeOffsets.textAnimator。"
+            "description": "关键帧起点（0-based，effect/layer/selected 用），默认 0。layer 未点名属性的回退值；逐属性起点用 keyframeOffsets。图层样式与文本动画器块起点分别用 keyframeOffsets.layerStyle / keyframeOffsets.textAnimator（需相应 include*Animation:true）。"
           },
           "keyframeOffsets": {
             "type": "object",
@@ -409,6 +505,11 @@
       "category": "utility",
       "extendScript": "result = executeExtendScript(__args);",
       "stub": false,
+      "modelDescription": "仅用 ES3 操作 AE 对象，属性和效果用 matchName。复杂修改分批执行，查询用 queryProject/queryDetails。return 的结构化结果或错误在 result，外层成功不保证操作达成；无返回值正常。禁弹窗 alert/confirm/prompt/Window，不用 $.writeln。框架默认包组；渲染相关代码或自建 beginUndoGroup/endUndoGroup 时不自动包组。partial=\"unknown\" 表示可能已部分执行，先核查；框架包组时可按 recovery 用 undoLastOperation 整组回滚。\n文件操作优先用内置工具。system.callSystem、Socket、File/Folder 分别需用户开启系统、网络、文件能力域，默认关闭。任何形式均禁用 BridgeTalk、$.global、$.evalFile、eval、Function、String.fromCharCode、app.scheduleTask、runScriptFromFile、.execute()、.changePath() 及沙箱内部引用（__ael*、__aeS*、_cs 等）。",
+      "modelParameterDescriptions": {
+        "action": "操作目的，中文一句话，最多30字",
+        "code": "ExtendScript 代码"
+      },
       "description": "执行自定义 ExtendScript 代码（仅限 AE 对象模型操作）。action 必填（一句话说明本次操作目的）。无 return 时 result 为 undefined（属正常）；查询请用 queryProject/queryDetails（效果参数回读用 queryDetails target=\"effect\"）。返回 {status:'success'|'error', result, message}，result 即代码 return 的值（对象保持对象）；失败回执可能另含 partial:\"unknown\"（抛错前脚本可能已部分执行）与 recovery（回滚提示：本次调用由框架包撤销组时可用 undoLastOperation 整体回滚）。撤销组可自行写 beginUndoGroup/endUndoGroup 精确控制撤销粒度；不写则框架自动兜底包裹。代码契约：复杂操作拆成多个简单步骤分批执行（如批量改属性+创建图层+加效果拆 3 次调用）；仅 ES3 语法（var/function/双引号拼接）；错误用 return 返回结构化信息；禁止 alert/confirm/prompt/Window 弹窗；诊断信息随 return 返回，不用 $.writeln；属性/效果名用 matchName；文件操作优先用内置工具（readFile/importFile/listFolderFiles）。system.callSystem（系统域）/Socket（网络域）/File/Folder（文件域）需用户开启对应能力域（默认关闭，未开启时 AST 门直接拦截）。铁律（任何情况不可违反）：BridgeTalk、$.global/$.evalFile、eval/Function/String.fromCharCode 动态构造、沙箱内部引用（__ael*/__aeS*/_cs 等）无能力域开关，任何形式（直接调用/拼接/中括号/$旁路）均被拦截。",
       "input_schema": {
         "type": "object",
@@ -524,7 +625,7 @@
       "readOnly": true,
       "category": "utility",
       "extendScript": "result = getPreviewFrame(__args);",
-      "description": "获取 After Effects 当前活动合成的预览帧截图。单时间点（timeInSeconds）返回一张 PNG；多时间点（timesInSeconds，2–6 个）逐帧抓取后合成一张带时间标签的联系表，用于检查动画连续性、出场层次、形变是否连贯。截图会自动注入上下文供视觉分析。核对局部细节（文字、UI、边缘）时传 region 或 zoom：注入的是裁切放大图，整帧仍在 fullFramePath（单帧）或 frames[].filePath（多帧）。回执带解析出的 compositionId 与 compName；compName 命中多个同名合成时返回 error 与 matchedCompositionIds，改用 compositionId 指定目标（不静默取首个）。timeInSeconds 越界钳制到 [0, duration]，此时回执带 timeClamped=true 与 requestedAt。抓帧分辨率跟随合成面板的分辨率档位（comp.resolutionFactor）：PNG 按该档位逐轴缩放（半/三分之一/四分之一即 1/N），回执带 resolutionFactor、compWidth/compHeight 与 resolutionNote。需要清晰细节时把该合成档位设成 [1,1]（有 executeExtendScript 时写 app.project.itemByID(<compositionId>).resolutionFactor = [1,1]；没有就请用户在合成面板把分辨率切到「完整」），再另起一次调用抓帧（同一次脚本内改档位不生效），抓完还原。",
+      "description": "获取 After Effects 当前活动合成的预览帧截图。单时间点（timeInSeconds）返回一张 PNG；多时间点（timesInSeconds，2–6 个）逐帧抓取后合成一张带时间标签的联系表，用于检查动画连续性、出场层次、形变是否连贯。截图会自动注入上下文供视觉分析。定位物体时可传 grid:true 叠加原合成像素坐标。核对局部细节（文字、UI、边缘）时传 region 或 zoom：注入的是裁切放大图，整帧仍在 fullFramePath（单帧）或 frames[].filePath（多帧）。回执带解析出的 compositionId 与 compName；compName 命中多个同名合成时返回 error 与 matchedCompositionIds，改用 compositionId 指定目标（不静默取首个）。timeInSeconds 越界钳制到 [0, duration]，此时回执带 timeClamped=true 与 requestedAt。抓帧分辨率跟随合成面板的分辨率档位（comp.resolutionFactor）：PNG 按该档位逐轴缩放（半/三分之一/四分之一即 1/N），回执带 resolutionFactor、compWidth/compHeight 与 resolutionNote。需要清晰细节时把该合成档位设成 [1,1]（有 executeExtendScript 时写 app.project.itemByID(<compositionId>).resolutionFactor = [1,1]；没有就请用户在合成面板把分辨率切到「完整」），再另起一次调用抓帧（同一次脚本内改档位不生效），抓完还原。",
       "input_schema": {
         "type": "object",
         "properties": {
@@ -543,7 +644,9 @@
               "height": { "type": "number", "description": "裁切区高度占比（0–1）" }
             }
           },
-          "zoom": { "type": "number", "minimum": 1, "maximum": 16, "description": "中心放大倍数（1–16）：1 等同整帧；2 = 取中心 1/2 宽、1/2 高；4 = 取中心 1/4 宽、1/4 高。与 region 二选一" }
+          "zoom": { "type": "number", "minimum": 1, "maximum": 16, "description": "中心放大倍数（1–16）：1 等同整帧；2 = 取中心 1/2 宽、1/2 高；4 = 取中心 1/4 宽、1/4 高。与 region 二选一" },
+          "grid": { "type": "boolean", "description": "在预览图上叠加像素网格和坐标数字，默认关闭。裁切、缩放和多帧联系表均以原合成左上角为原点。原帧保留在 fullFramePath 或 frames[].filePath" },
+          "gridSize": { "type": "integer", "minimum": 1, "description": "网格间距（原合成像素），默认 100。仅 grid:true 时有效，过密时按整倍数抽稀。" }
         },
         "required": []
       },

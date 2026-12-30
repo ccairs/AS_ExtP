@@ -81,7 +81,7 @@
             // 官方 Layer 无 numEffects；效果组经 Property API 取——
             // layer.property("ADBE Effect Parade").numProperties（同族 numProperties 在表中）。
             'numEffects': '效果数量用 layer.property("ADBE Effect Parade").numProperties；'
-                + '按名/序号取效果用 layer.effect(name) / layer.property(index)'
+                + '按名/序号取效果用 layer.effect(name) / layer.property("ADBE Effect Parade").property(index)'
                 + '（该成员不是官方 API，不要提议补表添加）'
         },
         'LayerCollection': {
@@ -123,6 +123,7 @@
         'app': 'ae-global',
         'CompItem': 'ae-class', 'TextLayer': 'ae-class', 'AVLayer': 'ae-class',
         'FootageItem': 'ae-class', 'FolderItem': 'ae-class',
+        'FileSource': 'ae-class', 'SolidSource': 'ae-class', 'PlaceholderSource': 'ae-class',
         // Layer 子类判型面（instanceof 右侧）：纯原型链比对，无执行无能力面。
         // AVItem / Item 刻意不收——官方明定二者在 ExtendScript 中不存在，
         // instanceof 会因标识符 undefined 而失败。
@@ -134,6 +135,7 @@
         // 缓急曲线，均无 IO 面）。ae-ctor：可 new（实例类型 = 同名 TYPES 条目），
         // 类对象面密封（作值成员全拒）
         'Shape': 'ae-ctor', 'MarkerValue': 'ae-ctor', 'KeyframeEase': 'ae-ctor',
+        'TextDocument': 'ae-ctor',
         // 导入选项构造器。官方三步
         // `app.project.importFile(new ImportOptions(new File(p)))` 在标识符层被整拒
         // （域全开也拒）——而 client/shared/aeApiReference.txt 有 ImportOptions 专章
@@ -142,7 +144,7 @@
         'ImportOptions': 'ae-ctor',
         // 参考线配置构造器（AE 26.5+）：纯数据对象，无 IO 面。
         'GuideOptions': 'ae-ctor',
-        'Error': 'builtin-ctor',
+        'Error': 'builtin-ctor', 'RegExp': 'builtin-ctor',
         // Date 构造器（builtin-ctor + TYPES.Date 同名条目——
         // new Date() 实例面与 Date.now/parse/UTC 静态面共用一表，纯计算无 IO）。
         // AE 23.5 实测：Date.now 存在且可用；toISOString 缺席（唯一）——见 TYPES.Date
@@ -153,6 +155,7 @@
         // 是假阴性（无安全价值的摩擦）
         'Object': 'builtin-object', 'Array': 'builtin-object',
         'Math': 'builtin-object', 'JSON': 'builtin-object', 'String': 'builtin-call',
+        'Number': 'builtin-fn', 'Boolean': 'builtin-fn',
         'parseInt': 'builtin-fn', 'parseFloat': 'builtin-fn',
         'isNaN': 'builtin-fn', 'isFinite': 'builtin-fn',
         // ES3 全局纯函数，零副作用：URI 编/解码四件——
@@ -373,6 +376,7 @@
     // builtin-fn 裸调用返回类型（数据驱动化——原 isNaN/isFinite
     // 内联特判并入表；新补 URI 编解码/AE 原生全局随表维护，缺省 'number'）
     tables.BUILTIN_FN_RETURNS = {
+        'Number': 'number', 'Boolean': 'boolean',
         'isNaN': 'boolean', 'isFinite': 'boolean', 'isValid': 'boolean',
         'timeToCurrentFormat': 'string',
         'getEnumAsString': 'string',
@@ -701,6 +705,7 @@
             'yRotation': { t: 'Property' },
             'zRotation': { t: 'Property' },
             'text': { t: 'TextProp' },
+            'sourceText': { t: 'Property' },
             'numProperties': { t: 'number' },
             'remove': { t: 'u', m: 'm' },
             'duplicate': { t: 'Layer', m: 'm' },
@@ -801,7 +806,7 @@
             'replaceSource': { t: 'u', m: 'm' },               // 工程内换源（无文件 IO）
             'setTrackMatte': { t: 'u', m: 'm' },
             'sourcePointToComp': { t: 'array<number>', m: 'm' },
-            'sourceRectAtTime': { t: 'user-object', m: 'm' },  // {top,left,width,height}
+            'sourceRectAtTime': { t: 'user-object{top:number,left:number,width:number,height:number}', m: 'm' },
             // LightLayer 面（CameraLayer 无自有脚本成员——参数走 Property API）：
             'lightType': { t: 'number', w: 1 },                // LightType 枚举
             'lightSource': { t: 'Layer', w: 1 },
@@ -875,7 +880,7 @@
             'isEffect': { t: 'boolean' },
             'isMask': { t: 'boolean' },
             'isModified': { t: 'boolean' },
-            'parentProperty': { t: 'Property' },
+            'parentProperty': { t: 'Property|Layer' },
             'propertyDepth': { t: 'number' },
             'propertyIndex': { t: 'number' },
             'propertyType': { t: 'number', w: 1 },
@@ -1475,6 +1480,7 @@
         },
         'RegExp': {
             'test': { t: 'boolean', m: 'm' },
+            'lastIndex': { t: 'number', w: 1 },
             'exec': { t: 'array<u>', m: 'm' },
             'source': { t: 'string' },
             'global': { t: 'boolean' },
@@ -2119,7 +2125,7 @@
         }
     };
 
-    // primitive 成员表（含方法返回类型；'self' = 同接收者类型）
+    // primitive 成员表：self 为接收者类型，element 为接收数组的元素类型。
     tables.PRIM = {
         'string': {
             'length': { t: 'number' },
@@ -2128,7 +2134,7 @@
             'lastIndexOf': { t: 'number', m: 'm' }, 'localeCompare': { t: 'number', m: 'm' },
             'match': { t: 'array<u>', m: 'm' }, 'replace': { t: 'string', m: 'm' },
             'search': { t: 'number', m: 'm' }, 'slice': { t: 'string', m: 'm' },
-            'split': { t: 'array<u>', m: 'm' }, 'substr': { t: 'string', m: 'm' },
+            'split': { t: 'array<string>', m: 'm' }, 'substr': { t: 'string', m: 'm' },
             'substring': { t: 'string', m: 'm' }, 'toLowerCase': { t: 'string', m: 'm' },
             'toUpperCase': { t: 'string', m: 'm' }, 'toString': { t: 'string', m: 'm' },
             'valueOf': { t: 'string', m: 'm' },
@@ -2145,10 +2151,10 @@
         },
         'array': {
             'length': { t: 'number' },
-            'push': { t: 'number', m: 'm' }, 'pop': { t: 'u', m: 'm' },
-            'shift': { t: 'u', m: 'm' }, 'unshift': { t: 'number', m: 'm' },
-            'join': { t: 'string', m: 'm' }, 'slice': { t: 'array<u>', m: 'm' },
-            'splice': { t: 'array<u>', m: 'm' }, 'concat': { t: 'array<u>', m: 'm' },
+            'push': { t: 'number', m: 'm' }, 'pop': { t: 'element', m: 'm' },
+            'shift': { t: 'element', m: 'm' }, 'unshift': { t: 'number', m: 'm' },
+            'join': { t: 'string', m: 'm' }, 'slice': { t: 'self', m: 'm' },
+            'splice': { t: 'self', m: 'm' }, 'concat': { t: 'array<u>', m: 'm' },
             'reverse': { t: 'self', m: 'm' }, 'sort': { t: 'self', m: 'm' },
             'some': { t: 'boolean', m: 'm' },
             // 迭代/查找族（回调参数注入元素类型见 validate

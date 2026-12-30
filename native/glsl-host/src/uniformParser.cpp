@@ -376,7 +376,13 @@ std::vector<Param> parseUniforms(const std::string& src, std::string* warnings) 
                 // 迭代/结算内置：与上列同款——漏过滤即变幽灵滑块，
                 // 用户拖它就会覆盖宿主每帧写入的真实趟号/步号/帧号
                 bare != "uIter" && bare != "uIterCount" &&
-                bare != "uStep" && bare != "uFrame" && bare != "uDt") {
+                bare != "uStep" && bare != "uFrame" && bare != "uDt" &&
+                // 蒙版内置：不在此剔除会被注册成用户槽位，盖掉宿主每帧写入的蒙版数据。
+                bare != "uMaskCount" && bare != "uMaskTruncated" &&
+                bare != "uMaskMode" && bare != "uMaskInverted" && bare != "uMaskOpacity" &&
+                bare != "uMaskFeather" && bare != "uMaskExpansion" && bare != "uMaskClosed" &&
+                bare != "uMaskVertexCount" && bare != "uMaskVertices" &&
+                bare != "uMaskInTangent" && bare != "uMaskOutTangent") {
                 if (arrayDim != 0 || multiDim) {
                     // 数组：float 按元素展开；vec 数组、多维数组与维度未知的数组
                     // 拒绝（记 warnings）。展开元素不适用 defaultMap/rangeMap
@@ -585,6 +591,8 @@ uint8_t parseSamplerChannels(const std::string& src, std::string* warnings) {
                     // 迭代趟内置：上一趟迭代的输出，宿主每趟绑定
                     // 到纹理单元 4。合法忽略——不进 mask（它不是图层 checkout，
                     // 由迭代循环自行绑定）。
+                } else if (bare == "iMask") {
+                    // 当前图层蒙版覆盖度（宿主按需绑定到纹理单元 9），不进图层 checkout。
                 } else if (bare == "iHistory0" || bare == "iHistory1" ||
                            bare == "iHistory2" || bare == "iHistory3") {
                     // 输入历史内置：宿主按偏移时刻检出输入
@@ -865,7 +873,13 @@ std::string stripBuiltinUniformDecls(const std::string& src) {
                // 裸名，数组维度在其后，故此处无需带 [8]）
                n == "uHasLights" || n == "uLightCount" || n == "uLightType" ||
                n == "uLightPos" || n == "uLightDir" || n == "uLightColor" ||
-               n == "uLightParams";
+               n == "uLightParams" ||
+               // 蒙版内置（含预声明的 iMask sampler）
+               n == "uMaskCount" || n == "uMaskTruncated" || n == "uMaskMode" ||
+               n == "uMaskInverted" || n == "uMaskOpacity" || n == "uMaskFeather" ||
+               n == "uMaskExpansion" || n == "uMaskClosed" || n == "uMaskVertexCount" ||
+               n == "uMaskVertices" || n == "uMaskInTangent" || n == "uMaskOutTangent" ||
+               n == "iMask";
     };
     auto skipSpace = [&](size_t& i) {
         while (i < src.size() && !inCmt[i] &&
@@ -1180,6 +1194,19 @@ int parseHistoryFrames(const std::string& src) {
     if (v < 0) v = 0;
     if (v > kMaxHistory) v = kMaxHistory;
     return v;
+}
+
+bool parseMaskSource(const std::string& src) {
+    static const std::regex maskSourceRe(R"(@maskSource\b)");
+    return std::regex_search(src, maskSourceRe);
+}
+
+bool maskDataNeeded(const std::string& src) {
+    return src.find("uMask") != std::string::npos || src.find("iMask") != std::string::npos;
+}
+
+bool maskCoverageNeeded(const std::string& src) {
+    return src.find("iMask") != std::string::npos;
 }
 
 // `// @solveRes N`：仿真网格长边。未声明 → 0（调用方取 kSolveResDefault）。

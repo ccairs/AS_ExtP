@@ -20,7 +20,7 @@
     'use strict';
 
     // 可选主题（core 之外的一切）。id 用短名，因为它会出现在模型可见的索引里。
-    var OPTIONAL = ['layers', 'camera', 'lights', 'iter', 'solve', 'history'];
+    var OPTIONAL = ['layers', 'camera', 'lights', 'iter', 'solve', 'history', 'mask'];
 
     // 可拉取的全部分节 = 可选主题 + 两个非可选（core 给"只想看规则"的场合，
     // js 给 JS 编排路径）。工具 schema 的 enum 与索引都从这里取——单一来源，
@@ -36,7 +36,8 @@
         ['灯光', 'lights'],
         ['迭代趟', 'iter'],
         ['结算器', 'solve'],
-        ['输入历史', 'history']
+        ['输入历史', 'history'],
+        ['蒙版数据', 'mask']
     ];
 
     // 标题锚点：`<!-- topic:x -->` 优先于中文标题规则，英文契约副本只需带同一锚点。
@@ -162,7 +163,8 @@
         ['lights', /uHasLights|uLightCount|uLightType|uLightPos|uLightDir|uLightColor|uLightParams/],
         ['iter', /@iterations|iterateImage|uIterCount|\biPrev\b|\buIter\b/],
         ['solve', /@solve(Hz|Res)?\b|\buStep\b|\buDt\b/],
-        ['history', /@history|iHistory/]
+        ['history', /@history|iHistory/],
+        ['mask', /@maskSource|iMask|uMaskCount|uMaskTruncated|uMaskMode|uMaskInverted|uMaskOpacity|uMaskFeather|uMaskExpansion|uMaskClosed|uMaskVertexCount|uMaskVertices|uMaskInTangent|uMaskOutTangent/]
     ];
 
     function detectTopics(source) {
@@ -208,7 +210,8 @@
             ['solve', '「结算器」@solve/@solveHz/@solveRes：状态跨帧持久（流体/粒子/波前）'],
             ['history', '「输入历史」@history 拖尾/残影/时间回馈'],
             ['camera', '「相机/3D 变换内置」跟随 AE 合成相机做 raymarch/视差'],
-            ['lights', '「灯光内置」跟随 AE 合成灯光做光照']
+            ['lights', '「灯光内置」跟随 AE 合成灯光做光照'],
+            ['mask', '「蒙版数据」读当前层蒙版几何（uMaskCount/uMaskVertices…）与覆盖度采样器 iMask；// @maskSource 跳过输入 alpha 收口并把输出范围扩到整层']
         ];
         var out = ['## 可选能力（详版按需取，未列出的能力本文档不含；「」内是节名）'];
         for (var r = 0; r < rows.length; r++) {

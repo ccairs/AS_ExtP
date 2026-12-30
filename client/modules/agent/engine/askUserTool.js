@@ -1,23 +1,9 @@
 (function (global) {
     'use strict';
-    // askUser：面板内 Agent 的阻塞式提问工具。
-
-    //
-    // 分层：
-    //   · 交互面 = view.appendAskUser 的**输入区问答面板**：问答期间整块
-    //     替换底部输入框，结算后面板收起、输入框恢复；提问不落消息流，消息流只留一行结果记录；
-    //   · 等待结束条件 = 用户回答 / 取消 / 超时（settings.askUserTimeoutMs）/ 当前轮停止 /
-    //     会话或模式切换；任一出口都必须结算面板，否则面板会永远停在问答态；
-    //   · 通道判据 _askSupported() 只判**本 runtime 的身份**，不读调用方 ctx——工具注册表
-    //     last-wins，handler 由执行者自己的绑定表解析（见 shared/toolRegistry.js 的
-    //     createRuntimeToolRegistry 头注），闭包里的 deps 就是执行者那一份。
-    //
-    // 生效范围：单 Agent 三档（Agent/Script/Shader）+ 团队导演 lane。
-    // 执行 lane / 团队主通道 / 子 Agent 看不到它（收窄判据见 team/lanes.js、
-    // engine/bootstrap.js 的 _mkSubagentToolFilter、controller._buildRoundTools 的黑名单），
-    // handler 里再判一次通道——两层都在，防「模型按名直调」与「装配顺序变了」两种漏法。
+    // 单 Agent 和团队导演共用提问浮窗。同步结果走工具回执，异步回答由发起方投递到原会话。
 
     var NAME = 'askUser';
+    var questionSeq = 0;
     // 与 controller.js 注册处、team/lanes.js 与 engine/bootstrap.js 的剔除名单同源
 
     var MAX_QUESTION_CHARS = 500;
@@ -29,14 +15,17 @@
 
     var SCOPE = { type: 'module', moduleIds: ['agent', 'script', 'shader', 'team'] };
 
-    var DESCRIPTION = '向用户提问并等待回答。当需求存在歧义、需要在多个方案中选择，或缺少只有用户能提供的信息时调用；能自行合理判断的不询问，不要替用户做选择。'
+    var DESCRIPTION = '向用户提问。当需求存在歧义、需要在多个方案中选择，或缺少只有用户能提供的信息时调用；能自行合理判断的不询问，不要替用户做选择。'
         + '参数：question=要问的问题（一句话，最多 500 字）；options=2–6 个候选项（可选，用户也可直接输入）；'
         + 'multi=是否多选（可选，true 时用户可勾选多个选项后提交；默认单选，点选项即回答）。'
+        + 'async=false（默认）同步等待，必须拿到回答才能继续时使用。还有独立工作时可传 async=true，立即返回 status=pending 和 questionId。'
+        + '异步时继续处理不依赖答案的部分，不要猜测答案、重复询问或轮询。用户回答会作为后续用户消息送达，当前任务结束后也会自动唤醒。'
+        + '同一时间仅允许一个待答问题。取消和超时不自动唤醒。'
         + '返回 JSON：status=answered 时 answer 是用户的回答（多选为拼接串，如「A、B」），'
         + 'answers 是全部回答项（勾选项在前、自由输入在后）；单选另带 optionIndex/optionText，多选另带 optionIndexes；'
         + 'status=timeout 表示用户在限定时间内没有回答；status=cancelled 表示用户取消或本轮停止、会话切换；'
         + 'status=unavailable 表示当前身份没有提问通道。非 answered 时不要原样重复提问。';
-    var SHORT_DESCRIPTION = '向用户提问并等待回答（歧义/方案选择/缺信息时用，可单选或多选）';
+    var SHORT_DESCRIPTION = '向用户提问，可同步等待或异步继续独立工作（async=true，回答后自动唤醒）';
 
     var INPUT_SCHEMA = {
         type: 'object',
@@ -54,6 +43,10 @@
                 type: 'boolean',
                 description: '是否多选（可选，默认 false）。true 时用户可勾选多个选项后点「回答」提交；'
                     + 'false/不传时点选项即回答。多选必须同时传 options'
+            },
+            async: {
+                type: 'boolean',
+                description: '默认 false，同步等待答案。true 时立即返回 pending，继续独立工作，用户回答后自动追加消息或唤醒。'
             }
         },
         required: ['question']
@@ -64,7 +57,7 @@
     }
 
     function _toolText(payload) {
-        var failed = !(payload && payload.status === 'answered');
+        var failed = !(payload && (payload.status === 'answered' || payload.status === 'pending'));
         return {
             success: !failed,
             isError: failed,
@@ -119,7 +112,10 @@
         if (multi && !options) {
             return { ok: false, message: 'multi=true 需要同时传 options（2–' + MAX_OPTIONS + ' 项）：多选从候选项里勾选。' };
         }
-        return { ok: true, question: question, options: options, multi: multi };
+        if (a.async !== undefined && typeof a.async !== 'boolean') {
+            return { ok: false, message: 'async 必须是布尔值，传 true 异步提问，传 false 或省略则同步等待。' };
+        }
+        return { ok: true, question: question, options: options, multi: multi, async: a.async === true };
     }
 
     function _timeoutOf(settings) {
@@ -172,6 +168,8 @@
         // 会话/停止轮询周期：只影响「切会话/切模式/停止」被发现的延迟（超时是独立定时器）。
         // 可注入是给单测缩短等待用的；生产不传即 500ms。
         var pollMs = (typeof d.pollIntervalMs === 'number' && d.pollIntervalMs > 0) ? d.pollIntervalMs : 500;
+        var cancelCurrent = null;
+        var recheckCurrent = null;
 
         // 通道判据（生效范围唯一的实现）：子 Agent 无用户；团队档只给导演。
         // 任一读法抛错都按「没有通道」收口（fail-closed，不弹任何东西）。
@@ -229,9 +227,19 @@
                         + '请自己做出合理假设并在结论里注明，或把待确认项写进结论。'
                 }));
             }
+            if (cancelCurrent) {
+                return Promise.resolve(_toolText({ status: 'unavailable', reason: 'question_pending',
+                    message: '已有待回答的问题。请继续处理独立工作，不要重复提问。' }));
+            }
+            var sid0 = _sessionIdOf(execCtx);
+            var cm0 = _activeCmOf(execCtx);
+            if (na.async && (!sid0 || typeof d.submitAnswer !== 'function')) {
+                return Promise.resolve(_toolText({ status: 'unavailable', message: '没有可接收异步回答的活动会话。' }));
+            }
+            var questionId = na.async ? 'ask-' + Date.now() + '-' + (++questionSeq) : '';
             var card = null;
             try {
-                card = view.appendAskUser({ question: na.question, options: na.options, multi: na.multi });
+                card = view.appendAskUser({ question: na.question, options: na.options, multi: na.multi, async: na.async });
             } catch (e) {
                 return Promise.resolve(_toolText({
                     status: 'unavailable',
@@ -250,45 +258,90 @@
             var settings = null;
             try { settings = getSettings(); } catch (_) { settings = null; }
             var timeoutMs = _timeoutOf(settings);
+            var mode0 = settings && settings.runtimeMode;
+            var team0 = isTeamMode();
+            var owner = d.getTurnOrigin ? d.getTurnOrigin() : 'system';
+            var goalId = owner === 'goal' && d.getActiveGoalId ? d.getActiveGoalId() : '';
+            var origin = owner === 'user' || goalId ? owner : 'system';
             var timeoutSeconds = (timeoutMs > 0) ? Math.round(timeoutMs / 1000) : 0;
-            var sid0 = _sessionIdOf(execCtx);
-            var cm0 = _activeCmOf(execCtx);
             var signal = null;
             try { signal = (execCtx && typeof execCtx.getAbortSignal === 'function') ? execCtx.getAbortSignal() : null; } catch (_) { signal = null; }
 
             // 团队任务板按既有「等待确认」显示这条 lane 卡在用户处（orchestrator 的判据
             // 是 state.pendingConfirm；提问与权限确认都是「等用户」，共用一个位）。
-            if (state) state.pendingConfirm = true;
+            if (state && !na.async) state.pendingConfirm = true;
 
             return new Promise(function (resolve) {
                 var settled = false;
                 var timer = null;
                 var poll = null;
+                var deferredAnswer = null;
+
+                function deliveryFailed() {
+                    if (typeof d.onDeliveryError === 'function') d.onDeliveryError();
+                }
+
+                function cancel(reason) {
+                    finish({ answered: false, reason: reason, payload: _cancelPayload(reason) });
+                }
+
+                function checkOwner() {
+                    if (_stopOf(execCtx) || (signal && signal.aborted)) return 'stop';
+                    // 读取目标会话时上下文管理器会临时改用目标 id。等提交或回滚后再核对。
+                    if (d.isSwitching && d.isSwitching()) return '';
+                    if (goalId && d.getActiveGoalId() !== goalId) return 'session_changed';
+                    try {
+                        if (isTeamMode() !== team0 || (mode0 && (getSettings() || {}).runtimeMode !== mode0)) return 'session_changed';
+                    } catch (_) { return 'session_changed'; }
+                    if (!supports() || (sid0 && _sessionIdOf(execCtx) !== sid0)
+                        || (cm0 && _activeCmOf(execCtx) !== cm0)) return 'session_changed';
+                    return '';
+                }
 
                 function finish(outcome) {
                     if (settled) return;
+                    if (na.async && outcome.answered) {
+                        var reason = checkOwner();
+                        if (reason) { cancel(reason); return; }
+                        // 提交期间若正在压缩或释放派发锁，保留这份答案，待原会话可接收时再投递。
+                        if (d.canSubmitAnswer && !d.canSubmitAnswer(owner)) {
+                            if (timer) { clearTimeout(timer); timer = null; }
+                            deferredAnswer = outcome;
+                            return;
+                        }
+                    }
                     settled = true;
+                    cancelCurrent = null;
+                    recheckCurrent = null;
+                    deferredAnswer = null;
                     if (timer) { clearTimeout(timer); timer = null; }
                     if (poll) { clearInterval(poll); poll = null; }
                     if (signal && typeof signal.removeEventListener === 'function') {
                         try { signal.removeEventListener('abort', onAbort); } catch (_) { /* 旧宿主无 removeEventListener 时忽略 */ }
                     }
-                    if (state) {
+                    if (state && !na.async) {
                         state.pendingConfirm = false;
                     }
                     try {
-                        // 无论哪条出口都先让面板结算：关面板、恢复输入区（面板自身点答/取消时
-                        // 它已 settled，invalidate 是空操作）。不关的话面板会永远停在问答态。
                         if (typeof card.invalidate === 'function') {
                             card.invalidate(outcome.answered ? 'settled' : outcome.reason);
                         }
                     } catch (_) { /* 面板清理失败不影响回执：工具结果必须回喂模型 */ }
+                    if (na.async && outcome.answered) {
+                        outcome.payload.questionId = questionId;
+                        try {
+                            Promise.resolve(d.submitAnswer(outcome.payload, sid0, origin)).then(function (res) {
+                                if (res === false || (res && res.ok === false)) deliveryFailed();
+                            }, deliveryFailed);
+                        } catch (_) { deliveryFailed(); }
+                    }
                     resolve(_toolText(outcome.payload));
                 }
 
                 function onAbort() {
-                    finish({ answered: false, reason: 'stop', payload: _cancelPayload('stop') });
+                    cancel('stop');
                 }
+                cancelCurrent = cancel;
 
                 // 用户点选项/「回答」→ 面板 decision 结算
                 card.decision.then(function (d) {
@@ -322,7 +375,7 @@
                 if (signal && typeof signal.addEventListener === 'function') {
                     try { signal.addEventListener('abort', onAbort); } catch (_) { /* 见 removeEventListener 注释 */ }
                 }
-                if (signal && signal.aborted === true) { onAbort(); return; }
+                if ((signal && signal.aborted === true) || _stopOf(execCtx)) { onAbort(); return; }
 
                 if (timeoutMs > 0) {
                     timer = setTimeout(function () {
@@ -332,19 +385,17 @@
 
                 // 停止 / 切会话 / 切模式：管线用 Promise.race 先返回 stopped 时不会再调这里，
                 // 故 handler 必须自己看见这些信号并结算面板（否则面板永远停在问答态）。
-                poll = setInterval(function () {
+                recheckCurrent = function () {
                     if (settled) return;
-                    if (_stopOf(execCtx)) { onAbort(); return; }
-                    var sid = _sessionIdOf(execCtx);
-                    if (sid0 && sid && sid !== sid0) {
-                        finish({ answered: false, reason: 'session_changed', payload: _cancelPayload('session_changed') });
-                        return;
-                    }
-                    var cm = _activeCmOf(execCtx);
-                    if (cm0 && cm && cm !== cm0) {
-                        finish({ answered: false, reason: 'session_changed', payload: _cancelPayload('session_changed') });
-                    }
-                }, pollMs);
+                    var reason = checkOwner();
+                    if (reason) cancel(reason);
+                    else if (deferredAnswer) finish(deferredAnswer);
+                };
+                poll = setInterval(recheckCurrent, pollMs);
+                if (na.async) {
+                    resolve(_toolText({ status: 'pending', questionId: questionId, question: na.question,
+                        message: '可以继续独立工作。用户回答后将自动送达，无需轮询。' }));
+                }
             });
         }
 
@@ -354,6 +405,8 @@
             shortDescription: SHORT_DESCRIPTION,
             input_schema: INPUT_SCHEMA,
             handler: handler,
+            cancelPending: function (reason) { if (cancelCurrent) cancelCurrent(reason || 'stop'); },
+            recheckPending: function () { if (recheckCurrent) recheckCurrent(); },
             scope: SCOPE,
             stub: false,
             category: 'utility',

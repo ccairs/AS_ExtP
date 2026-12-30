@@ -40,10 +40,82 @@
         for (var i = 0; i < names.length; i++) CORE_TOOL_NAMES[names[i]] = true;
     })();
 
+    // Optional compact description for LLM requests. The full description stays on the
+    // registry entry for the settings UI, while MCP projections can keep their own buildDescription.
+    function getLlmDescription(tool, moduleId) {
+        if (tool && typeof tool.modelDescription === 'string' && tool.modelDescription
+                && moduleId !== 'external-mcp') return tool.modelDescription;
+        if (tool && typeof tool.buildDescription === 'function') return tool.buildDescription(moduleId || '');
+        return tool ? tool.description : '';
+    }
+
+    function isDictionary(value) {
+        return value !== null && typeof value === 'object' && !Array.isArray(value);
+    }
+
+    function forEachParameterDescription(value, visit) {
+        if (!isDictionary(value)) return;
+        Object.keys(value).forEach(function (name) {
+            var text = value[name];
+            if (typeof text === 'string' && text.trim()) visit(name, text);
+        });
+    }
+
+    function normalizeParameterDescriptions(value) {
+        var descriptions = null;
+        forEachParameterDescription(value, function (name, text) {
+            if (!descriptions) descriptions = Object.create(null);
+            descriptions[name] = text;
+        });
+        return descriptions;
+    }
+
+    // 面板与外接共用模型参数说明；设置页和序列化读取原始 schema。
+    function getLlmInputSchema(tool) {
+        var schema = tool.input_schema;
+        var props = schema && schema.properties;
+        if (!tool.modelParameterDescriptions || !isDictionary(props)) return schema;
+        var projected = null;
+        forEachParameterDescription(tool.modelParameterDescriptions, function (name, text) {
+            if (!Object.prototype.hasOwnProperty.call(props, name)) return;
+            var param = props[name];
+            if (!isDictionary(param) || !Object.prototype.hasOwnProperty.call(param, 'description')) return;
+            if (!projected) projected = { ...props };
+            projected[name] = { ...param, description: text };
+        });
+        return projected ? { ...schema, properties: projected } : schema;
+    }
+
     function createToolRegistry() {
         // null-prototype 对象：'__proto__' 赋值变为普通自有属性，不再污染原型
         var tools = Object.create(null);
         var _disabledModules = Object.create(null);
+        var changeListeners = [];
+
+        // 工具表或对外可见性字段变化后通知订阅者（外部工具清单等派生视图）。
+        function notifyChange(type, toolName) {
+            if (!changeListeners.length) return;
+            var snapshot = changeListeners.slice();
+            for (var i = 0; i < snapshot.length; i++) {
+                try {
+                    snapshot[i]({ type: type, toolName: toolName });
+                } catch (e) {
+                    console.warn('[ToolRegistry] change listener failed: ' + (e && e.message ? e.message : e));
+                }
+            }
+        }
+
+        function onChange(fn) {
+            if (typeof fn !== 'function') return function () {};
+            changeListeners.push(fn);
+            var active = true;
+            return function () {
+                if (!active) return;
+                active = false;
+                var i = changeListeners.indexOf(fn);
+                if (i >= 0) changeListeners.splice(i, 1);
+            };
+        }
 
         function validateToolId(name) {
             if (typeof name !== 'string' || name.length === 0 || name.length > 128) return false;
@@ -66,6 +138,8 @@
             var entry = {
                 name: toolDef.name,
                 description: toolDef.description,
+                modelDescription: typeof toolDef.modelDescription === 'string' ? toolDef.modelDescription : '',
+                modelParameterDescriptions: normalizeParameterDescriptions(toolDef.modelParameterDescriptions),
                 shortDescription: typeof toolDef.shortDescription === 'string' ? toolDef.shortDescription : '',
                 input_schema: toolDef.input_schema || { type: 'object', properties: {} },
                 handler: toolDef.handler,
@@ -93,6 +167,7 @@
                 _disabledModules[toolDef.name] = Object.create(null);
             }
 
+            notifyChange('register', toolDef.name);
             return { ok: true, entry: entry };
         }
 
@@ -100,6 +175,7 @@
             if (!tools[toolName]) return { ok: false, error: 'NOT_FOUND' };
             delete tools[toolName];
             delete _disabledModules[toolName];
+            notifyChange('unregister', toolName);
             return { ok: true };
         }
 
@@ -138,10 +214,8 @@
                     type: 'function',
                     function: {
                         name: tool.name,
-                        description: (typeof tool.buildDescription === 'function')
-                            ? tool.buildDescription(moduleId || '')
-                            : tool.description,
-                        parameters: tool.input_schema
+                        description: getLlmDescription(tool, moduleId || ''),
+                        parameters: getLlmInputSchema(tool)
                     },
                     _source: tool.source || ''
                 };
@@ -170,10 +244,8 @@
                     type: 'function',
                     function: {
                         name: tool.name,
-                        description: (typeof tool.buildDescription === 'function')
-                            ? tool.buildDescription(moduleLabel || '')
-                            : tool.description,
-                        parameters: tool.input_schema
+                        description: getLlmDescription(tool, moduleLabel || ''),
+                        parameters: getLlmInputSchema(tool)
                     },
                     _source: tool.source || ''
                 });
@@ -306,10 +378,8 @@
                 type: 'function',
                 function: {
                     name: tool.name,
-                    description: (typeof tool.buildDescription === 'function')
-                        ? tool.buildDescription(ids[0] || '')
-                        : tool.description,
-                    parameters: tool.input_schema
+                    description: getLlmDescription(tool, ids[0] || ''),
+                    parameters: getLlmInputSchema(tool)
                 },
                 _source: tool.source || ''
             };
@@ -371,10 +441,8 @@
                 type: 'function',
                 function: {
                     name: tool.name,
-                    description: (typeof tool.buildDescription === 'function')
-                        ? tool.buildDescription(moduleLabel || '')
-                        : tool.description,
-                    parameters: tool.input_schema
+                    description: getLlmDescription(tool, moduleLabel || ''),
+                    parameters: getLlmInputSchema(tool)
                 },
                 _source: tool.source || ''
             };
@@ -391,10 +459,8 @@
                 type: 'function',
                 function: {
                     name: tool.name,
-                    description: (typeof tool.buildDescription === 'function')
-                        ? tool.buildDescription(moduleId || '')
-                        : tool.description,
-                    parameters: tool.input_schema
+                    description: getLlmDescription(tool, moduleId || ''),
+                    parameters: getLlmInputSchema(tool)
                 },
                 _source: tool.source || ''
             };
@@ -409,11 +475,13 @@
             if (!_disabledModules[toolName]) {
                 _disabledModules[toolName] = Object.create(null);
             }
+            var wasDisabled = !!_disabledModules[toolName][moduleId];
             if (enabled) {
                 delete _disabledModules[toolName][moduleId];
             } else {
                 _disabledModules[toolName][moduleId] = true;
             }
+            if (wasDisabled !== !enabled) notifyChange('module-enabled', toolName);
             return { ok: true };
         }
 
@@ -436,7 +504,9 @@
 
         function setToolEnabled(toolName, enabled) {
             if (!tools[toolName]) return { ok: false, error: 'NOT_FOUND' };
+            var wasEnabled = !!tools[toolName].enabled;
             tools[toolName].enabled = !!enabled;
+            if (wasEnabled !== !!enabled) notifyChange('tool-enabled', toolName);
             return { ok: true };
         }
 
@@ -444,7 +514,11 @@
             if (!tools[toolName]) return { ok: false, error: 'NOT_FOUND' };
             var tool = tools[toolName];
             if (updates.description !== undefined) tool.description = updates.description;
+            if (updates.modelDescription !== undefined) tool.modelDescription = String(updates.modelDescription || '');
             if (updates.input_schema !== undefined) tool.input_schema = updates.input_schema;
+            if (updates.input_schema !== undefined || updates.modelParameterDescriptions !== undefined) {
+                tool.modelParameterDescriptions = normalizeParameterDescriptions(updates.modelParameterDescriptions);
+            }
             if (updates.handler !== undefined) {
                 // 与 register 同标准：handler 必须是函数，防把 handler 更新成 null 后执行时静默失效
                 if (typeof updates.handler !== 'function') return { ok: false, error: 'MISSING_HANDLER' };
@@ -455,6 +529,7 @@
             if (updates.readOnly !== undefined) tool.readOnly = updates.readOnly === true;
             if (updates.scope !== undefined) tool.scope = parseScope(updates.scope);
             tool.updatedAt = Date.now();
+            notifyChange('update', toolName);
             return { ok: true, entry: tool };
         }
 
@@ -596,7 +671,7 @@
             var keys = Object.keys(tools);
             for (var i = 0; i < keys.length; i++) {
                 var tool = tools[keys[i]];
-                data.tools[keys[i]] = {
+                var serializedTool = {
                     name: tool.name,
                     description: tool.description,
                     input_schema: tool.input_schema,
@@ -611,6 +686,9 @@
                     installedAt: tool.installedAt,
                     updatedAt: tool.updatedAt
                 };
+                if (tool.modelDescription) serializedTool.modelDescription = tool.modelDescription;
+                if (tool.modelParameterDescriptions) serializedTool.modelParameterDescriptions = tool.modelParameterDescriptions;
+                data.tools[keys[i]] = serializedTool;
             }
             return data;
         }
@@ -622,7 +700,11 @@
                 var key = keys[i];
                 if (tools[key]) {
                     tools[key].description = data.tools[key].description;
+                    if (data.tools[key].modelDescription !== undefined) {
+                        tools[key].modelDescription = String(data.tools[key].modelDescription || '');
+                    }
                     tools[key].input_schema = data.tools[key].input_schema;
+                    tools[key].modelParameterDescriptions = normalizeParameterDescriptions(data.tools[key].modelParameterDescriptions);
                     tools[key].source = data.tools[key].source;
                     tools[key].scope = data.tools[key].scope;
                     tools[key].serverId = data.tools[key].serverId;
@@ -653,12 +735,14 @@
                 }
                 _disabledModules = rebuilt;
             }
+            notifyChange('deserialize', '');
             return true;
         }
 
         function clear() {
             tools = Object.create(null);
             _disabledModules = Object.create(null);
+            notifyChange('clear', '');
         }
 
         function getToolNamesForModule(moduleId) {
@@ -682,6 +766,7 @@
             get: get,
             getAll: getAll,
             getEnabledForModule: getEnabledForModule,
+            getLlmInputSchema: getLlmInputSchema,
             getLlmToolDefinitions: getLlmToolDefinitions,
             getLlmToolStubs: getLlmToolStubs,
             getLlmToolDefsFor: getLlmToolDefsFor,
@@ -719,28 +804,29 @@
             serialize: serialize,
             deserialize: deserialize,
             clear: clear,
+            onChange: onChange,
             JSON_RPC_ERRORS: JSON_RPC_ERRORS
         };
     }
 
-    // ── 每 runtime 的 handler 绑定视图 ──────────────────────────────
-    // 背景：工具注册表只有**一份**，而每条 runtime（单 Agent /
-    // 团队三条 lane / 每个子 Agent）装配 controller 时都会把同名工具**再注册一遍**。全局表是
-    // last-wins：handler 只留最后注册那条 runtime 的，而它闭包捕获的是**那条 runtime**的可变/
-    // 身份状态（stopRequested、cm/store、plan、lane、toolResultStore…）⇒ 别的 runtime 调同一
-    // 工具时，拿到的是「别人那条 runtime 的」停止态/会话域/计划/分槽。
-    // 单点补丁（把这类状态逐个经 execCtx 往下传）能治已发现的症状，但正确性依赖「每个工具作者
-    // 都记得从 execCtx 取」，加一个新工具或新捕获状态就可能复发——这正是「打补丁」与「根治」
-    // 的分界。
-    // 本函数给出结构性解法：**定义仍进全局表**（LLM 工具清单 / tool_search / 外接投影 / UI 开关
-    // 全部不变），但**handler 按 runtime 各记一份**。执行时由执行侧（toolExecutionPipeline →
-    // toolExecutor）带上本 runtime 的 handler 表：
-    //   · 执行者自己注册过的工具 → 用它自己的 handler（闭包里的状态天然是本 runtime 的）；
-    //   · 执行者没注册过（一次性注册的全局工具 / 动态注册的 AE、MCP 工具 / 外接通道）→ 回落全局表。
-    // ⇒ 「handler 问错 runtime」不再依赖作者自觉，结构上不可达；新增工具自动受益。
-    // 入参：base = 全局注册表；handlers = 本 runtime 的 {toolName: handler} 容器（由调用方持有，
-    // 经 pipeline 随调用下发）。返回对象以 base 为原型：get/hasTool/全部查询能力原样透传，
-    // 只覆盖 register（登记到全局 + 记进本 runtime 的绑定表）。handlers 用非枚举属性挂载。
+    // 工具定义在全局注册表中共享，执行函数按运行时分别绑定。
+    // 单 Agent、团队成员和子 Agent 各自注册同名工具。
+    // 执行函数闭包持有停止状态、会话、计划及工具结果等上下文。
+    // 只按全局工具名取函数可能读到其他运行时的状态。
+
+
+
+
+
+    // 调用时由 toolExecutionPipeline 向 toolExecutor 传递当前运行时的 handlers。
+    // 当前运行时已经注册的工具使用本地绑定。
+    // 一次性注册的全局工具、动态工具和外接调用可回退到全局表。
+
+
+
+    // 返回对象继承 base 的查询接口，只覆盖 register。
+    // register 同时更新全局定义和本地绑定，handlers 属性不可枚举。
+
     function createRuntimeToolRegistry(base, handlers) {
         var map = handlers || Object.create(null);
         if (!base || typeof base.register !== 'function') {

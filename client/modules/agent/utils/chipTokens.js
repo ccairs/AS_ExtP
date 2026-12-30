@@ -13,13 +13,8 @@
 //   fileKind/fileLabel 与本模块的 resolveFileTokens 同源），真名在 hover 浮层与气泡 title。
 //   文件载荷仍是文件名（「名即身份」，见 buildFileToken）——显示层改造不动身份/解析链。
 //
-// 图层 token 的载荷**自描述**（compositionId / layerId 都在 token 文本里）：跨会话粘贴来的
-// token 也解析得出 id，不依赖任何内存登记。引用按稳定键 id 定位（索引与名字会变），解析不出 id
-// 的引用等于失效——所以自描述是硬要求，不是省事。**载荷里不放图层名**：名只用于显示，而 token
-// 文本宽决定 chip 框宽（overlay 必须与 textarea 逐字对齐，见 main.js 的 overlay 注释），名一进
-// 载荷，框宽就随用户起名在 100~330px 之间乱跳；名改由 main.js 的会话内缓存供 hover 显示。
-// 项目项 token 同理（载荷只有类型字母 + Item.id，名不进载荷）；类型字母是必需的——它决定
-// LLM 该用 compositionId（合成）还是 footageId（素材）去定位，去掉就得先猜类型再回查。
+// 图层与项目项 token 自带稳定 ID 和对象类型，名字只用于浮层。输入框用等宽占位和零宽载荷，
+// 剪贴板与消息记录使用明文载荷，两种形态都可跨会话独立解析。
 //
 // token 文本形态（与代码 chip 同款定界）：
 //   外部两侧各 2 普通空格 = 框外间隙（换行机会留在这里，chip 整体换行）；
@@ -58,6 +53,11 @@
     var ITEM_ENTRY = '[cf]\\d+';
     var ITEM_PAYLOAD = '@:(' + ITEM_ENTRY + '(?:,' + ITEM_ENTRY + ')*)';
     var ITEM_INNER = LAYER_PAD + ITEM_PAYLOAD + LAYER_PAD;
+    // @: 后只跟变体选择符时为输入框引用。它与明文项目项首字符 c/f、文件名均不冲突。
+    var REF_SYMBOLS = '0123456789:,;cf';
+    var COMPACT_REF = LAYER_PAD + '@:([\\uFE00-\\uFE0E]+)' + LAYER_PAD;
+    var COMPACT_RE = new RegExp('\\u200b' + COMPACT_REF + '\\u200b', 'g');
+    var REF_PAYLOAD_RE = new RegExp('^(?:' + LAYER_PAYLOAD + '|' + ITEM_PAYLOAD + ')$');
     // 文件引用 chip 载荷：@<文件名>——**名即身份**（不进 id/序号，理由见下）。
     // 排在两条图层分支之后：图层载荷以「数字:数字」开头，文件形态是「@ + 任意非空名」，两者都能匹配时
     // 必须让图层先拿走——否则图层 token `@1:2` 会被读成「名字叫 1:2 的文件」，
@@ -73,7 +73,7 @@
     // 分支顺序是语义的一部分（三处消费方共用本常量）：代码 → 图层(新) → 图层(旧) → 项目项 → 文件。
     // 项目项支必须在文件支之前：文件支的「@ + 任意名」能把 `@:c123` 整条吃成"名字叫 :c123 的文件"。
     // 图层支在项目项支之前无虞（图层载荷以数字开头，项目项载荷以冒号开头，两者不互相匹配）。
-    var TOKEN_INNER = '(?:' + CODE_INNER + '|' + LAYER_INNER + '|' + LAYER_LEGACY + '|' + ITEM_INNER + '|' + FILE_INNER + ')';
+    var TOKEN_INNER = '(?:' + CODE_INNER + '|' + LAYER_INNER + '|' + LAYER_LEGACY + '|' + ITEM_INNER + '|' + COMPACT_REF + '|' + FILE_INNER + ')';
     // 内边距字符与其最小个数；两侧各 2 个是不带任何补宽时的底色
     var PAD_CHAR = '\u00A0';
     var PAD_MIN = 2;
@@ -228,16 +228,71 @@
         return _tokenTextFor(layerLabel(entries.length), layerPayload(entries), measure, minPad);
     }
 
-    // 贪心切段 + 逐段建 token（图层/项目项共用；entries 已归一/去重）。
-    // opts.maxWidth（px，输入框一行的可用宽）给定时按它切段，返回**多条** token：
-    // 单条 token 宽过一行时 textarea 会从 token 中间断行，而 overlay 的 chip 是 inline-block
-    // 不会断——两者行数不一致，chip 框就盖到别的文本上（实测 10 条@300px：textarea 5 行 /
-    // overlay 4 行）。切段后每条都装得下一行（单条引用就超宽时无从再切，照原样建一条）。
+    // 两种引用共用同一宽度。按较长的本地化名称为图标与四位数量留出空间。
+    function compactPad(opts) {
+        var pad = 11;
+        if (opts && typeof opts.measure === 'function') {
+            var unit = opts.measure(PAD_CHAR);
+            var labelWidth = Math.max(opts.measure(AEI18n.t('图层')), opts.measure(AEI18n.t('对象')));
+            var width = Math.max(94, labelWidth + 68);
+            if (opts.maxWidth > 0) width = Math.min(width, opts.maxWidth - 4 * unit);
+            if (unit > 0) pad = Math.max(PAD_MIN, Math.round((width - opts.measure('@:')) / (2 * unit)));
+        }
+        return PAD_CHAR.repeat(pad);
+    }
+
+    function compactRef(payload, pad) {
+        var encoded = payload.slice(1).replace(/./g, function (ch) {
+            return String.fromCharCode(0xFE00 + REF_SYMBOLS.indexOf(ch));
+        });
+        return '\u200b' + pad + '@:' + encoded + pad + '\u200b';
+    }
+
+    // 粘贴与队列回填只转换标准明文引用，保留旧版带名图层、文件、代码和正文。
+    function compactRefTokens(text, opts) {
+        if (!text || text.indexOf('\u200b') < 0) return text;
+        var pad;
+        return text.replace(makeScanRe(), function (token) {
+            var payload = token.slice(1, -1).trim();
+            if (!REF_PAYLOAD_RE.test(payload)) return token;
+            if (!pad) pad = compactPad(opts);
+            return compactRef(payload, pad);
+        });
+    }
+
+    // 排版只需要占位，不计入零宽 ID。普通文字中的 Unicode 变体选择符保持原样。
+    function refLayoutText(text) {
+        if (!text || text.indexOf('@:') < 0) return text;
+        return text.replace(COMPACT_RE, function (token, encoded) {
+            return token.replace(encoded, '');
+        });
+    }
+
+    function expandRefTokens(text) {
+        if (!text || text.indexOf('@:') < 0) return text;
+        return text.replace(COMPACT_RE, function (token, encoded) {
+            var payload = '@' + encoded.replace(/./g, function (ch) {
+                return REF_SYMBOLS.charAt(ch.charCodeAt(0) - 0xFE00);
+            });
+            if (!REF_PAYLOAD_RE.test(payload)) return token;
+            var pad = PAD_CHAR.repeat(PAD_MIN);
+            return '\u200b' + pad + payload + pad + '\u200b';
+        });
+    }
+
+    // 紧凑输入模式每批仅建一条 token。明文模式允许按指定行宽分段。
     function _packTokens(entries, optsSafe, payloadFn, labelFn) {
         var measure = optsSafe.measure;
         var maxWidth = Number(optsSafe.maxWidth) > 0 ? Number(optsSafe.maxWidth) : 0;
         var tokens = [];
         if (!entries.length) return { tokens: tokens, count: 0 };
+        if (optsSafe.compact) {
+            var payload = payloadFn(entries);
+            if (!REF_PAYLOAD_RE.test(payload)) return { tokens: tokens, count: 0 };
+            var token = '  ' + compactRef(payload, compactPad(optsSafe)) + '  ';
+            tokens.push({ token: token, count: entries.length, payload: payload, entries: entries });
+            return { tokens: tokens, count: entries.length };
+        }
         function textFor(list) {
             return _tokenTextFor(labelFn(list.length), payloadFn(list), measure, optsSafe.innerPad);
         }
@@ -320,7 +375,7 @@
         // trim：原子编辑/删除按"含框外间隙"的范围形态匹配，解析须容忍两侧 2 个普通空格
         //（U+200B 不在 JS 的 \s 集合内，trim 不会动到定界符；U+00A0 在 \s 内，但它在定界符内侧，
         // 且是内边距——载荷由捕获组给出，不受 trim 影响）
-        var m = LAYER_ONLY_RE.exec(String(token).trim());
+        var m = LAYER_ONLY_RE.exec(expandRefTokens(String(token).trim()));
         if (!m) return null;
         if (m[1] !== undefined) {          // 新形态：@compId:layerId[,layerId…][;compId:…]
             var groups = String(m[1]).split(';');
@@ -349,7 +404,7 @@
     // 类型字母由载荷自带（见 ITEM_ENTRY 注释）——解析侧不猜类型。
     function parseItemToken(token) {
         if (!token) return null;
-        var m = ITEM_ONLY_RE.exec(String(token).trim());
+        var m = ITEM_ONLY_RE.exec(expandRefTokens(String(token).trim()));
         if (!m) return null;
         var parts = String(m[1]).split(',');
         var items = [];
@@ -485,6 +540,9 @@
     global.AEAgentApp.chipTokens = {
         makeScanRe: makeScanRe,
         makeRangeRe: makeRangeRe,
+        compactRefTokens: compactRefTokens,
+        refLayoutText: refLayoutText,
+        expandRefTokens: expandRefTokens,
         buildLayerTokens: buildLayerTokens,
         buildItemTokens: buildItemTokens,
         parseLayerToken: parseLayerToken,

@@ -6,6 +6,7 @@
 #include "errorLog.h"
 #include "glslLoader.h"
 #include "uniformParser.h"
+#include "maskSourceOutput.h"
 #include <string>
 #include <cstring>
 #include <cstdio>
@@ -153,8 +154,8 @@ PF_Err smartPreRender(PF_InData* in_data, PF_OutData* out_data,
 
     // 检出输入层 0（SMART_RENDER 中用 checkout_layer_pixels 获取像素）。
     // 请求范围 = AE 原始请求，不放大：AE 只交付它愿意交付的那块——真机实测即使请求整幅
-    // 画面，局部渲染（查看器 ROI / 分块）下也只给画面的一块。渲染侧恒按「画面口径」渲染
-    // 并按窗口取放（见 frameWindow.h），故这里如实转述检出结果，不冒充能产出更多像素。
+    // 画面，局部渲染（查看器 ROI / 分块）或带蒙版时只给画面的一块。渲染侧恒按「画面口径」
+    // 渲染并按窗口取放（见 frameWindow.h）；@maskSource 的输出另由下方 result_rect 扩到整层。
     const PF_LRect askedRect = pre->input->output_request.rect;
     const A_long frameW = in_data ? in_data->width : 0;
     const A_long frameH = in_data ? in_data->height : 0;
@@ -180,6 +181,12 @@ PF_Err smartPreRender(PF_InData* in_data, PF_OutData* out_data,
     // 帧数取本实例选中 shader 的 @history N：未声明则不请求，不产生邻帧依赖。
     // checkout id 与 SMART_RENDER 的取回一一对应（host::kHistoryCheckoutIdBase）。
     const int historyCount = preRenderHistoryFrames(in_data);
+    // @maskSource 由 shader 自己决定 alpha；输入的检出范围只是 alpha 外接框，不能把它
+    // 当作输出范围。下面的 result_rect 据此单独扩到整层。
+    int preResolvedIdx = -1;
+    const host::ShaderSnapshot preSnap =
+        checkoutInstanceShaderSnapshot(in_data, /*forRender=*/false, &preResolvedIdx);
+    const bool maskSourceFullLayer = glsl::parseMaskSource(preSnap.source);
     for (int hi = 0; hi < historyCount; ++hi) {
         const A_long histTime = in_data->current_time -
                                 static_cast<A_long>(hi + 1) * in_data->time_step;
@@ -197,15 +204,34 @@ PF_Err smartPreRender(PF_InData* in_data, PF_OutData* out_data,
         srLog("smart-pre-hist", hi * 100 + ((herr == PF_Err_NONE) ? 1 : 0));
     }
 
-    // 输出范围 = 检出实际交付的范围（像素效果不改变画面尺寸，故它就是能产出的区域），
-    // 与 SDK 示例同款：只报检出结果，不声明比请求更多的像素（超出请求的声明需要
-    // PF_RenderOutputFlag_RETURNS_EXTRA_PIXELS，而 AE 不会因请求放大而多给输入）。
+    // 普通 shader 的输出范围 = 检出实际交付的范围。@maskSource 在 1:1 采样且 AE 请求
+    // 覆盖整层的帧上把 result_rect 并上整层画面，并用 RETURNS_EXTRA_PIXELS 声明返回了
+    // 请求外像素；此时输入仍是 AE 交付的 alpha 外接框，窗口外在渲染侧按透明黑采样
+    //（见 renderer.cpp 的清屏上传）。局部 ROI/分块与非 1:1 采样不扩：它们的输入只有
+    // 画面一块或坐标尺度不同，不能把整层结果当作完整输入计算。
     // max_result_rect = 「AE 要它算全部时可能的最大范围」：像素效果恒为整幅画面，与本次
-    // 请求大小无关（SDK 明文要求该字段不随请求变化），再并上可用区域保证覆盖 result_rect
-    //——否则 AE 报「返回了无效的 max_result_rect」并弹出模态错误。
+    // 请求大小无关（SDK 明文要求该字段不随请求变化），再并上可用区域保证覆盖 result_rect。
     const PF_LRect& reqRect = pre->input->output_request.rect;
     const PF_LRect& gotRect = result.result_rect;
-    pre->output->result_rect = gotRect;
+    PF_LRect resultRect = gotRect;
+    host::LayerOutputRect fullRect;
+    const bool oneToOne = in_data &&
+        in_data->downsample_x.num == in_data->downsample_x.den &&
+        in_data->downsample_y.num == in_data->downsample_y.den;
+    const bool gotNonEmpty = gotRect.right > gotRect.left && gotRect.bottom > gotRect.top;
+    const host::LayerOutputRect requestedRect{
+        static_cast<int>(askedRect.left), static_cast<int>(askedRect.top),
+        static_cast<int>(askedRect.right), static_cast<int>(askedRect.bottom)};
+    const bool expandOutput = host::maskSourceFullLayerRect(
+        maskSourceFullLayer, oneToOne, gotNonEmpty,
+        static_cast<int>(frameW), static_cast<int>(frameH), requestedRect, &fullRect);
+    if (expandOutput) {
+        resultRect.left = (std::min)(resultRect.left, static_cast<A_long>(fullRect.left));
+        resultRect.top = (std::min)(resultRect.top, static_cast<A_long>(fullRect.top));
+        resultRect.right = (std::max)(resultRect.right, static_cast<A_long>(fullRect.right));
+        resultRect.bottom = (std::max)(resultRect.bottom, static_cast<A_long>(fullRect.bottom));
+    }
+    pre->output->result_rect = resultRect;
     PF_LRect outMax = result.max_result_rect;
     if (frameW > 0 && frameH > 0) {
         outMax.left   = (std::min)(outMax.left, (A_long)0);
@@ -213,18 +239,18 @@ PF_Err smartPreRender(PF_InData* in_data, PF_OutData* out_data,
         outMax.right  = (std::max)(outMax.right, frameW);
         outMax.bottom = (std::max)(outMax.bottom, frameH);
     }
-    outMax.left   = (std::min)(outMax.left, gotRect.left);
-    outMax.top    = (std::min)(outMax.top, gotRect.top);
-    outMax.right  = (std::max)(outMax.right, gotRect.right);
-    outMax.bottom = (std::max)(outMax.bottom, gotRect.bottom);
+    outMax.left   = (std::min)(outMax.left, resultRect.left);
+    outMax.top    = (std::min)(outMax.top, resultRect.top);
+    outMax.right  = (std::max)(outMax.right, resultRect.right);
+    outMax.bottom = (std::max)(outMax.bottom, resultRect.bottom);
     pre->output->max_result_rect = outMax;
-    pre->output->flags = 0;   // 不声明「返回额外像素」：result_rect 不超出检出交付范围
+    pre->output->flags = expandOutput ? PF_RenderOutputFlag_RETURNS_EXTRA_PIXELS : 0;
     // 载荷字段先无条件置空：分配失败时不能留下 AE 侧可能复用的旧指针
     pre->output->pre_render_data = nullptr;
     pre->output->delete_pre_render_data_func = nullptr;
     // 输入是否整块不透明：渲染侧用它决定「GL 侧收口能不能省掉」（主趟乘 iChannel0.a，
-    // 不透明时乘 1 恒等 → 生成类 shader 不必上传整帧）。solid 只保证 result_rect 内全
-    // alpha，而渲染侧恒按整幅画面着色，故仅在检出既覆盖请求又覆盖整幅画面时采信。
+    // 不透明时乘 1 恒等 → 生成类 shader 不必上传整帧）。solid 只保证检出范围 gotRect 内
+    // 全 alpha，而渲染侧恒按整幅画面着色，故仅在检出既覆盖请求又覆盖整幅画面时采信。
     // SmartFX 两个回调之间只有 pre_render_data 这条官方信道；分配失败按「不确定」
     //（nullptr）处理，渲染侧保守收口。
     const bool coversRequest = gotRect.left <= reqRect.left && gotRect.top <= reqRect.top &&
@@ -240,10 +266,11 @@ PF_Err smartPreRender(PF_InData* in_data, PF_OutData* out_data,
         pre->output->delete_pre_render_data_func = &deletePreRenderInfo;
     }
     {
-        char d[360];
+        char d[420];
         std::snprintf(d, sizeof(d),
                       "req=[%ld,%ld,%ld,%ld] got=[%ld,%ld,%ld,%ld] "
-                      "max=[%ld,%ld,%ld,%ld] out=[%ld,%ld,%ld,%ld] layer=%ldx%ld solid=%d",
+                      "max=[%ld,%ld,%ld,%ld] out=[%ld,%ld,%ld,%ld] layer=%ldx%ld solid=%d "
+                      "expand=%d flags=%d",
                       (long)askedRect.left, (long)askedRect.top,
                       (long)askedRect.right, (long)askedRect.bottom,
                       (long)gotRect.left, (long)gotRect.top,
@@ -252,7 +279,9 @@ PF_Err smartPreRender(PF_InData* in_data, PF_OutData* out_data,
                       (long)outMax.right, (long)outMax.bottom,
                       (long)pre->output->result_rect.left, (long)pre->output->result_rect.top,
                       (long)pre->output->result_rect.right, (long)pre->output->result_rect.bottom,
-                      (long)frameW, (long)frameH, result.solid ? 1 : 0);
+                      (long)frameW, (long)frameH, result.solid ? 1 : 0,
+                      expandOutput ? 1 : 0,
+                      expandOutput ? (int)PF_RenderOutputFlag_RETURNS_EXTRA_PIXELS : 0);
         srLogRectLine("smart-pre-rects", d);
     }
     srLog("smart-pre-solid", info ? (info->inputSolid ? 1 : 0)
@@ -438,6 +467,13 @@ PF_Err smartRender(PF_InData* in_data, PF_OutData* out_data,
     LightUniforms lights;
     if (lightEnabled) lights = queryLightUniforms(in_data);
     srLog("light-enabled", lightEnabled ? 1 : 0);
+    // 蒙版数据（可选）：只在源码引用 uMask*/iMask 时查询；未声明 iMask 不生成覆盖度世界。
+    MaskUniforms masks;
+    const bool maskNeeded = glsl::maskDataNeeded(effectSourceCopy);
+    if (maskNeeded) {
+        masks = queryMaskUniforms(in_data, glsl::maskCoverageNeeded(effectSourceCopy));
+    }
+    srLog("mask-needed", maskNeeded ? 1 : 0);
     // 「重算代数」（手动重算的缓存失效载体）：本回调里 params 数组不可靠（与上面
     // 相机/灯光开关同款约束），必须 PF_CHECKOUT_PARAM 检出后传入。
     double solveGen = 0.0;
@@ -469,7 +505,8 @@ PF_Err smartRender(PF_InData* in_data, PF_OutData* out_data,
                       mapCheckout.mapLayers(), camEnabled ? &cam : nullptr,
                       lightEnabled ? &lights : nullptr,
                       historyCount > 0 ? histLayers : nullptr, historyCount,
-                      solveGen, instanceId, inputSolid);
+                      solveGen, instanceId, inputSolid,
+                      maskNeeded ? &masks : nullptr);
     srLog("smart-render-frame", (long)err);
     // 诊断：首 3 槽检出值（uSpeed / uScale / uColor.r，×10000 取整）
     if (userValues.size() >= 9) {

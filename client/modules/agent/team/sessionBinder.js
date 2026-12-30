@@ -83,10 +83,10 @@
     //          currentSid 却随进程清空 ⇒ 认领是重载后的**首选**出口；认领不可用（首启/三条分叉/
     //          复核不通过）时由 bootstrap 恢复链链尾的 _ensureTeamSessionBound 兜底建立/绑回
 
-    //          adoptSession 自带 updateLastActive 外，本文件在每条 lane 切成功后
-    //          adoptSession 自带 updateLastActive 外，本文件在每条 lane 切成功后
-    //          **再兜底调一次** store.updateLastActive(sid)（幂等）——契约守卫放在 binder 层，
-    //          不依赖各 lane 的实现细节。
+    //   · 三个通道切换成功后，三份索引的 lastActiveId 必须相同。除各通道的
+    //          adoptSession 调用外，绑定器还会在每个通道切换成功后
+    //          调用幂等的 store.updateLastActive(sid)，统一同步索引。
+
     //   · 删除  **统一判定**：直接调各 lane 的 store.deleteSession，绕开 controller.deleteSession
     //          里的 per-store last_one 判据（实测 controller.js:2849-2851，位于 deleteSession:2837）——
     //          那对「三条 lane 同时删」是错的判据（整队删空仍是合法态），不绕开则「三条各只剩
@@ -760,12 +760,38 @@
             }
         }
 
-        function deleteTeamSession(sid) {
+        // 全部成员都到达同一步才核对文件，任一调用提前结束时解除其余成员的等待。
+        function _deleteCheck(count) {
+            var checks = [], finish;
+            var result = new Promise(function (resolve) { finish = resolve; });
+            function cancel() { finish(false); }
+            function wait(guard, ready) {
+                checks.push({ guard: guard, ready: ready });
+                if (checks.length === count) {
+                    Promise.all(checks.map(function (entry) { return entry.guard.matches(); })).then(function (matches) {
+                        finish(matches.every(function (v) { return v === true; }) &&
+                            checks.every(function (entry) { return entry.ready(); }));
+                    }).catch(cancel);
+                }
+                return result;
+            }
+            return { wait: wait, cancel: cancel };
+        }
+
+        function deleteTeamSession(sid, guards) {
             if (!_validSid(sid)) return { ok: false, reason: 'bad_sid', sid: sid };
             var built = _storePlan();
             if (built.error) return built.error;
             var items = built.plan;
+            if (guards && (typeof guards.get !== 'function' || items.some(function (item) { return !guards.get(item.store); }))) {
+                return { ok: false, reason: 'no_store', sid: sid };
+            }
             var missing = _missingSessions(items, sid);
+            var participants = guards ? items.filter(function (it) { return !missing.includes(it.id); }) : items;
+            if (!participants.length) return { ok: false, reason: 'unknown_session', sid: sid, missing: missing };
+            if (guards && new Set(participants.map(function (it) { return it.store; })).size !== participants.length) {
+                return { ok: false, reason: 'no_store', sid: sid };
+            }
             var moved = '';
             // 「删的是不是三条 lane 正在用的那条」**按状态判**，不按自己的记忆判：
             // currentSid 是内存态，可能为 null 而三条 lane 确实停在这条会话上（重载后三条
@@ -785,34 +811,33 @@
                 }
                 moved = nextSid;
             }
-            var calls = [];
-            for (var i = 0; i < items.length; i++) {
-                calls.push(_callStore(items[i], 'deleteSession', [sid], 'delete_failed'));
-            }
-            // 工作区目录（可选注入；未注入 = 不删，workspace 只读，见文件头）
-            var ws = null;
-            if (typeof o.removeWorkspace === 'function') {
+            var group = guards && {
+                beforeIndex: _deleteCheck(participants.length),
+                beforeFiles: _deleteCheck(participants.length)
+            };
+            function release() { group.beforeIndex.cancel(); group.beforeFiles.cancel(); }
+            var calls = participants.map(function (item) {
+                var call = _callStore(item, 'deleteSession', [sid, guards && guards.get(item.store), group], 'delete_failed');
+                if (group) call.then(release, release);
+                return call;
+            });
+
+            async function removeWorkspace() {
                 try {
-                    var w = o.removeWorkspace(sid);
-                    if (w && typeof w.then === 'function') {
-                        ws = w.then(function () { return { ok: true }; },
-                            function (e) { return { ok: false, error: _errText(e) }; });
-                    } else if (w === false) {
-                        ws = Promise.resolve({ ok: false });
-                    }
+                    return { ok: await o.removeWorkspace(sid) !== false };
                 } catch (e) {
-                    warn('[SessionBinder] 工作区目录删除下发失败（会话文件仍照常删）: ' + _errText(e));
+                    warn('[SessionBinder] 工作区目录删除失败: ' + _errText(e));
+                    return { ok: false, error: _errText(e) };
                 }
             }
-            // 删掉的是三条 lane 正在用的那条 ⇒ 绑定已在上面的整队切换里落到 moved 上（依据：
-            // 三条 lane 必须始终停在一条**存在**的会话上，这正是本函数先切后删的理由）。
+
+            var hasWorkspace = typeof o.removeWorkspace === 'function';
+            var ws = !guards && hasWorkspace ? removeWorkspace() : null;
             if (!moved && onIt) currentSid = null;
-            var done = _settle(calls, 'delete', sid).then(function (res) {
-                if (!ws) return res;
-                return ws.then(function (wr) {
-                    res.workspace = wr;
-                    return res;
-                });
+            var done = _settle(calls, 'delete', sid).then(async function (res) {
+                if (guards && hasWorkspace && res.ok) ws = removeWorkspace();
+                if (ws) res.workspace = await ws;
+                return res;
             });
             var out = { ok: true, sid: sid, lanes: _idsOf(items), missing: missing, done: done };
             if (moved) out.switchedTo = moved;

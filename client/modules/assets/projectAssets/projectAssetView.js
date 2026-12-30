@@ -4,7 +4,12 @@
     var ITEMS_WARN = 750;   // 项目面板元素数超此值，reduceProject 会卡，弹警告
     var IMPORT_WARN_COUNT = 100;   // 批量导入文件数超此值，先弹确认提示
     var NOTICE_THRESHOLD = 8;    // 工程素材批量操作超此数量才显示进度条（少量静默处理）
-    var SOURCE_EMOJI = { whole: '📦', comp: '🎬', layer: '🎚️', bundle: '📦' };
+    function projectIcon(sourceType) {
+        if (sourceType === 'whole' || sourceType === 'bundle') return 'bundle';
+        if (sourceType === 'comp') return 'composition';
+        if (sourceType === 'layer') return 'layer';
+        return 'project';
+    }
     // 索引字段 sourceName 的固定源文：落盘值与界面语言无关（t() 只在显示侧查询；
     // 旧数据可能是任何语言的同值文本，读侧不比较、不迁移）。
     var SOURCE_NAME_PROJECT = '工程';
@@ -119,8 +124,23 @@
         // toolbar：保存 + 收集选项 + 刷新
         var tb = document.createElement('div');
         tb.className = 'assets-toolbar';
-        var btnExport = _mkBtn(AEI18n.t('保存'), 'primary');
+        var btnExport = _mkBtn(AEI18n.t('保存'), 'primary', 'save');
         tb.appendChild(btnExport);
+        function addToggleLabel(label, input, icon, text) {
+            input.setAttribute('aria-label', text);
+            label.title = text + '\n' + label.title;
+            if (global.AEAssetsShared.assetIcon) {
+                label.classList.add('assets-tool-toggle');
+                var mark = document.createElement('span');
+                mark.className = 'assets-toggle-icon';
+                mark.innerHTML = global.AEAssetsShared.assetIcon(icon, 15);
+                label.appendChild(mark);
+            }
+            var caption = document.createElement('span');
+            caption.className = 'assets-toggle-label';
+            caption.textContent = text;
+            label.appendChild(caption);
+        }
         var collectLabel = document.createElement('label');
         collectLabel.className = 'toggle-wrap';
         collectLabel.title = AEI18n.t('勾选：复制素材到目标目录并重定向引用（自包含）；不勾选：只保存 .aep，素材指向原路径');
@@ -133,7 +153,7 @@
         collectSlider.setAttribute('aria-hidden', 'true');
         collectLabel.appendChild(collectCheckbox);
         collectLabel.appendChild(collectSlider);
-        collectLabel.appendChild(document.createTextNode(AEI18n.t('收集素材')));
+        addToggleLabel(collectLabel, collectCheckbox, 'collect', AEI18n.t('收集素材'));
         tb.appendChild(collectLabel);
         var collectPsdLabel = document.createElement('label');
         collectPsdLabel.className = 'toggle-wrap';
@@ -147,34 +167,31 @@
         collectPsdSlider.setAttribute('aria-hidden', 'true');
         collectPsdLabel.appendChild(collectPsdCheckbox);
         collectPsdLabel.appendChild(collectPsdSlider);
-        collectPsdLabel.appendChild(document.createTextNode(AEI18n.t('收集PSD')));
+        addToggleLabel(collectPsdLabel, collectPsdCheckbox, 'layer', AEI18n.t('收集PSD'));
         // "收集PSD"仅当"收集素材"开启时才显示；关闭时隐藏
         collectPsdLabel.style.display = collectCheckbox.checked ? '' : 'none';
         collectCheckbox.addEventListener('change', function () {
             collectPsdLabel.style.display = collectCheckbox.checked ? '' : 'none';
         });
         tb.appendChild(collectPsdLabel);
-        var btnRefresh = _mkBtn('↻', 'secondary');
+        var btnRefresh = _mkBtn('↻', 'secondary', 'refresh',
+            AEI18n.t('刷新（重新扫描磁盘）'));
         btnRefresh.style.marginLeft = 'auto';
-        btnRefresh.title = AEI18n.t('刷新（重新扫描磁盘）');
         tb.appendChild(btnRefresh);
-        var btnCleanMissing = _mkBtn(AEI18n.t('清理索引'), 'secondary');
-        btnCleanMissing.title = AEI18n.t('清理丢失索引（.aep 文件不存在但索引仍在的条目）');
+        var btnCleanMissing = _mkBtn(AEI18n.t('清理索引'), 'secondary', 'clean',
+            AEI18n.t('清理丢失索引（.aep 文件不存在但索引仍在的条目）'));
         btnCleanMissing.addEventListener('click', function () {
             _cleanMissing();
         });
-        var btnArchive = _mkBtn(AEI18n.t('归档区'), 'secondary');
-        btnArchive.title = AEI18n.t('查看归档区（7 天后自动清理，可恢复/立即清理）');
+        var btnArchive = _mkBtn(AEI18n.t('归档区'), 'secondary', 'archive',
+            AEI18n.t('查看归档区（7 天后自动清理，可恢复/立即清理）'));
         btnArchive.addEventListener('click', function () { _openArchivePanel(); });
         tb.appendChild(btnArchive);
         tb.appendChild(btnCleanMissing);
-        var btnGarbage = _mkBtn(AEI18n.t('检测垃圾'), 'secondary');
-        btnGarbage.title = AEI18n.t('扫描并清理残留文件/目录');
+        var btnGarbage = _mkBtn(AEI18n.t('检测垃圾'), 'secondary', 'trash',
+            AEI18n.t('扫描并清理残留文件/目录'));
         btnGarbage.addEventListener('click', async function () {
-            // _busy 守卫（对齐 _reload/_cleanMissing 惯例）——导出/批量导入进行中点击
-            // 检测垃圾，store.load 的标准化清理链（_cleanupEmptyDirs 仅跳过索引内 targetFolder）
-            // 会 rmdir 导出已 mkdir 但 .aep 未写完、addMeta 未执行的半成品目录（后续 listGarbage
-            // 亦会将其判为垃圾移走）；反向同理，故检测期间亦持 _busy 互斥导入/导出等长任务
+            // 工程导入、导出与整理共用目录，检测期间保持互斥。
             if (_busy) { if (global.AEToast) AEToast.warn(AEI18n.t('正在执行操作，请等待')); return; }
             if (_garbageCheckBusy) return;
             _garbageCheckBusy = true;  // 提前设锁，覆盖整个 load+check 流程
@@ -186,7 +203,10 @@
                     stdStats = await store.load();
                     if (_destroyed) return;
                     _refresh();
-                } catch (_) {}
+                } catch (e) {
+                    if (!_destroyed && global.AEToast) AEToast.error(AEI18n.t('扫描垃圾失败: ') + (e && e.message ? e.message : e));
+                    return;
+                }
                 if (_destroyed) return;
                 if (stdStats && global.AEToast) {
                     var parts = [];
@@ -208,9 +228,9 @@
                 { label: AEI18n.t('合成'), action: 'comp' },
                 { label: AEI18n.t('图层'), action: 'layer' }
             ], function (act) {
-                if (act === 'whole') _exportWhole();
-                else if (act === 'comp') _exportCompOrLayer(false);
-                else if (act === 'layer') _exportCompOrLayer(true);
+                if (act === 'whole') global.AEAssetsShared.trackAssetTransfer(_exportWhole());
+                else if (act === 'comp') global.AEAssetsShared.trackAssetTransfer(_exportCompOrLayer(false));
+                else if (act === 'layer') global.AEAssetsShared.trackAssetTransfer(_exportCompOrLayer(true));
             });
         });
         btnRefresh.addEventListener('click', _reload);
@@ -246,7 +266,7 @@
             var dt = e.dataTransfer;
             if (dt && dt.types && (dt.types.indexOf('application/x-ae-assets') !== -1 || dt.types.indexOf('application/x-ae-folder-move') !== -1)) return;
             if (!dt || !dt.files || !dt.files.length) return;
-            _importAepFiles(dt.files);
+            global.AEAssetsShared.trackAssetTransfer(_importAepFiles(dt.files));
         };
         dz.addEventListener('dragover', _dzHandlers.dragover);
         dz.addEventListener('dragleave', _dzHandlers.dragleave);
@@ -298,7 +318,7 @@
             container: dz,
             onSelect: function (id) { _onSelect(id); },
             itemLabel: function (it) { return it.name + '.aep'; },
-            itemIcon: function (it) { return SOURCE_EMOJI[it.sourceType] || '📄'; },
+            itemIcon: function (it) { return projectIcon(it.sourceType); },
             // 网格模式缩略图：条目有预览帧才出图，否则返回 null → 网格回落 itemIcon
             itemThumb: function (it) {
                 var u = global.AEAssetsShared.previewUrlFor(dataDir, 'project-assets', it._raw || it);
@@ -367,7 +387,8 @@
             if (id) _saveNotes(id);
         });
         // 事件委托：详情面板操作按钮
-        function _handleDetailAction(act, id) {
+        function _handleDetailAction(act, id, button) {
+            if (act === 'copySourcePath') return global.AEAssetsShared.assetTools.copyPath(button);
             if (act === 'importAE') _importToAE(id).catch(function (e) { if (global.AEToast) AEToast.error(AEI18n.t('导入AE失败: ') + (e.message || e)); });
             else if (act === 'delete') _delete(id);
             else if (act === 'regenPreview') _regenPreview(id);
@@ -396,10 +417,13 @@
             });
         }
 
-        function _mkBtn(text, type) {
+        function _mkBtn(text, type, icon, hint) {
+            var tools = global.AEAssetsShared.assetTools;
+            if (tools) return tools.button(text, type, icon, hint);
             var b = document.createElement('button');
             b.className = 'btn btn-slice ' + (type || 'secondary');
             b.textContent = text;
+            b.title = hint || text;
             return b;
         }
 
@@ -426,7 +450,7 @@
                 }
                 if (r && r.status === 'error') {
                     var err = new Error(_hostMsg(r.message) || AEI18n.t('AE 错误'));
-                    err.detail = r;   // 保留 tempPath 等，供 catch 走 AEFS 清理临时文件
+                    err.detail = r;
                     throw err;
                 }
                 return r;
@@ -466,19 +490,20 @@
 
         // ── 同名检测：目标目录已存在且含 .aep → 弹确认框 ──
         async function _checkOverwrite(targetFolder, name) {
-            var exists = await global.AEFS.exists(targetFolder);
-            if (exists !== true) return true;  // 不存在，直接放行
-            // 检查目录内是否有 .aep（避免空目录误报）
             try {
-                var files = await global.AEFS.listFiles(targetFolder);
-                var hasAep = files.some(function (f) { return /\.aep$/i.test(f); });
-                if (!hasAep) {
-                    // 目录存在但无 .aep（可能是空虚拟文件夹对应目录）→ 不弹窗，但也不阻止
-                    // 让 mkdir 静默成功，后续 export 正常写入
-                    return true;
+                var state = await global.AEFS.existsResult(targetFolder);
+                if (state && !state.ok && state.error && state.error.code === 'NOT_FOUND') return true;
+                if (state && state.ok && state.data === true) {
+                    var files = await global.AEFS.listFilesResult(targetFolder);
+                    var dirs = await global.AEFS.listDirsResult(targetFolder);
+                    if (files && files.ok && Array.isArray(files.data) && dirs && dirs.ok && Array.isArray(dirs.data)) {
+                        if (!files.data.length && !dirs.data.length) return true;
+                        return global.showConfirm(AEI18n.t('覆盖确认'), AEI18n.t('素材「') + name + AEI18n.t('」已存在，是否覆盖？'), 'confirm');
+                    }
                 }
             } catch (_) {}
-            return global.showConfirm(AEI18n.t('覆盖确认'), AEI18n.t('素材「') + name + AEI18n.t('」已存在，是否覆盖？'), 'confirm');
+            if (global.AEToast) AEToast.warn(AEI18n.t('文件状态未确认或已变化，请重新扫描'));
+            return false;
         }
 
         // ── file.path 不可用时的 fallback：FileReader → writeBlob ──
@@ -502,8 +527,9 @@
             var candidate = _buildPath(dataDir, 'assets', 'project-assets', baseName);
             var idx = 0;
             while (idx < 1000) {
-                var exists = await global.AEFS.exists(candidate);
-                if (!exists) return candidate;
+                var state = await global.AEFS.existsResult(candidate);
+                if (state && !state.ok && state.error && state.error.code === 'NOT_FOUND') return candidate;
+                if (!state || !state.ok || state.data !== true) return null;
                 idx++;
                 candidate = _buildPath(dataDir, 'assets', 'project-assets', baseName + '_' + idx);
             }
@@ -581,7 +607,7 @@
                         if (cancelled) break;
                         var file = aepFiles[fi];
                         var bname = global.AEAssetsShared.assetBaseName(file.name);
-                        var nameBad = global.AEAssetsShared.invalidNameSeg(bname);
+                        var nameBad = global.AEAssetsShared.invalidProjectName(bname);
                         if (nameBad) { failCount++; if (global.AEToast) AEToast.warn(nameBad + ': ' + file.name); continue; }
                         var targetFolder = await _ensureUniqueTargetDir(bname);
                         if (!targetFolder) { failCount++; continue; }
@@ -709,7 +735,7 @@
                     if (cancelled) break;
                     var p = projects[pi];
                     var bname2 = global.AEAssetsShared.assetBaseName(p.name);
-                    var nameBad2 = global.AEAssetsShared.invalidNameSeg(bname2);
+                    var nameBad2 = global.AEAssetsShared.invalidProjectName(bname2);
                     if (nameBad2) { failCount2++; continue; }
                     var targetDir2 = await _ensureUniqueTargetDir(bname2);
                     if (!targetDir2) { failCount2++; continue; }
@@ -795,6 +821,110 @@
             }
         }
 
+        function _exportTempName(whole) {
+            return (whole ? '_export_whole_' : '_export_') + Date.now() + '_' + Math.random().toString(36).slice(2) + '.aep';
+        }
+
+        function _matchesExportCopy(original, name, result) {
+            return !!original && !!result && result.tempSaved === true &&
+                typeof result.originalPath === 'string' && _normFsPath(result.originalPath) === _normFsPath(original) &&
+                typeof result.tempPath === 'string' && _normFsPath(result.tempPath) === _normFsPath(_buildPath(dataDir, 'temp', name));
+        }
+
+        function _verifyExportReceipt(result, folder, name, original, tempName) {
+            var output = _buildPath(folder, name + '.aep');
+            if (!result || (result.status !== 'success' && result.status !== 'partial') ||
+                typeof result.targetFolder !== 'string' || _normFsPath(result.targetFolder) !== _normFsPath(folder) ||
+                typeof result.aepPath !== 'string' || _normFsPath(result.aepPath) !== _normFsPath(output) ||
+                _normFsPath(output) === _normFsPath(original) ||
+                (tempName && !_matchesExportCopy(original, tempName, result)) ||
+                (result.unredirected && !Array.isArray(result.unredirected)) ||
+                (result.copyFailed && !Array.isArray(result.copyFailed)) ||
+                (result.status === 'partial' && !(result.copyFailed && result.copyFailed.length) &&
+                    !(result.unredirected && result.unredirected.length))) {
+                throw new Error(AEI18n.t('无法确认导出结果'));
+            }
+            return output;
+        }
+
+        async function _reportExportError(err, original, name, timeout) {
+            var detail = err && err.detail;
+            var message = err && err.message ? err.message : String(err);
+            if (name && detail && detail.status === 'error' && _matchesExportCopy(original, name, detail)) {
+                try { await _restoreExport(original, name, detail, timeout); }
+                catch (restoreErr) { message += '\n' + restoreErr.message; }
+            } else if (name && !(detail && detail.status === 'error' && detail.tempSaved === false)) {
+                message += '\n' + AEI18n.t('AE 可能仍在导出。请在操作结束后核对当前工程。原工程：') + original;
+            }
+            if (global.AEToast) AEToast.error(message, { autoHideMs: 15000 });
+        }
+
+        async function _restoreExport(original, name, result, timeout) {
+            var temp = _buildPath(dataDir, 'temp', name);
+            if (!_matchesExportCopy(original, name, result)) {
+                throw new Error(AEI18n.t('回切失败！请手动打开: ') + original);
+            }
+            var expected = result.status === 'success' || result.status === 'partial' ? result.aepPath : temp;
+            try {
+                var receipt = await _call('restoreProject({originalPath:"' + _escPath(original) +
+                    '",expectedExportPath:"' + _escPath(expected) + '"})', timeout);
+                if (!receipt || receipt.status !== 'success' || _normFsPath(receipt.originalPath) !== _normFsPath(original)) {
+                    throw new Error(AEI18n.t('回切失败'));
+                }
+                return receipt;
+            } catch (err) {
+                var detail = err.detail || {};
+                var message = err.message || String(err);
+                if (detail.currentPath) message += '\n' + AEI18n.t('当前打开的工程：') + detail.currentPath;
+                else message += '\n' + AEI18n.t('导出副本：') + expected;
+                if (detail.dirty) message += '\n' + AEI18n.t('当前工程有未保存的修改，请先另存。');
+                throw new Error(message + '\n' + AEI18n.t('回切失败！请手动打开: ') + original);
+            }
+        }
+
+        function _warnExportMedia(r) {
+            if (!global.AEToast || !r) return;
+            var warnings = [], sep = AEI18n.punct('、', ', ');
+            if (r.copyFailed && r.copyFailed.length) {
+                warnings.push(AEI18n.t('工程已保存，以下素材未能完整复制：') + r.copyFailed.join(sep));
+            }
+            if (r.unredirected && r.unredirected.length) {
+                warnings.push(AEI18n.t('以下素材仍引用原路径，移交前请手动重链：') + r.unredirected.join(sep));
+            }
+            if (warnings.length) AEToast.warn(warnings.join('\n'), { autoHideMs: 12000 });
+        }
+
+        // 清理资格只在本次导出内有效。回切失败、切根、换件及未保存工程的 Save-As 副本一律保留。
+        async function _captureExportCopy(io, name, result, original) {
+            function active() {
+                return !_destroyed && io && io === global.AEFS && global.AEAssetsShared.assetCleanupActive(io, dataDir);
+            }
+            try {
+                if (!active() || !result || result.status !== 'success' || result.tempSaved !== true || !original || !result.aepPath ||
+                    !/^_export_(?:whole_)?\d{13}_[a-z0-9]+\.aep$/.test(name)) return null;
+                var root = _normFsPath(dataDir).replace(/\/+$/, '');
+                var source = _normFsPath(original), path = result.tempPath, target = result.aepPath;
+                var file = _normFsPath(path), copy = _normFsPath(target);
+                if (_normFsPath(result.originalPath) !== source || file !== root + '/temp/' + name || source === file || source === copy ||
+                    !copy.startsWith(root + '/assets/project-assets/') || !/\.aep$/.test(copy)) return null;
+                var version = await io.realpathAsync(path, { fileVersion: true });
+                var saved = await io.realpathAsync(target, { fileVersion: true });
+                if (!active() || !version || !saved || version === saved) return null;
+                return async function (restored) {
+                    try {
+                        if (!active() || !restored || restored.status !== 'success' ||
+                            _normFsPath(restored.originalPath) !== source) return false;
+                        var state = await _call('getProjectState({})', 10000);
+                        if (!active() || !state || state.status !== 'success' || !state.hasFile ||
+                            _normFsPath(state.projectPath) !== source) return false;
+                        if (await io.realpathAsync(target, { fileVersion: true }) !== saved || !active()) return false;
+                        return await io.deleteFile(path, { strict: true, expectedVersion: version,
+                            exportTarget: { path: target, version: saved } }) === true;
+                    } catch (_) { return false; }
+                };
+            } catch (_) { return null; }
+        }
+
         async function _exportWhole() {
             if (_busy) { if (global.AEToast) AEToast.warn(AEI18n.t('正在执行操作，请等待')); return; }
             _busy = true;
@@ -804,7 +934,7 @@
             var autoName = _autoName(state.projectPath, 'project');
             var name = await global.showPrompt(AEI18n.t('保存名称（文件夹名）'), autoName);
             if (!name) return;
-            var nameBad = global.AEAssetsShared.invalidNameSeg(name);
+            var nameBad = global.AEAssetsShared.invalidProjectName(name);
             if (nameBad) { if (global.AEToast) AEToast.warn(nameBad); return; }
             var targetFolder = _buildPath(dataDir, 'assets', 'project-assets', name);
             var overwriteOk = await _checkOverwrite(targetFolder, name);
@@ -833,48 +963,21 @@
             _activeProgressNotice = notice;
             var aepPath = null;
             try {
-                var r = await _call('exportWholeProject({targetFolder:"' + _escPath(targetFolder) + '",projectName:"' + _escPath(name) + '",collectAssets:' + (collectAssets ? 'true' : 'false') + ',collectPsD:' + (collectPsD ? 'true' : 'false') + ',tempDir:"' + _escPath(tempDir) + '",dataRoot:"' + _escPath(dataDir) + '"})', (collectAssets && collectPsD) ? 1800000 : (collectAssets ? 300000 : 180000));
-                aepPath = (r && r.aepPath) ? r.aepPath : null;
-                if (!aepPath) throw new Error(AEI18n.t('保存 .aep 失败'));
-                // collectAssets=true 时 jsx 切到了副本工程，需切回原工程 + 删 temp
+                var io = global.AEFS, tempName = _exportTempName(true);
+                var r = await _call('exportWholeProject({tempName:"' + _escPath(tempName) + '",targetFolder:"' + _escPath(targetFolder) + '",projectName:"' + _escPath(name) + '",collectAssets:' + (collectAssets ? 'true' : 'false') + ',collectPsD:' + (collectPsD ? 'true' : 'false') + ',expectedOriginalPath:"' + _escPath(state.projectPath) + '",tempDir:"' + _escPath(tempDir) + '",dataRoot:"' + _escPath(dataDir) + '"})', (collectAssets && collectPsD) ? 1800000 : (collectAssets ? 300000 : 180000));
+                aepPath = _verifyExportReceipt(r, targetFolder, name, state.projectPath, collectAssets ? tempName : null);
                 if (collectAssets) {
+                    var finishCopy = await _captureExportCopy(io, tempName, r, state.projectPath);
                     try {
-                        await _call('restoreProject({originalPath:"' + _escPath(state.projectPath) + '"})', 60000);
+                        var restored = await _restoreExport(state.projectPath, tempName, r, 60000);
+                        if (finishCopy) await finishCopy(restored);
                     } catch (restoreErr) {
-                        var rMsg = (restoreErr && restoreErr.message) || '';
-                        if (rMsg.indexOf('跳过自动回切') >= 0) {
-                            if (global.AEToast) AEToast.warn(AEI18n.t('保存仍在后台进行，已跳过自动回切。请在完成后手动打开: ') + state.projectPath);
-                        } else {
-                            if (global.AEToast) AEToast.error(AEI18n.t('回切失败！请手动打开: ') + state.projectPath);
-                        }
+                        if (global.AEToast) AEToast.error(restoreErr.message, { autoHideMs: 15000 });
                     }
-                    var tempPath = r && r.tempPath ? r.tempPath : '';
-                    if (tempPath) { try { await global.AEFS.deleteFile(tempPath); } catch (_) {} }
                 }
-                // 未保存工程的 Save-As 临时副本（ES 侧不再裸 File.remove，路径经 tempSavePath 回传）。
-                // 删失败不阻断——残留由 init 的 _cleanTempResidual（AEFS 删 temp 下 _export_*.aep）兜底
-                var tempSavePath = r && r.tempSavePath ? r.tempSavePath : '';
-                if (tempSavePath) { try { await global.AEFS.deleteFile(tempSavePath); } catch (_) {} }
-                if (r && r.unredirected && r.unredirected.length) {
-                    var unredMsg = AEI18n.t('以下分图层素材（PSD/AI）保留原路径未重定向，避免图层合并：') + r.unredirected.join(AEI18n.punct('、', ', '));
-                    if (global.AEToast) AEToast.warn(unredMsg, { autoHideMs: 8000 });
-                }
-                // 消费侧：分图层 PSD/AI 兜底副本复制失败（导出包与 footage 目录缺这些
-                // 文件，异地无法手动重链）——与 unredirected 提示并列不互相覆盖；旧回执/catch
-                // 回执无该字段时容忍（守卫短路，不报错）
-                if (r && r.copyFailed && r.copyFailed.length) {
-                    if (global.AEToast) AEToast.warn(AEI18n.t('分图层素材兜底副本复制失败（导出包与 footage 目录缺这些文件，异地无法手动重链）：') + r.copyFailed.join((typeof AEI18n !== 'undefined' && AEI18n.punct ? AEI18n.punct('、', ', ', '、') : '、')), { autoHideMs: 8000 });
-                }
+                if (r && ((r.copyFailed && r.copyFailed.length) || (r.unredirected && r.unredirected.length))) _warnExportMedia(r);
             } catch (e) {
-                if (collectAssets) {
-                    try { await _call('restoreProject({originalPath:"' + _escPath(state.projectPath) + '"})', 60000); } catch (_) {}
-                    var errTemp = e && e.detail && e.detail.tempPath ? e.detail.tempPath : '';
-                    if (errTemp) { try { await global.AEFS.deleteFile(errTemp); } catch (_) {} }
-                }
-                // 失败路径同样清 Save-As 临时副本（ES 侧已不再自删）
-                var errTempSave = e && e.detail && e.detail.tempSavePath ? e.detail.tempSavePath : '';
-                if (errTempSave) { try { await global.AEFS.deleteFile(errTempSave); } catch (_) {} }
-                if (global.AEToast) AEToast.error(AEI18n.t('保存失败: ') + (e.message || e));
+                await _reportExportError(e, state.projectPath, collectAssets ? tempName : null, 60000);
                 return;
             } finally {
                 _activeProgressNotice = null;
@@ -891,7 +994,7 @@
                     previewSource: previewSource
                 });
                 _refresh();
-                if (global.AEToast) AEToast.success(AEI18n.t('整工程已保存: ') + name);
+                if (global.AEToast && r.status === 'success' && (!collectAssets || restored)) AEToast.success(AEI18n.t('整工程已保存: ') + name);
             } catch (metaErr) {
                 console.warn('[Assets] 整工程保存成功但索引失败:', metaErr);
                 _refresh();
@@ -975,12 +1078,12 @@
             // 直接用合成名命名，不弹 prompt（合成/图层都用合成名）。
             // _autoName sanitize 路径分隔符/控制字符，再补 Windows 非法字符
             var name = _autoName(compName, 'asset').replace(/[:*?"'<>|]/g, '_');
-            var nameBad = global.AEAssetsShared.invalidNameSeg(name);
+            var nameBad = global.AEAssetsShared.invalidProjectName(name);
             if (nameBad) { if (global.AEToast) AEToast.warn(nameBad); return; }
             var targetFolder = _buildPath(dataDir, 'assets', 'project-assets', name);
             var overwriteOk = await _checkOverwrite(targetFolder, name);
             if (!overwriteOk) return;
-            var tempName = '_export_' + Date.now() + '.aep';
+            var tempName = _exportTempName(false);
             // 面板侧 AEFS 建目录 + 路径校验（同 _exportWhole），jsx Folder.create 退为防御性兜底。
             var dirOk = await global.AEFS.mkdir(targetFolder);
             if (dirOk !== true) {
@@ -1001,31 +1104,26 @@
             var notice = _showProgress(isLayer ? AEI18n.t('正在保存图层…') : AEI18n.t('正在保存合成…'));
             _ensureProgressListener();
             _activeProgressNotice = notice;
+            var io = global.AEFS;
             try {
                 var r = await _call(
-                    'exportCompOrLayer({compName:"' + _escPath(compName) + '",compId:' + compId + ',outName:"' + _escPath(name) + '",layerNames:"' + (isLayer ? _escPath(layerNames) : '') + '",layerIds:[' + layerIds.join(',') + '],layerIndices:[' + layerIndices.join(',') + '],targetFolder:"' + _escPath(targetFolder) + '",tempName:"' + _escPath(tempName) + '",collectAssets:' + (collectAssets ? 'true' : 'false') + ',collectPsD:' + (collectPsD ? 'true' : 'false') + ',tempDir:"' + _escPath(tempDir) + '",dataRoot:"' + _escPath(dataDir) + '"})',
+                    'exportCompOrLayer({compName:"' + _escPath(compName) + '",compId:' + compId + ',outName:"' + _escPath(name) + '",layerNames:"' + (isLayer ? _escPath(layerNames) : '') + '",layerIds:[' + layerIds.join(',') + '],layerIndices:[' + layerIndices.join(',') + '],targetFolder:"' + _escPath(targetFolder) + '",tempName:"' + _escPath(tempName) + '",collectAssets:' + (collectAssets ? 'true' : 'false') + ',collectPsD:' + (collectPsD ? 'true' : 'false') + ',expectedOriginalPath:"' + _escPath(state.projectPath) + '",tempDir:"' + _escPath(tempDir) + '",dataRoot:"' + _escPath(dataDir) + '"})',
                     exportTimeout
                 );
-                // 回切原工程
+                var aepPath = _verifyExportReceipt(r, targetFolder, name, state.projectPath, tempName);
+                var finishCopy = await _captureExportCopy(io, tempName, r, state.projectPath);
                 try {
-                    await _call('restoreProject({originalPath:"' + _escPath(state.projectPath) + '"})', restoreTimeout);
+                    var restored = await _restoreExport(state.projectPath, tempName, r, restoreTimeout);
+                    if (finishCopy) await finishCopy(restored);
                 } catch (restoreErr) {
-                    var rMsg = (restoreErr && restoreErr.message) || '';
-                    if (rMsg.indexOf('跳过自动回切') >= 0) {
-                        // exportCompOrLayer 仍在后台跑，restoreProject 被 $_exporting 守卫拒绝——非致命
-                        if (global.AEToast) AEToast.warn(AEI18n.t('保存仍在后台进行，已跳过自动回切。请在完成后手动打开: ') + state.projectPath);
-                    } else {
-                        if (global.AEToast) AEToast.error(AEI18n.t('回切失败！请手动打开: ') + state.projectPath);
-                    }
+                    if (global.AEToast) AEToast.error(restoreErr.message, { autoHideMs: 15000 });
                 }
-                // 删临时副本（tempPath 由 ES 侧在数据目录 temp 下生成，从返回拿）
-                var tempPath = r && r.tempPath ? r.tempPath : '';
-                if (tempPath) { try { await global.AEFS.deleteFile(tempPath); } catch (_) {} }
+                if (r && ((r.copyFailed && r.copyFailed.length) || (r.unredirected && r.unredirected.length))) _warnExportMedia(r);
 
                 // 导出本体已成功；元数据写入失败不应报"导出失败"
                 try {
                     await store.addMeta({
-                        name: name, folder: '', aepPath: r && r.aepPath ? r.aepPath : '',
+                        name: name, folder: '', aepPath: aepPath,
                         targetFolder: targetFolder,
                         sourceType: isLayer ? 'layer' : 'comp',
                         sourceName: isLayer ? (compName + ' / ' + selLayers.join(' / ')) : compName,
@@ -1035,16 +1133,8 @@
                         previewSource: previewSource
                     });
                     _refresh();
-                    if (global.AEToast) AEToast.success((isLayer ? AEI18n.t('图层已保存: ') : AEI18n.t('合成已保存: ')) + name);
-                    if (r && r.unredirected && r.unredirected.length) {
-                        // 分图层素材（PSD/AI）：FileSource.file readOnly + replace 必合并，
-                        // 无法保留图层改路径，保留原引用（.aep 里指向原路径，非自包含）。
-                        var unredMsg = AEI18n.t('以下分图层素材（PSD/AI）保留原路径未重定向，避免图层合并：') + r.unredirected.join(AEI18n.punct('、', ', '));
-                        if (global.AEToast) AEToast.warn(unredMsg, { autoHideMs: 8000 });
-                    }
-                    // 消费侧：同 _exportWhole——兜底副本复制失败如实提示（与 unredirected 并列）
-                    if (r && r.copyFailed && r.copyFailed.length) {
-                        if (global.AEToast) AEToast.warn(AEI18n.t('分图层素材兜底副本复制失败（导出包与 footage 目录缺这些文件，异地无法手动重链）：') + r.copyFailed.join((typeof AEI18n !== 'undefined' && AEI18n.punct ? AEI18n.punct('、', ', ', '、') : '、')), { autoHideMs: 8000 });
+                    if (global.AEToast && r && r.status === 'success' && restored) {
+                        AEToast.success((isLayer ? AEI18n.t('图层已保存: ') : AEI18n.t('合成已保存: ')) + name);
                     }
                 } catch (metaErr) {
                     console.warn('[Assets] 保存成功但索引失败:', metaErr);
@@ -1052,12 +1142,7 @@
                     if (global.AEToast) AEToast.warn(AEI18n.t('保存成功但索引更新失败，文件已在目标目录'));
                 }
             } catch (e) {
-                // 失败也尝试回切
-                try { await _call('restoreProject({originalPath:"' + _escPath(state.projectPath) + '"})', restoreTimeout); } catch (_) {}
-                // 清理 jsx 在数据目录 temp 下生成的临时副本（走 AEFS，不留在 jsx 里裸 File.remove）
-                var errTemp = e && e.detail && e.detail.tempPath ? e.detail.tempPath : '';
-                if (errTemp) { try { await global.AEFS.deleteFile(errTemp); } catch (_) {} }
-                if (global.AEToast) AEToast.error(AEI18n.t('保存失败: ') + (e.message || e));
+                await _reportExportError(e, state.projectPath, tempName, restoreTimeout);
             } finally {
                 _activeProgressNotice = null;
                 if (notice) notice.close();
@@ -1073,7 +1158,8 @@
         function _buildPath() {
             var segs = [];
             for (var i = 0; i < arguments.length; i++) {
-                var s = String(arguments[i] || '').replace(/\\/g, '/').replace(/^\/+|\/+$/g, '');
+                var s = String(arguments[i] || '').replace(/\\/g, '/').replace(/\/+$/, '');
+                if (i) s = s.replace(/^\/+/, '');
                 if (s && s !== '..' && s !== '.') segs.push(s);  // 仅拒精确 '..' / '.' 段防穿越，放过含 .. 的合法名
             }
             return segs.join('/');
@@ -1167,42 +1253,41 @@
 
         function _onSelect(id) {
             var gen = ++_selectGen;
-            var items = store.list();
-            var it = null;
-            for (var i = 0; i < items.length; i++) { if (items[i].id === id) { it = items[i]; break; } }
-            if (!it) return;
+            if (!id) return;
+            function lookup() {
+                return store.getById ? store.getById(id) : store.list().find(function (item) { return item.id === id; });
+            }
+            var it = lookup();
+            if (!it || it.archived) return;
+            var source = it.aepPath;
+            function stillSelected() {
+                if (_destroyed || gen !== _selectGen || _tv.getSelected() !== id) return false;
+                var current = lookup();
+                return current && !current.archived && current.aepPath === source;
+            }
+            function refreshMissing() {
+                if (!stillSelected()) return;
+                if (_tv && _tv.isEditing && _tv.isEditing()) return;
+                _tv.renderList(_buildRows());
+                if (!_editing && _tv.refreshDetail) _tv.refreshDetail(false);
+            }
             // 单点 exists 无法区分「真不存在」与「通道故障」——AEFS.exists 的
             // ExtendScript 回退对 CSInterface 未定义/超时/异常均 resolve(false)，通道故障
             // 误标 missing 落盘后叠加 cleanMissing 会误删引用（只修了批量路径，
             // 单点未覆盖）。调用前快照 AEFS.lastError()，false 且 lastError 有新增 →
             // 通道故障不落 missing 标记（方向偏安全：宁可不标也不误删）
             var _errBefore = (global.AEFS && typeof global.AEFS.lastError === 'function') ? global.AEFS.lastError() : '';
-            global.AEFS.exists(it.aepPath).then(function (ok) {
-                if (_destroyed || gen !== _selectGen) return;
+            global.AEFS.exists(source).then(function (ok) {
+                if (!stillSelected()) return;
                 if (ok === false && !it.missing) {
                     var _errNow = (global.AEFS && typeof global.AEFS.lastError === 'function') ? global.AEFS.lastError() : '';
                     if (_errNow && _errNow !== _errBefore) {
                         console.warn('[Assets] exists 通道故障，跳过 missing 标记: ' + _errNow);
                         return;
                     }
-                    return store.setMissing(id, true).then(function () {
-                        if (_destroyed || gen !== _selectGen) return;
-                        // 行内重命名/新建进行中不重渲染（对齐 refView 的 修法，
-                        // _editing 只覆盖备注编辑）——render 分支走 innerHTML='' 重建左树会
-                        // 销毁行内编辑器（正在输入的名称静默丢失）；missing 标记已持久化，行数据
-                        // 经 _raw 活引用在下一次重建时自然带出
-                        if (_tv && _tv.isEditing && _tv.isEditing()) return;
-                        if (_editing) { _tv.renderList(_buildRows()); }
-                        else { _refresh(); _tv.select(id); }
-                    });
+                    return store.setMissing(id, true).then(refreshMissing);
                 } else if (ok === true && it.missing) {
-                    return store.setMissing(id, false).then(function () {
-                        if (_destroyed || gen !== _selectGen) return;
-                        // 同上——行内重命名进行中不重渲染
-                        if (_tv && _tv.isEditing && _tv.isEditing()) return;
-                        if (_editing) { _tv.renderList(_buildRows()); }
-                        else { _refresh(); _tv.select(id); }
-                    });
+                    return store.setMissing(id, false).then(refreshMissing);
                 }
             }).catch(function (e) {
                 console.warn('[Assets] setMissing 链失败: ' + (e && e.message ? e.message : e));
@@ -1212,7 +1297,9 @@
         function _renderDetail(it) {
             if (!it) return AEI18n.html('<div class="assets-empty-state"><div class="assets-empty-state-icon">📄</div><div class="assets-empty-state-text">未选中</div></div>');
             var r = it._raw || it;
-            var emoji = SOURCE_EMOJI[r.sourceType] || '📄';
+            var icon = global.AEAssetsShared.assetIcon;
+            var ui = global.AEAssetsShared.assetTools;
+            var name = String(r.name || '').replace(/\.aep$/i, '') || r.name;
             var typeLabel = { whole: AEI18n.t('工程包'), comp: AEI18n.t('合成'), layer: AEI18n.t('图层'), import: AEI18n.t('工程'), bundle: AEI18n.t('工程包') }[r.sourceType] || r.sourceType;
             // 预览区：有条目预览帧时出图（.has-img 隐藏图标块），加载失败由 img 的 onerror
             // 摘掉 has-img → 图标块露出来（回落不需要 JS 分支）
@@ -1226,29 +1313,29 @@
             return '<div class="assets-detail">'
                 // 预览区
                 + '<div class="assets-detail-preview' + (pvUrl ? ' has-img' : '') + '">'
-                + '<div class="assets-detail-preview-icon">' + _esc(emoji) + '</div>'
+                + '<div class="assets-detail-preview-icon">' + icon(projectIcon(r.sourceType), 28) + '</div>'
                 + pvImg
-                + '<div class="assets-detail-preview-name">' + _esc(r.name) + '.aep</div>'
+                + '<div class="assets-detail-preview-name">' + _esc(name) + '.aep</div>'
                 + '<div class="assets-detail-preview-sub">' + pvSub + '</div>'
                 + '</div>'
                 // 元数据卡片
                 + '<div class="assets-detail-section">'
                 + '<div class="assets-detail-section-title">' + AEI18n.t('详情') + '</div>'
                 + '<div class="assets-detail-section-body">'
-                + '<div class="assets-detail-row"><span class="k">' + AEI18n.t('名称') + '</span><span class="v">' + _esc(r.name) + '</span></div>'
-                + '<div class="assets-detail-row"><span class="k">' + AEI18n.t('类型') + '</span><span class="v">' + _esc(typeLabel) + ' (.aep)</span></div>'
+                + '<div class="assets-detail-row"><span class="k">' + AEI18n.t('名称') + '</span><span class="v" title="' + _esc(name) + '.aep">' + _esc(name) + '</span></div>'
+                + '<div class="assets-detail-row"><span class="k">' + AEI18n.t('类型') + '</span><span class="v">' + _esc(typeLabel || AEI18n.t('工程')) + ' · AEP</span></div>'
                 + '<div class="assets-detail-row"><span class="k">' + AEI18n.t('大小') + '</span><span class="v">' + _fmtSize(r.size) + '</span></div>'
-                + '<div class="assets-detail-row"><span class="k">' + AEI18n.t('原工程') + '</span><span class="v">' + _esc(r.originalProject || '-') + '</span></div>'
-                + '<div class="assets-detail-row"><span class="k">' + AEI18n.t('保存时间') + '</span><span class="v">' + _esc(r.exportTime || '-') + '</span></div>'
+                + '<div class="assets-detail-row"><span class="k">' + AEI18n.t('原工程') + '</span>' + ui.pathValue(r.originalProject, false) + '</div>'
+                + ui.dateRow(AEI18n.t('保存时间'), r.exportTime, AEI18n.t('保存'))
                 + (r.missing ? '<div class="assets-empty assets-empty-inline assets-empty-warn">' + AEI18n.t('.aep 文件已丢失') + '</div>' : '')
                 + '</div></div>'
                 // 操作按钮
                 + '<div class="assets-detail-actions">'
-                + '<button class="btn btn-slice secondary" data-act="importAE" data-id="' + _esc(r.id) + '">' + AEI18n.t('导入AE') + '</button>'
+                + '<button class="btn btn-slice secondary" data-act="importAE" data-id="' + _esc(r.id) + '">' + icon('import', 13) + AEI18n.t('导入AE').replace(/(\S)AE$/, '$1 AE') + '</button>'
                 // 手工重生成：与 presetView 同形——明文按钮，有无预览都显示
                 + '<button class="btn btn-slice secondary" data-act="regenPreview" data-id="' + _esc(r.id) + '"'
-                    + ' title="' + _esc(AEI18n.t('取 AE 当前画面重新生成预览，约需 3 秒')) + '">' + AEI18n.t('重新截取预览') + '</button>'
-                + '<button class="btn btn-slice secondary" data-act="delete" data-id="' + _esc(r.id) + '">' + AEI18n.t('归档') + '</button>'
+                    + ' title="' + _esc(AEI18n.t('取 AE 当前画面重新生成预览，约需 3 秒')) + '">' + icon('image', 13) + AEI18n.t('重新截取预览') + '</button>'
+                + '<button class="btn btn-slice secondary" data-act="delete" data-id="' + _esc(r.id) + '">' + icon('archive', 13) + AEI18n.t('归档') + '</button>'
                 + '</div>'
                 // 备注
                 + '<textarea class="assets-proj-notes" data-id="' + _esc(r.id) + '" maxlength="2000" placeholder="' + _esc(AEI18n.t('备注…')) + '">' + _esc(r.notes || '') + '</textarea>'
@@ -1586,7 +1673,9 @@
             }
             // 归档区按钮计数（删除=归档）
             var archN = _archivedCount();
-            btnArchive.textContent = archN > 0 ? (AEI18n.t('归档区 (') + archN + ')') : AEI18n.t('归档区');
+            var tools = global.AEAssetsShared.assetTools;
+            if (tools) tools.archive(btnArchive, archN);
+            else btnArchive.textContent = archN > 0 ? AEI18n.t('归档区 (') + archN + ')' : AEI18n.t('归档区');
         }
 
         async function init() {
@@ -1596,7 +1685,7 @@
                 if (_destroyed) return;
                 _refresh();
                 _checkGarbage(true);   // true = 自动扫描，不弹"未发现"toast
-                _cleanTempResidual();
+
             } finally {
                 overlay.hide();
             }
@@ -1682,13 +1771,22 @@
                 tone: 'info',
                 dismissible: false
             }) : null;
+            var scan;
             try {
-                await store.scanMissing();
-            } catch (_) {}
+                scan = await store.scanMissing();
+            } catch (err) {
+                if (notice) notice.close();
+                _busy = false;
+                if (!_destroyed && global.AEToast) AEToast.error(AEI18n.t('扫描失败: {detail}', { detail: err.message || String(err) }));
+                return;
+            }
             if (_destroyed) { _busy = false; if (notice) notice.close(); return; }
             if (notice) notice.close();
             _busy = false;
-            var missing = store.listMissing();
+            var unknown = new Set((scan && scan.unknownIds) || []);
+            var missing = store.listMissing().filter(function (item) { return !unknown.has(item.id); });
+            if (unknown.size && global.AEToast) AEToast.warn(AEI18n.t('无法核验 {n} 个文件，已保留相关记录', { n: unknown.size }));
+            if (unknown.size && !missing.length) return;
             if (missing.length === 0) {
                 if (global.AEToast) AEToast.info(AEI18n.t('没有丢失索引的工程素材'));
                 return;
@@ -1701,7 +1799,10 @@
             ).then(function (ok) {
                 if (!ok) return;
                 _busy = true;
-                store.cleanMissing().then(function (res) {
+                store.cleanMissing(missing.map(function (item) { return item.id; })).then(function (res) {
+                    if (res.unknownIds && res.unknownIds.length && global.AEToast) {
+                        AEToast.warn(AEI18n.t('无法核验 {n} 个文件，已保留相关记录', { n: res.unknownIds.length }));
+                    }
                     _busy = false;
                     _refresh();
                     if (global.AEToast) AEToast.success(AEI18n.t('已清理 ') + res.cleaned + AEI18n.t(' 个丢失索引'));
@@ -1720,7 +1821,7 @@
             }
             try {
                 var garbage;
-                try { garbage = await store.listGarbage(); } catch (e) {
+                try { garbage = await store.listGarbage({ requireVerified: !silent }); } catch (e) {
                     if (!silent && global.AEToast) AEToast.error(AEI18n.t('扫描垃圾失败: ') + (e && e.message ? e.message : e));
                     return;
                 }
@@ -1729,9 +1830,9 @@
                     if (!silent && global.AEToast) AEToast.info(AEI18n.t('未发现残留文件'));
                     return;
                 }
-                var names = garbage.map(function (p) { return p.replace(/\\/g, '/').split('/').pop(); });
-                var ok = await global.showConfirm(AEI18n.t('移动至垃圾区'), AEI18n.t('发现 ') + garbage.length + AEI18n.t(' 个无人认领的残留文件/目录：\n「') + names.join(AEI18n.punct('」\n「', '"\n"', '」\n「', '“\n„', '”\n“', ' »\n« ', '»\n«')) + AEI18n.t('」\n\n这些是之前标准化或删除工程后留下的旧位置残留。是否移入垃圾区文件夹（素材目录下 ___trash__）？（不会删除，可自行查看后手动删除）'), 'danger');
-                if (!ok || _destroyed) return;
+                var promptText = AEI18n.t('工程库索引未引用以下 {n} 项。请核对文件及文件夹中的全部内容。\n\n{names}\n\n移至 ___trash__ 后，每个文件会在副本校验通过后从原位置删除。是否继续？', { n: garbage.length, names: garbage.join('\n') });
+                var ok = await global.showConfirm(AEI18n.t('移动至垃圾区'), promptText, 'danger');
+                if (ok !== true || _destroyed) return;
                 var gTotal = garbage.length;
                 var gcNotice = null;
                 if (gTotal > NOTICE_THRESHOLD && global.AENotice) {
@@ -1763,7 +1864,7 @@
                 if (r.failed.length) {
                     if (global.AEToast) AEToast.warn(AEI18n.t('移入垃圾区：') + r.cleaned + AEI18n.t(' 个成功，') + r.failed.length + AEI18n.t(' 个失败'));
                 } else {
-                    if (global.AEToast) AEToast.success(AEI18n.t('已移入垃圾区 ') + r.cleaned + AEI18n.t(' 个残留（未删除，可在素材目录 ___trash__ 文件夹内自行清理）'));
+                    if (global.AEToast) AEToast.success(AEI18n.t('已将 {n} 项移至工程素材目录下的 ___trash__ 文件夹。', { n: r.cleaned }));
                 }
             } catch (e) {
                 if (!silent && global.AEToast) AEToast.error(AEI18n.t('清理失败: ') + (e && e.message ? e.message : e));
@@ -1771,75 +1872,7 @@
                 if (!skipLock) _garbageCheckBusy = false;
             }
         }
-        // 清理数据目录 temp 下的导出临时副本（_export_*.aep）。
-        // 残留来源：导出时 panel 超时 jsx 仍在跑、或 AE 崩溃，tempPath 没被 deleteFile 清掉。
-        // init 时静默清理（临时副本确定无用，不弹确认）。只删 _export_ 前缀的 .aep，不碰其他文件。
-        // 两道保护（数据丢失窗口）：回切失败/面板崩溃时 AE 可能正停在副本工程上——
-        //   ① 清理前经 host 探当前工程文件（app.project.file.fsName），命中即保留；
-        //      探测失败（宿主忙/模态超时、桥断）时 fail-closed：当前轮一律跳过删除并留痕——
-        // 无法排除「AE 正停在超龄副本上」时年龄门槛不能作为放行依据（收口）；
-        //   ② 最小年龄门槛（仅在探测成功后生效）：mtime 拿不到或不足 1 小时的残留一律不删。
-        async function _cleanTempResidual() {
-            var tempDir = _buildPath(dataDir, 'temp');
-            var exists = await global.AEFS.exists(tempDir);
-            if (exists !== true) return;
-            var files = [];
-            try { files = await global.AEFS.listFiles(tempDir); } catch (_) { return; }
-            if (!Array.isArray(files)) return;
-            var targets = [];
-            for (var t = 0; t < files.length; t++) {
-                if (/^_export_.*\.aep$/i.test(files[t])) targets.push(files[t]);
-            }
-            if (targets.length === 0) return;
-            // ① 当前 AE 正打开的工程：可能是回切失败的导出副本，命中绝不删
-            var currentProject = '';
-            try {
-                var st = await _call('getProjectState({})', 10000);
-                if (st && st.projectPath) currentProject = _normFsPath(st.projectPath);
-            } catch (e) {
-                // fail-closed：探测失败 = 无法排除「AE 正停在超龄 _export_ 副本上」
-                //（宿主忙/模态导致超时正是该窗口，年龄门槛对此无鉴别力）——当前轮跳过删除，
-                // 宁可留下残留下次 init 再收，也不误删正打开的工程文件。
-                // 留痕：每次跳过都有 warn，持续探测失败可从日志看出清理一直被跳过的原因。
-                console.warn('[Assets] 当前工程探测失败，本轮跳过 temp 残留清理（fail-closed，防误删 AE 正打开的导出副本；'
-                    + targets.length + ' 个候选）: ' + (e && e.message ? e.message : e));
-                return;
-            }
-            // ② 年龄：listFilesWithSize（Bridge 一次拿全）优先，退回逐文件 stat；
-            //    拿不到年龄一律保护跳过（未知 → 不删，对齐 tempSweep 口径）
-            var mtimes = {};
-            try {
-                var sized = await global.AEFS.listFilesWithSize(tempDir);
-                if (Array.isArray(sized)) {
-                    for (var s = 0; s < sized.length; s++) {
-                        if (sized[s] && sized[s].name && typeof sized[s].mtimeMs === 'number') {
-                            mtimes[sized[s].name] = sized[s].mtimeMs;
-                        }
-                    }
-                }
-            } catch (_) {}
-            var cutoff = Date.now() - 3600000;
-            var cleaned = 0;
-            for (var i = 0; i < targets.length; i++) {
-                var full = tempDir + '/' + targets[i];
-                if (currentProject && _normFsPath(full) === currentProject) {
-                    console.log('[Assets] 保留当前工程临时副本（AE 正打开）: ' + targets[i]);
-                    continue;
-                }
-                var mt = mtimes[targets[i]];
-                if (!(typeof mt === 'number' && mt > 0)) {
-                    try {
-                        if (typeof global.AEFS.stat === 'function') {
-                            var stf = await global.AEFS.stat(full);
-                            if (stf && typeof stf.mtimeMs === 'number') mt = stf.mtimeMs;
-                        }
-                    } catch (_) {}
-                }
-                if (!(typeof mt === 'number' && mt > 0) || mt >= cutoff) continue;
-                try { await global.AEFS.deleteFile(full); cleaned++; } catch (_) {}
-            }
-            if (cleaned > 0) console.log('[Assets] 清理 temp 残留: ' + cleaned + ' 个导出临时 .aep');
-        }
+
         function onCovered() {
             // 卡被盖住：如果正在编辑备注，主动 blur-save
             if (_editing) {

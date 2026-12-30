@@ -51,7 +51,10 @@
     //     窗口（给足余量），比统一 7 天更早回收这类大文件；
     //   · 体积预算：budgetTargets 同列该目录（2GB 合计口径一并计入）。
     var AE_PREVIEW_DIR = '\\temp\\ae-preview';
-    var AE_PREVIEW_MATCH = /^ae_preview_\d+\.png$/i;
+    var AE_PREVIEW_MATCH = /^ae_preview_\d{13}\.png$/i;
+    var TRANSCODE_MATCH = /^tc_[0-9a-f]{16}(?:_w[1-9]\d*)?\.webm$/i;
+    var COMFY_OUTPUT_MATCH = /^ComfyUI_\d{8}_\d{3,}(?:_[1-9]\d*)?\.(?:png|jpe?g|webp|gif|bmp|tiff?|webm|mp4|mov|avi|mkv|m4v|avif)$/i;
+    var CHAT_IMAGE_MATCH = /^chat_img_\d{13}_[a-z0-9_.-]+\.(?:png|jpe?g|gif|bmp|webp|avif|tiff?)$/i;
     var AE_PREVIEW_MAX_AGE_MS = 24 * 60 * 60 * 1000;
 
     // 抓帧残片目标声明（与 budgetTargets 同一构造口径）：返回 sweep/enforceBudget
@@ -104,7 +107,7 @@
         for (var i = 0; i < list.length; i++) {
             var e = list[i] || {};
             // 被会话历史引用的先保住（引用判定优先于年龄——引用者才是"在用"的证据）
-            if (refs && refs[e.name]) { out.keepRef.push(e.name); continue; }
+            if (refs && (refs[e.name] || refs[e.name.toLowerCase()])) { out.keepRef.push(e.name); continue; }
             var t = e.stamp || 0;
             if (!t && typeof e.mtimeMs === 'number' && e.mtimeMs > 0) t = e.mtimeMs;
             // 两条都取不到时间 → 保守不删（宁可不删，不误删活跃会话刚生成的帧）
@@ -152,27 +155,107 @@
         return out;
     }
 
-    function defaultIo() {
-        return global.AEFS || null;
+    function normalized(path) { return path.replace(/\\/g, '/').replace(/\/+$/, '').toLowerCase(); }
+
+    // 清理开始和每次写删均须指向同一数据根和同一文件通道。
+    function cleanupScope(options) {
+        var panelIo = global.AEFS;
+        var io = options.io || panelIo;
+        var standalone = options.io && !panelIo && !global.AEShared;
+        function activeRoot() {
+            try {
+                var info = global.AEShared.getDataDir();
+                return info && !info.fallback && info.dir ? normalized(info.dir) : '';
+            } catch (_) { return ''; }
+        }
+        var root = activeRoot();
+        function reportOnly(path) {
+            var value = normalized(String(path || ''));
+            if (root && value.startsWith(root + '/')) value = value.slice(root.length + 1);
+            return /(?:^|\/)temp\/+mcp(?:\/|$)/.test(value);
+        }
+        function allows(path) {
+            if (panelIo !== global.AEFS || !path || reportOnly(path)) return false;
+            if (standalone) return true;
+            if (!root || root !== activeRoot()) return false;
+            var file = normalized(path);
+            return file.startsWith(root + '/temp/') || file.startsWith(root + '/agent/temp/');
+        }
+        return { io: io, allows: allows, reportOnly: reportOnly };
     }
 
-    // 报告写入：必须走**同一个**注入 io（默认 AEFS）——写死 global.AEFS 会让
-    // 「注入 io 的调用方」拿不到报告（单测即暴露此点），且报告落盘与删除走同一
-    // 通道才保证权限/命名空间判定一致。
-    function writeReport(io, path, report) {
-        if (!path) return Promise.resolve(false);
-        if (!io || typeof io.writeFile !== 'function') return Promise.resolve(false);
+    // 固定报告名与备用名均只允许排他创建或按原文、版本更新已标记的报告。
+    async function writeReport(scope, path, report) {
+        var io = scope.io;
+        if (!scope.allows(path) || !io || typeof io.writeFile !== 'function') return false;
+        var owner = 'AS_ExtP/tempSweep/' + normalized(path).split('/').pop();
+        var names = [path];
+        if (/_sweep_[\w-]+\.json$/i.test(path)) names.push(path.replace(/\.json$/i, '.asextp.json'));
         try {
-            var p = io.writeFile(path, JSON.stringify(report, null, 2));
-            return (p && typeof p.then === 'function')
-                ? p.then(function () { return true; }, function () { return false; })
-                : Promise.resolve(!!p);
-        } catch (_) { return Promise.resolve(false); }
+            for (var name of names) {
+                var opts = { exclusive: true };
+                if (typeof io.readFileResult === 'function') {
+                    var exists = typeof io.existsResult === 'function' ? await io.existsResult(name) : { ok: true };
+                    if (!exists) return false;
+                    var read = exists.ok === true ? await io.readFileResult(name) : exists;
+                    if (read && read.ok === true) {
+                        var previous;
+                        try { previous = JSON.parse(read.data); } catch (_) { previous = null; }
+                        if (!previous || previous.generator !== owner || !Array.isArray(previous.dirs) ||
+                            typeof previous.at !== 'string' || typeof previous.dryRun !== 'boolean') continue;
+                        var version = await io.realpathAsync(name, { fileVersion: true });
+                        if (typeof version !== 'string' || !version) return false;
+                        opts = { expectedVersion: version, expectedContent: read.data };
+                    } else if (!read || !read.error || read.error.code !== 'NOT_FOUND') return false;
+                }
+                if (!scope.allows(name)) return false;
+                var text = JSON.stringify(Object.assign({ generator: owner }, report), null, 2);
+                if (await io.writeFile(name, text, opts) !== true) return false;
+                report.reportPath = name;
+                return true;
+            }
+        } catch (_) {}
+        return false;
+    }
+
+    // 可删除候选必须来自同一次带版本的清单。MCP 仅读取名称、体积和修改时间。
+    async function scanCandidates(scope, dir, re, dryRun) {
+        var io = scope.io;
+        var list = null;
+        var reporting = scope.reportOnly(dir);
+        if ((reporting || !dryRun) && typeof io.listFilesWithSize === 'function') {
+            list = await io.listFilesWithSize(dir, { fileVersion: !reporting });
+        }
+        var measured = Array.isArray(list);
+        if (!Array.isArray(list)) {
+            var names = await io.listFiles(dir);
+            list = Array.isArray(names) ? names.map(function (name) { return { name: name }; }) : [];
+        }
+        if (re && re.global) re = new RegExp(re.source, re.ignoreCase ? 'i' : '');
+        var entries = [];
+        for (var i = 0; i < list.length; i++) {
+            var item = list[i] || {};
+            var name = item.name;
+            if (typeof name !== 'string' || !name || (re && !re.test(name))) continue;
+            var stamp = reporting ? 0 : stampFromName(name);
+            var mtimeMs = Number.isFinite(item.mtimeMs) && item.mtimeMs > 0 ? item.mtimeMs : 0;
+            if (!stamp && !mtimeMs && typeof io.stat === 'function') {
+                try {
+                    var st = await io.stat(dir + '\\' + name);
+                    if (st && Number.isFinite(st.mtimeMs) && st.mtimeMs > 0) mtimeMs = st.mtimeMs;
+                } catch (_) {}
+            }
+            var size = Number.isSafeInteger(item.size) && item.size >= 0 ? item.size : null;
+            if (size === null) measured = false;
+            entries.push({ dir: dir, name: name, stamp: stamp, mtimeMs: mtimeMs, size: size, fileVersion: item.fileVersion });
+        }
+        return { scanned: list.length, entries: entries, measured: measured };
     }
 
     // 单目录清扫（内部）：返回该目录的结果段，不做报告落盘
     async function sweepOne(dir, options) {
-        var io = options.io;
+        var scope = options.scope;
+        var io = scope.io;
         var seg = {
             dir: dir, scanned: 0, matched: 0, removed: 0,
             keptRef: 0, keptFresh: 0, noAge: 0, failed: 0,
@@ -183,34 +266,12 @@
             seg.errors.push('AEFS 未就绪或缺少 listFiles');
             return seg;
         }
-        var names = [];
-        try { names = await io.listFiles(dir); } catch (e) { seg.errors.push('listFiles: ' + e); }
-        if (!Array.isArray(names)) names = [];
-        seg.scanned = names.length;
-
-        var re = options.match || null;
-        if (re && re.global) re = new RegExp(re.source, re.ignoreCase ? 'i' : '');
-        var entries = [];
-        for (var i = 0; i < names.length; i++) {
-            var n = names[i];
-            if (typeof n !== 'string') continue;
-            if (re && !re.test(n)) continue;
-            entries.push({ name: n, stamp: stampFromName(n), mtimeMs: 0 });
-        }
+        var scan;
+        try { scan = await scanCandidates(scope, dir, options.match, options.dryRun); }
+        catch (e) { seg.errors.push('listFiles: ' + e); return seg; }
+        seg.scanned = scan.scanned;
+        var entries = scan.entries;
         seg.matched = entries.length;
-
-        // 仅对「名字里没有时间戳」的少数文件查 stat（AEFS.stat 含 ExtendScript 回退）
-        if (typeof io.stat === 'function') {
-            for (var k = 0; k < entries.length; k++) {
-                if (entries[k].stamp) continue;
-                try {
-                    var st = await io.stat(dir + '\\' + entries[k].name);
-                    if (st && typeof st.mtimeMs === 'number' && st.mtimeMs > 0) {
-                        entries[k].mtimeMs = st.mtimeMs;
-                    }
-                } catch (_) {}
-            }
-        }
 
         var p = plan(entries, {
             now: options.now, maxAgeMs: options.maxAgeMs, refs: options.refs
@@ -218,16 +279,26 @@
         seg.keptRef = p.keepRef.length;
         seg.keptFresh = p.keepFresh.length;
         seg.noAge = p.noAge.length;
-        if (options.dryRun) {
+        if (options.dryRun || scope.reportOnly(dir)) {
             seg.candidates = p.remove.length;
-            if (seg.candidates) seg.removedSample = p.remove.slice(0, MAX_ERRORS);
+            if (scope.reportOnly(dir)) {
+                if (options.capacity) {
+                    if (!scan.measured) options.capacity.unavailable = true;
+                    for (var entry of entries) options.capacity.entries.push(entry);
+                }
+                seg.reportOnly = true;
+                seg.candidatesSample = p.remove.slice(0, MAX_ERRORS);
+            } else if (seg.candidates) seg.removedSample = p.remove.slice(0, MAX_ERRORS);
             return seg;
         }
+        var versions = new Map(entries.map(function (item) { return [item.name, item.fileVersion]; }));
         for (var r = 0; r < p.remove.length; r++) {
+            if (options.refs && options.refs.isCurrent && !options.refs.isCurrent()) break;
             var ok = false;
             try {
-                ok = (typeof io.deleteFile === 'function')
-                    ? await io.deleteFile(dir + '\\' + p.remove[r]) : false;
+                ok = await deleteCandidate(scope, dir + '\\' + p.remove[r], {
+                    olderThan: options.now - options.maxAgeMs, expectedVersion: versions.get(p.remove[r])
+                }, options.refs);
             } catch (e) {
                 if (seg.errors.length < MAX_ERRORS) seg.errors.push('delete ' + p.remove[r] + ': ' + e);
                 ok = false;
@@ -242,6 +313,24 @@
         return seg;
     }
 
+    // MCP 单独报告容量，不占用可回收缓存的预算。无可靠体积时只报告按龄候选。
+    function capacityReport(scan, limit) {
+        var out = { maxBytes: limit, unavailable: scan.unavailable, candidates: 0, candidatesSample: [] };
+        if (scan.unavailable) return out;
+        out.totalBytes = scan.entries.reduce(function (n, e) { return n + e.size; }, 0);
+        var remaining = out.totalBytes;
+        if (remaining <= limit) return out;
+        scan.entries.sort(function (a, b) { return a.mtimeMs - b.mtimeMs; });
+        for (var e of scan.entries) {
+            if (remaining <= limit) break;
+            if (!e.mtimeMs || !e.size) continue;
+            remaining -= e.size;
+            out.candidates++;
+            if (out.candidatesSample.length < MAX_ERRORS) out.candidatesSample.push({ dir: e.dir, name: e.name, size: e.size });
+        }
+        return out;
+    }
+
     /**
      * 清扫入口。
      * @param {object} options
@@ -254,12 +343,13 @@
      *   dryRun       — 只出计划不删（调用方据此决定是否触发昂贵的引用收集）
      *   now          — 注入时钟（测试用）
      *   io           — 注入 { listFiles, stat, deleteFile }（默认 AEFS）
-     *   reportPath   — 报告落盘路径（覆盖写；空则跳过）
+     *   reportPath   — 报告落盘路径，路径冲突时尝试备用报告名
      * @returns {Promise<object>} 报告对象（同时已落盘）
      */
     async function sweep(options) {
         options = options || {};
-        var io = options.io || defaultIo();
+        var scope = cleanupScope(options);
+        var io = scope.io;
         // 目标形态二选一：targets（逐目标可带 match）或 dir/dirs + 统一 match
         var jobs = [];
         if (Array.isArray(options.targets)) {
@@ -278,15 +368,22 @@
             maxAgeMs: (typeof options.maxAgeMs === 'number') ? options.maxAgeMs : MIN_AGE_MS,
             dirs: []
         };
+        var capacity = null;
+        if (jobs.length && jobs.every(function (job) { return scope.reportOnly(job.dir); })) {
+            report.dryRun = report.reportOnly = true;
+            report.candidates = report.removed = 0;
+            capacity = { entries: [], unavailable: false };
+        }
         for (var i = 0; i < jobs.length; i++) {
             var seg = await sweepOne(jobs[i].dir, {
-                io: io,
+                scope: scope,
                 match: jobs[i].match,
-                maxAgeMs: options.maxAgeMs,
+                maxAgeMs: report.maxAgeMs,
                 refs: options.refs,
-                now: options.now,
-                dryRun: options.dryRun
+                now: typeof options.now === 'number' ? options.now : Date.now(),
+                dryRun: report.dryRun, capacity: capacity
             });
+            if (capacity) report.candidates += seg.candidates || 0;
             if (seg.errors && seg.errors.length > MAX_ERRORS) seg.errors = seg.errors.slice(0, MAX_ERRORS);
             report.dirs.push(seg);
         }
@@ -295,8 +392,36 @@
             if (report.dirs[j].failed > 0 || (report.dirs[j].errors && report.dirs[j].errors.length)) ok = false;
         }
         report.ok = ok;
-        await writeReport(io, options.reportPath, report);
+        if (capacity) {
+            if (!ok) capacity.unavailable = true;
+            var limit = Number.isSafeInteger(options.maxBytes) && options.maxBytes > 0 ? options.maxBytes : DEFAULT_MAX_BYTES;
+            report.capacity = capacityReport(capacity, limit);
+        }
+        await writeReport(scope, options.reportPath, report);
         return report;
+    }
+
+    // 抓帧读取前核对用途、目录和版本，读完后只可释放这一版本。
+    async function capturePreviewCleanup(io, path, kind) {
+        if (!io || typeof io.realpathAsync !== 'function' || typeof io.deleteFile !== 'function') return null;
+        if (typeof path !== 'string' || (kind !== 'ae-tools' && kind !== 'ae-preview')) return null;
+        var scope = cleanupScope({ io: io });
+        try {
+            var root = global.AEShared.getDataDir().dir;
+            var file = normalized(path);
+            var name = file.split('/').pop();
+            if (!root || !AE_PREVIEW_MATCH.test(name)) return null;
+            var dirs = kind === 'ae-tools' ? previewFrameTargets(root) : [aePreviewTarget(root)];
+            if (!dirs.some(function (target) { return normalized(target.dir) + '/' + name === file; })) return null;
+            var version = await io.realpathAsync(path, { fileVersion: true });
+            if (typeof version !== 'string' || !version) return null;
+            return async function () {
+                try {
+                    if (!scope.allows(path)) return false;
+                    return await io.deleteFile(path, { strict: true, expectedVersion: version });
+                } catch (_) { return false; }
+            };
+        } catch (_) { return null; }
     }
 
     /**
@@ -332,7 +457,8 @@
      */
     async function retainNewest(options) {
         options = options || {};
-        var io = options.io || defaultIo();
+        var scope = cleanupScope(options);
+        var io = scope.io;
         var keep = (typeof options.keep === 'number' && options.keep >= 0) ? Math.floor(options.keep) : AE_PREVIEW_KEEP;
         var targets = [];
         if (Array.isArray(options.targets)) targets = options.targets;
@@ -351,7 +477,7 @@
         if (!report.ioReady) {
             report.errors.push('AEFS 未就绪或缺少 listFiles');
             report.ok = false;
-            await writeReport(io, options.reportPath, report);
+            await writeReport(scope, options.reportPath, report);
             return report;
         }
 
@@ -359,37 +485,19 @@
         for (var i = 0; i < targets.length; i++) {
             var target = targets[i] || {};
             var dir = target.dir;
-            if (!dir) continue;
-            var re = target.match || null;
-            if (re && re.global) re = new RegExp(re.source, re.ignoreCase ? 'i' : '');
-            var names = [];
+            if (!dir || scope.reportOnly(dir)) continue;
             var seg = { dir: dir, scanned: 0, matched: 0 };
-            try { names = await io.listFiles(dir); } catch (e) {
+            try {
+                var scan = await scanCandidates(scope, dir, target.match, options.dryRun);
+                seg.scanned = scan.scanned;
+                seg.matched = scan.entries.length;
+                for (var n = 0; n < scan.entries.length; n++) entries.push(scan.entries[n]);
+            } catch (e) {
                 if (report.errors.length < MAX_ERRORS) report.errors.push('listFiles ' + dir + ': ' + e);
-            }
-            if (!Array.isArray(names)) names = [];
-            seg.scanned = names.length;
-            for (var n = 0; n < names.length; n++) {
-                var name = names[n];
-                if (typeof name !== 'string' || !name) continue;
-                if (re && !re.test(name)) continue;
-                seg.matched++;
-                entries.push({ dir: dir, name: name, stamp: stampFromName(name), mtimeMs: 0 });
             }
             report.dirs.push(seg);
         }
         report.matched = entries.length;
-
-        // 仅对「名字里没有可信时间戳」的少数文件查 stat 取龄（同 sweepOne 的主次分工）
-        if (typeof io.stat === 'function') {
-            for (var s = 0; s < entries.length; s++) {
-                if (entries[s].stamp) continue;
-                try {
-                    var st = await io.stat(entries[s].dir + '\\' + entries[s].name);
-                    if (st && typeof st.mtimeMs === 'number' && st.mtimeMs > 0) entries[s].mtimeMs = st.mtimeMs;
-                } catch (_) {}
-            }
-        }
 
         var p = planRetain(entries, { keep: keep });
         report.kept = p.keep.length;
@@ -402,7 +510,7 @@
                 var it = p.remove[r];
                 var ok = false;
                 try {
-                    ok = (typeof io.deleteFile === 'function') ? await io.deleteFile(it.dir + '\\' + it.name) : false;
+                    ok = await deleteCandidate(scope, it.dir + '\\' + it.name, { expectedVersion: it.fileVersion });
                 } catch (e2) {
                     if (report.errors.length < MAX_ERRORS) report.errors.push('delete ' + it.name + ': ' + e2);
                     ok = false;
@@ -413,7 +521,7 @@
             }
         }
         report.ok = !(report.failed > 0 || (report.errors && report.errors.length > 0));
-        await writeReport(io, options.reportPath, report);
+        await writeReport(scope, options.reportPath, report);
         return report;
     }
 
@@ -453,15 +561,16 @@
      */
     // 报告收口：ok 口径与 sweep 一致（有失败/有错误即 false，且「体积通道不可用」也算 false
     // ——那意味着当前轮没做任何判定，报告读起来不能像「干净跑完」）
-    async function _finishBudgetReport(report, io, reportPath) {
+    async function _finishBudgetReport(report, scope, reportPath) {
         report.ok = !(report.failed > 0 || report.unavailable || (report.errors && report.errors.length > 0));
-        await writeReport(io, reportPath, report);
+        await writeReport(scope, reportPath, report);
         return report;
     }
 
     async function enforceBudget(options) {
         options = options || {};
-        var io = options.io || defaultIo();
+        var scope = cleanupScope(options);
+        var io = scope.io;
         var targets = Array.isArray(options.targets) ? options.targets : [];
         var now = (typeof options.now === 'number') ? options.now : Date.now();
         var maxBytes = (typeof options.maxBytes === 'number' && options.maxBytes > 0) ? options.maxBytes : DEFAULT_MAX_BYTES;
@@ -484,7 +593,7 @@
         };        // 体积通道缺失（旧 AEFS / 测试 mock）→ 整轮跳过：宁可不清，不可按未知体积误删
         if (!io || typeof io.listFilesWithSize !== 'function') {
             report.unavailable = true;
-            return await _finishBudgetReport(report, io, options.reportPath);
+            return await _finishBudgetReport(report, scope, options.reportPath);
         }
 
         var entries = [];   // { dir, name, size, mtimeMs }
@@ -492,11 +601,11 @@
         for (var i = 0; i < targets.length; i++) {
             var target = targets[i] || {};
             var dir = target.dir;
-            if (!dir) continue;
+            if (!dir || scope.reportOnly(dir)) continue;
             var re = target.match || null;
             if (re && re.global) re = new RegExp(re.source, re.ignoreCase ? 'i' : '');
             var listed = null;
-            try { listed = await io.listFilesWithSize(dir); } catch (e) {
+            try { listed = await io.listFilesWithSize(dir, { fileVersion: !options.dryRun }); } catch (e) {
                 if (report.errors.length < MAX_ERRORS) report.errors.push('listFilesWithSize ' + dir + ': ' + e);
                 listed = null;
             }
@@ -516,7 +625,7 @@
                 var mtimeMs = (typeof e.mtimeMs === 'number' && e.mtimeMs > 0) ? e.mtimeMs : 0;
                 seg.matched++;
                 seg.bytes += size;
-                entries.push({ dir: dir, name: name, size: size, mtimeMs: mtimeMs });
+                entries.push({ dir: dir, name: name, size: size, mtimeMs: mtimeMs, fileVersion: e.fileVersion });
             }
             report.totalBytes += seg.bytes;
             report.dirs.push(seg);
@@ -526,7 +635,7 @@
         //（区别于「测了但为空」：后者是合法空态，不该被当成通道故障）
         if (targets.length > 0 && measuredTargets === 0) report.unavailable = true;
         if (report.totalBytes <= maxBytes) {
-            return await _finishBudgetReport(report, io, options.reportPath);
+            return await _finishBudgetReport(report, scope, options.reportPath);
         }
         report.over = true;
 
@@ -534,7 +643,7 @@
         var deletable = [];
         for (var d = 0; d < entries.length; d++) {
             var it = entries[d];
-            if (refs && refs[it.name]) { report.keptRef++; continue; }
+            if (refs && (refs[it.name] || refs[it.name.toLowerCase()])) { report.keptRef++; continue; }
             if (!it.mtimeMs) { report.noAge++; continue; }
             deletable.push(it);
         }
@@ -542,16 +651,19 @@
         if (options.dryRun) {
             report.candidates = deletable.length;
             report.candidatesSample = deletable.slice(0, MAX_ERRORS).map(function (x) { return x.name; });
-            return await _finishBudgetReport(report, io, options.reportPath);
+            return await _finishBudgetReport(report, scope, options.reportPath);
         }
 
         var total = report.totalBytes;
         for (var r = 0; r < deletable.length; r++) {
             if (total <= maxBytes) break;
+            if (refs && refs.isCurrent && !refs.isCurrent()) break;
             var it2 = deletable[r];
             var ok = false;
             try {
-                ok = (typeof io.deleteFile === 'function') ? await io.deleteFile(it2.dir + '\\' + it2.name) : false;
+                ok = await deleteCandidate(scope, it2.dir + '\\' + it2.name, {
+                    expectedSize: it2.size, expectedMtime: it2.mtimeMs, expectedVersion: it2.fileVersion
+                }, refs);
             } catch (e2) {
                 if (report.errors.length < MAX_ERRORS) report.errors.push('delete ' + it2.name + ': ' + e2);
                 ok = false;
@@ -562,48 +674,30 @@
             report.freedBytes += it2.size;
         }
         report.totalBytesAfter = total;
-        return await _finishBudgetReport(report, io, options.reportPath);
+        return await _finishBudgetReport(report, scope, options.reportPath);
     }
 
-    /**
-     * 体积预算的目标清单（单一真相源）。调用方只传数据目录与 MCP 服务器目录，不许自己手抄一份
-     * ——手抄版与龄清扫的目录集合会漂移（如 ae_preview 在龄清扫里有主目录与回退目录两个，
-     * 手抄的预算清单只列了主目录，回退目录里的预览帧能绕过上限无限增长）。
-     *
-     * 与龄清扫的目录集合逐目标对齐：
-     *   · chat_img：temp/agent + 旧目录 agent/temp（历史遗留，仅清不写）
-     *   · ae_preview：temp/ae-tools 主目录 + **temp 根回退目录**（AE 侧建不出主目录时
-     *     getPreviewFrame 写这里，见 aeTools.jsx 三级候选）
-     *   · ae_preview（ComfyUI 抓帧）：temp/ae-preview（captureCurrentFrame 的临时帧，
-     *     与上面同命名模式；龄清扫 24h 由 comfyui bootstrap 按 aePreviewTarget 驱动）
-     *   · tc_*.webm：temp/transcoded
-     *   · MCP 产物：temp/mcp/<serverId> 逐个（服务器自定文件名 → 通吃正则）
-     * 刻意不含 temp 下的 logs/bridge/handoff/bg-overlay：那不是缓存，被预算挤掉等于丢用户数据。
-     * @param {string} base — 数据目录（尾反斜杠自动归一）
-     * @param {string[]} mcpDirs — MCP 服务器输出目录（可空/null）
-     * @returns {Array<{dir:string, match:RegExp}>}
-     */
-    function budgetTargets(base, mcpDirs) {
+    // 外部工具的输出不参与容量统计或自动删除。
+    async function deleteCandidate(scope, path, conditions, refs) {
+        var io = scope.io;
+        if (!scope.allows(path)) return false;
+        if (typeof io.deleteFile !== 'function' || typeof conditions.expectedVersion !== 'string' ||
+            !conditions.expectedVersion || (refs && refs.isCurrent && !refs.isCurrent())) return false;
+        conditions.strict = true;
+        return (await io.deleteFile(path, conditions)) === true;
+    }
+
+    function budgetTargets(base) {
         var b = String(base || '').replace(/\\+$/, '');
-        // ae_preview 的两个目录（主 + 回退）取自 previewFrameTargets——保留池与龄清扫共用同一
-        // 构造口径，防「改了一处漏一处」
-        var out = [
-            { dir: b + '\\temp\\agent', match: /^chat_img_/i },
-            { dir: b + '\\agent\\temp', match: /^chat_img_/i }
+        return [
+            { dir: b + '\\temp\\agent', match: CHAT_IMAGE_MATCH },
+            { dir: b + '\\agent\\temp', match: CHAT_IMAGE_MATCH }
         ].concat(previewFrameTargets(b), [
             { dir: b + '\\temp\\ae-preview', match: AE_PREVIEW_MATCH },
-            { dir: b + '\\temp\\transcoded', match: /^tc_.*\.webm$/i },
+            { dir: b + '\\temp\\transcoded', match: TRANSCODE_MATCH },
             { dir: b + '\\temp\\docx-images', match: /^[0-9a-f]{40}\.(png|jpg)(\.part)?$/i },
-            // ComfyUI 出图：计入合计预算与龄清扫目标，因为
-            // 只靠 comfyui 自己的「50 文件 + 48h 豁免」滚动裁剪——实测每张 ≈1MB（真机该目录 2 文件
-            // 2.06MB），48h 内产出量无兜底，且 dryRun 预算统计不到它。
-            { dir: b + '\\temp\\comfyui-output', match: /^ComfyUI_/i }
+            { dir: b + '\\temp\\comfyui-output', match: COMFY_OUTPUT_MATCH }
         ]);
-        var list = Array.isArray(mcpDirs) ? mcpDirs : [];
-        for (var i = 0; i < list.length; i++) {
-            if (typeof list[i] === 'string' && list[i]) out.push({ dir: list[i], match: /./ });
-        }
-        return out;
     }
 
     global.AETempSweep = {
@@ -615,9 +709,13 @@
         retainPreviewFrames: retainPreviewFrames,
         previewFrameTargets: previewFrameTargets,
         enforceBudget: enforceBudget,
+        capturePreviewCleanup: capturePreviewCleanup,
         budgetTargets: budgetTargets,
         aePreviewTarget: aePreviewTarget,
         AE_PREVIEW_MATCH: AE_PREVIEW_MATCH,
+        TRANSCODE_MATCH: TRANSCODE_MATCH,
+        COMFY_OUTPUT_MATCH: COMFY_OUTPUT_MATCH,
+        CHAT_IMAGE_MATCH: CHAT_IMAGE_MATCH,
         AE_PREVIEW_KEEP: AE_PREVIEW_KEEP,
         AE_PREVIEW_MAX_AGE_MS: AE_PREVIEW_MAX_AGE_MS,
         MIN_AGE_MS: MIN_AGE_MS,

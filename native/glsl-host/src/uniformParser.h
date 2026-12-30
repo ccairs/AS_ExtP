@@ -146,6 +146,12 @@ int parseSolveSteps(const std::string& src);
 int parseSolveHz(const std::string& src);
 // 解析 `// @history N`：未声明返回 0；钳制到 [0, kMaxHistory]。
 int parseHistoryFrames(const std::string& src);
+// 解析 `// @maskSource`：声明后主趟与 CPU 侧都不再按输入 alpha 收口输出。
+bool parseMaskSource(const std::string& src);
+// 源码是否引用任一蒙版内置（uMask* / iMask）；保守按子串，仅决定是否做 AEGP 查询。
+bool maskDataNeeded(const std::string& src);
+// 源码是否引用 iMask sampler（决定是否生成 CPU 覆盖度）。
+bool maskCoverageNeeded(const std::string& src);
 // 一次性解析三件套（模式判定 + 每帧步数 + 历史帧数）。优先级：
 // @solveHz > @solve > @iterations > （有 iterateImage 时的默认趟数）。
 // @solveHz 与 @solve 同时出现取 @solveHz（真实时间口径是更强的意图声明，从

@@ -12,6 +12,42 @@
             : (typeof global.showConfirm === 'function' ? global.showConfirm : function (t, m) { return Promise.resolve(false); });
 
         var _container = null;
+        var _deleteEpoch = 0;
+        async function confirmRemoval(sid, title, stores, active) {
+            var epoch = ++_deleteEpoch;
+            var guards = new Map();
+            function root() {
+                return global.AEShared && global.AEShared.getDataDir ? global.AEShared.getDataDir().dir : '';
+            }
+            function unverified() {
+                if (epoch === _deleteEpoch && _container && !_disabled) _teamToast(AEI18n.t('未能核对会话文件，已取消操作。'));
+                return null;
+            }
+            try {
+                var dataDir = root(), container = _container, io = global.AEFS;
+                var teamDeleting = false;
+                function mounted() {
+                    return !!container && _container === container && global.AEFS === io &&
+                        root() === dataDir && active(true);
+                }
+                function current() {
+                    return (teamDeleting || (epoch === _deleteEpoch && !_disabled)) && mounted() && active(false);
+                }
+                if (!stores.length || stores.some(function (s) { return !s || typeof s.prepareRemoval !== 'function'; })) return unverified();
+                await Promise.all(stores.map(async function (s) { guards.set(s, await s.prepareRemoval(sid, { isActive: current, isMounted: mounted })); }));
+                if (!current()) return null;
+                if (stores.some(function (s) { return !guards.get(s); })) return unverified();
+                var ok = await _showConfirm(AEI18n.t('确认删除'), AEI18n.t('确认要删除会话「{title}」吗？', { title: title }), 'confirm');
+                if (ok !== true || !current()) return null;
+                var verified = await Promise.all(stores.map(function (s) { return guards.get(s).isCurrent(); }));
+                if (!current()) return null;
+                if (!verified.every(function (v) { return v === true; })) return unverified();
+                return {
+                    current: current, guards: guards,
+                    beginTeamDelete: function () { teamDeleting = true; }
+                };
+            } catch (_) { return unverified(); }
+        }
         var _btn = null;
         var _label = null;
         var _menu = null;
@@ -47,7 +83,8 @@
             return String(text || '')
                 .replace(/&/g, '&amp;')
                 .replace(/</g, '&lt;')
-                .replace(/>/g, '&gt;');
+                .replace(/>/g, '&gt;')
+                .replace(/"/g, '&quot;');
         }
 
         function _formatTime(ts) {
@@ -257,6 +294,16 @@
             });
         }
 
+        function _icon(path) {
+            return '<svg aria-hidden="true" width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" ' +
+                'stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><path d="' + path + '"/></svg>';
+        }
+
+        var _sessionIcon = _icon('M5 4h14a2 2 0 0 1 2 2v10a2 2 0 0 1-2 2H9l-5 3V18a2 2 0 0 1-1-2V6a2 2 0 0 1 2-2Z M8 9h8 M8 13h5');
+        var _currentIcon = _icon('M4 12.5 9.5 18 20 6');
+        var _editIcon = _icon('m4 16 12-12a2 2 0 0 1 3 0l1 1a2 2 0 0 1 0 3L8 20l-5 1Z M14 6l4 4');
+        var _deleteIcon = _icon('M3 6h18 M9 6V3h6v3 M5 6l1 14a1 1 0 0 0 1 1h10a1 1 0 0 0 1-1l1-14 M10 10v7 M14 10v7');
+
         function _itemsHtml(sessions, curId) {
             // 不截断：.session-menu-list CSS 已带 max-height + overflow-y 滚动，
             // 硬上限会让 20 条之后的会话在菜单中彻底不可达
@@ -265,12 +312,13 @@
                 var s = sessions[i];
                 var isCur = s.id === curId;
                 html += '<div class="session-menu-item' + (isCur ? ' current' : '') + '" data-session-id="' + _escapeHtml(s.id) + '">';
-                html += '<span class="session-menu-check">' + (isCur ? '✓' : '') + '</span>';
-                html += '<span class="session-menu-title">' + _escapeHtml(_displayTitle(s.title)) + '</span>';
+                var name = _escapeHtml(_displayTitle(s.title));
+                html += '<span class="session-menu-check">' + (isCur ? _currentIcon : _sessionIcon) + '</span>';
+                html += '<button type="button" class="session-menu-title" aria-current="' + isCur + '" title="' + name + '">' + name + '</button>';
                 html += '<span class="session-menu-time">' + _formatTime(s.createdAt) + '</span>';
                 // 每个条目右侧的操作按钮：改名 + 删除
-                html += AEI18n.html('<button class="session-menu-item-btn session-menu-item-rename" title="重命名" data-action="rename">✎</button>');
-                html += AEI18n.html('<button class="session-menu-item-btn session-menu-item-delete" title="删除" data-action="delete">🗑</button>');
+                html += AEI18n.html('<button type="button" class="session-menu-item-btn session-menu-item-rename" title="重命名" aria-label="重命名" data-action="rename">' + _editIcon + '</button>');
+                html += AEI18n.html('<button type="button" class="session-menu-item-btn session-menu-item-delete" title="删除" aria-label="删除" data-action="delete">' + _deleteIcon + '</button>');
                 html += '</div>';
             }
             if (!html && _searchText) {
@@ -304,10 +352,10 @@
             var html = '';
             html += '<div class="session-menu-header">';
             // 搜索框与「新建会话」按钮同一行，弹性占满剩余宽度
-            html += AEI18n.html('<input class="session-menu-search" id="sessionMenuSearch" type="text" placeholder="搜索会话" autocomplete="off" spellcheck="false">');
-            html += AEI18n.html('<button class="session-menu-new" id="sessionMenuNew">+ 新建会话</button>');
+            html += '<label class="session-menu-search-wrap">' + _icon('M16 16l5 5 M18 10.5a7.5 7.5 0 1 1-15 0 7.5 7.5 0 1 1 15 0Z');
+            html += AEI18n.html('<input class="session-menu-search" id="sessionMenuSearch" type="text" aria-label="搜索会话" placeholder="搜索会话" autocomplete="off" spellcheck="false"></label>');
+            html += AEI18n.html('<button type="button" class="session-menu-new" id="sessionMenuNew" title="新建会话">' + _icon('M5 12h14 M12 5v14') + '<span>新建会话</span></button>');
             html += '</div>';
-            html += '<div class="session-menu-sep"></div>';
             html += '<div class="session-menu-list">' + _itemsHtml(data.sessions, data.curId) + '</div>';
 
             _menu.innerHTML = html;
@@ -398,7 +446,7 @@
                     // 点击条目本体（非按钮）切换会话
                     item.addEventListener('click', function (e) {
                         // 点到操作按钮则不触发切换
-                        if (e.target.closest('.session-menu-item-btn')) return;
+                        if (e.target.closest('.session-menu-item-btn') || e.target.closest('.session-menu-rename-input')) return;
                         e.stopPropagation();
                         if (_disabled) return;
                         var sid = item.getAttribute('data-session-id');
@@ -460,15 +508,23 @@
                                 // 二次确认语义不变（与单 Agent 路径同一个 _showConfirm）。
                                 var tsess = _teamSessionById(sid);
                                 var ttitle = _displayTitle(tsess && tsess.title);
-                                _showConfirm(AEI18n.t('确认删除'), AEI18n.t('确认要删除会话「{title}」吗？', { title: ttitle }), 'confirm').then(function (ok) {
-                                    if (!ok) return;
-                                    var binder = _binder();
+                                var binder = _binder();
+                                var stores = _teamStores();
+                                if (!tsess) return;
+                                confirmRemoval(sid, ttitle, stores, function () {
+                                    var latest = _teamStores();
+                                    return _isTeamMode() && _binder() === binder && latest.length === stores.length &&
+                                        stores.every(function (s, i) { return latest[i] === s; });
+                                }).then(function (confirmed) {
+                                    if (!confirmed || !confirmed.current()) return;
                                     if (!binder || typeof binder.deleteTeamSession !== 'function') {
                                         _teamToast(_teamFailText({ reason: 'not_wired' }, AEI18n.t('删除')));
                                         return;
                                     }
+                                    // 切换下一会话的回读会锁住菜单，已确认的请求仍受挂载、数据根和会话库约束。
+                                    confirmed.beginTeamDelete();
                                     var dr = null;
-                                    try { dr = binder.deleteTeamSession(sid); } catch (err) { dr = { ok: false, reason: 'error' }; }
+                                    try { dr = binder.deleteTeamSession(sid, confirmed.guards); } catch (err) { dr = { ok: false, reason: 'error' }; }
                                     if (dr && dr.ok === true) {
                                         _teamDoneWatch(dr, AEI18n.t('删除'));
                                         refresh();
@@ -487,13 +543,20 @@
                             var store = controller.getActiveStore ? controller.getActiveStore() : null;
                             var session = store ? store.getSession(sid) : null;
                             var title = _displayTitle(session && session.title);
-                            _showConfirm(AEI18n.t('确认删除'), AEI18n.t('确认要删除会话「{title}」吗？', { title: title }), 'confirm').then(function (ok) {
-                                if (!ok) return;
-                                controller.deleteSession(sid).then(function (r) {
+                            if (!session) return;
+                            confirmRemoval(sid, title, [store], function (committed) {
+                                return !_isTeamMode() && controller === getController() && store === controller.getActiveStore() &&
+                                    (committed || store.getSession(sid) === session);
+                            }).then(function (confirmed) {
+                                if (!confirmed || !confirmed.current()) return;
+                                controller.deleteSession(sid, confirmed.guards.get(store)).then(function (r) {
                                     if (r.ok) {
                                         refresh();
                                     } else if (r.reason === 'last_one') {
                                         if (global.AEToast) global.AEToast.show(AEI18n.t('至少保留一个会话'), 'warn');
+                                    } else if (r.reason === 'delete_failed') {
+                                        if (global.AEToast) global.AEToast.show(AEI18n.t('删除失败：') + title, 'error');
+                                        refresh();
                                     } else if (r.reason === 'deleted_switch_failed') {
                                         // 会话**已删**、只是没能自动切到下一个（并发点了切换/新建，
                                         // 内部 switchSession 撞锁）。文案必须与「未删除」相反
@@ -548,6 +611,7 @@
 
             function commit() {
                 if (cancelled) return;
+                cancelled = true;
                 var newTitle = input.value.trim();
                 if (newTitle && newTitle !== session.title) {
                     if (_team) {
@@ -569,6 +633,8 @@
             }
 
             input.addEventListener('keydown', function (e) {
+                if (e.stopPropagation) e.stopPropagation();
+                if (e.isComposing || e.keyCode === 229) return;
                 if (e.key === 'Enter') { e.preventDefault(); commit(); }
                 else if (e.key === 'Escape') {
                     cancelled = true;
@@ -590,10 +656,11 @@
             _btn = document.createElement('button');
             _btn.className = 'session-switcher-btn';
             _btn.type = 'button';
+            if (_btn.setAttribute) _btn.setAttribute('aria-expanded', 'false');
 
             _label = document.createElement('span');
             _label.className = 'session-switcher-label';
-            _label.textContent = AEI18n.t('新会话');
+            setTitle();
 
             var arrow = document.createElement('span');
             arrow.className = 'session-switcher-arrow';
@@ -604,6 +671,24 @@
 
             _menu = document.createElement('div');
             _menu.className = 'session-switcher-menu';
+            _menu.addEventListener('keydown', function (e) {
+                if (!_isOpen || e.isComposing || e.keyCode === 229) return;
+                if (e.key === 'Escape') {
+                    e.stopPropagation();
+                    closeMenu();
+                    _btn.focus();
+                    return;
+                }
+                if (e.key !== 'ArrowDown' && e.key !== 'ArrowUp') return;
+                var search = _menu.querySelector('#sessionMenuSearch');
+                var choices = _menu.querySelectorAll('.session-menu-title');
+                if (!choices.length) return;
+                var index = Array.prototype.indexOf.call(choices, e.target);
+                if (index < 0 && e.target !== search) return;
+                e.preventDefault();
+                var next = e.key === 'ArrowDown' ? index + 1 : (index < 0 ? choices.length - 1 : index - 1);
+                (choices[next] || search).focus();
+            });
 
             // 透明背板：挂到 #agentPanel（data-module-panel），与 _container 同处
             // #moduleView 的 stacking context（.view 有 position:relative + z-index:1）。
@@ -649,17 +734,21 @@
         function openMenu() {
             _searchText = ''; // 每次打开菜单重置搜索词
             _buildMenuContent();
-            _menu.style.display = 'block';
+            _menu.style.display = 'flex';
             _backdrop.classList.add('active');
             // 提升 _container 层级（z-index:9999），高于同 stacking context 内的 backdrop(z-index:90)
             _container.classList.add('menu-open');
+            if (_btn.setAttribute) _btn.setAttribute('aria-expanded', 'true');
             _isOpen = true;
+            var input = _menu.querySelector('#sessionMenuSearch');
+            if (input && input.focus) input.focus();
         }
 
         function closeMenu() {
             _menu.style.display = 'none';
             _backdrop.classList.remove('active');
             _container.classList.remove('menu-open');
+            if (_btn.setAttribute) _btn.setAttribute('aria-expanded', 'false');
             _isOpen = false;
         }
 
@@ -686,10 +775,14 @@
         }
 
         function setTitle(title) {
-            if (_label) _label.textContent = _displayTitle(title);
+            if (!_label) return;
+            var text = _displayTitle(title);
+            _label.textContent = text;
+            _btn.title = text;
         }
 
         function disable() {
+            _deleteEpoch++;
             _disabled = true;
             if (_container) _container.classList.add('disabled');
         }
@@ -702,6 +795,7 @@
         // 销毁：移除 body 级 backdrop、document 级 click 监听与容器本身，
         // 防模块 unmount/remount 反复泄漏 DOM 节点与监听器
         function destroy() {
+            _deleteEpoch++;
             if (_onDocClick) {
                 document.removeEventListener('click', _onDocClick);
                 _onDocClick = null;

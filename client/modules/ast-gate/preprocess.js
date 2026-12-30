@@ -55,6 +55,10 @@
         return src.slice(i, j).toLowerCase();
     }
 
+    function isLineEnd(ch) {
+        return ch === '\n' || ch === '\r' || ch === '\u2028' || ch === '\u2029';
+    }
+
     // 预处理：剥离惰性指令 + 拒绝注入型指令（含注释形态）
     // 返回 { ok: true, code }（code 行号与原文零漂移）或 { ok: false, error }（结构化拒绝）
     function preprocess(source) {
@@ -71,21 +75,25 @@
         var prevType = null;   // 'ident' | 'number' | 'punct-close' | 'keyword' | null(行首)
 
         function fillTo(end) {
-            // 把 src[i..end) 原样追加
-            for (; i < end; i++) out.push(src.charAt(i));
+            for (; i < end; i++) {
+                var c = src.charAt(i);
+                out.push(c);
+                if (isLineEnd(c)) {
+                    if (c !== '\n' || src.charAt(i - 1) !== '\r') line++;
+                    lineStart = out.length;
+                }
+            }
         }
+
+        // 文件头的 BOM 保留字符偏移，不占用指令列。
+        if (src.charCodeAt(0) === 0xFEFF) fillTo(1);
 
         while (i < n) {
             var ch = src.charAt(i);
-            var code = src.charCodeAt(i);
 
             // 换行：行号推进，重置行首状态
-            if (ch === '\n' || ch === '\r') {
-                out.push(ch);
-                if (ch === '\r' && src.charAt(i + 1) === '\n') { out.push('\n'); i++; }
-                i++;
-                line++;
-                lineStart = out.length;
+            if (isLineEnd(ch)) {
+                fillTo(i + 1);
                 prevType = null;
                 continue;
             }
@@ -94,7 +102,7 @@
             // 缩进的 # 形态不在此处理——不剥离，交 parser 报 SyntaxError（fail-closed）。
             if (ch === '#' && prevType === null) {
                 var k = i - 1;
-                var atLineStart = (k < 0) || (src.charAt(k) === '\n' || src.charAt(k) === '\r');
+                var atLineStart = k < 0 || (k === 0 && src.charCodeAt(0) === 0xFEFF) || isLineEnd(src.charAt(k));
                 if (atLineStart) {
                     var name = '#' + readDirectiveName(src, i + 1);
                     if (REJECT_DIRECTIVES[name]) {
@@ -104,8 +112,8 @@
                     if (STRIP_DIRECTIVES[name]) {
                         // 剥离本指令词（到行尾前保留换行，词长以空白填充，行号零漂移）
                         var j2 = i + name.length;
-                        while (j2 < n && src.charAt(j2) !== '\n' && src.charAt(j2) !== '\r') j2++;
-                        for (var w = i; w < j2; w++) out.push(w < i + name.length ? ' ' : ' ');
+                        while (j2 < n && !isLineEnd(src.charAt(j2))) j2++;
+                        for (var w = i; w < j2; w++) out.push(' ');
                         i = j2;
                         prevType = null;
                         continue;
@@ -117,7 +125,7 @@
             // 行注释：检查 //@include 家族；注释内 # 为普通字符
             if (ch === '/' && src.charAt(i + 1) === '/') {
                 var cend = i + 2;
-                while (cend < n && src.charAt(cend) !== '\n' && src.charAt(cend) !== '\r') cend++;
+                while (cend < n && !isLineEnd(src.charAt(cend))) cend++;
                 var commentText = src.slice(i, cend);
                 var hitCommentDirective = null;
                 for (var cd in REJECT_COMMENT_DIRECTIVES) {
@@ -136,11 +144,7 @@
             if (ch === '/' && src.charAt(i + 1) === '*') {
                 var bend = src.indexOf('*/', i + 2);
                 if (bend < 0) bend = n; else bend += 2;
-                for (var b = i; b < bend; b++) {
-                    if (src.charAt(b) === '\n') line++;
-                    out.push(src.charAt(b));
-                }
-                i = bend;
+                fillTo(bend);
                 prevType = 'punct-close';
                 continue;
             }
@@ -170,7 +174,7 @@
                     else if (rc === '[') { inClass = true; rend++; }
                     else if (rc === ']') { inClass = false; rend++; }
                     else if (rc === '/' && !inClass) break;
-                    else if ((rc === '\n' || rc === '\r') && !inClass) break; // 跨行即非正则
+                    else if (isLineEnd(rc)) break;
                     else rend++;
                 }
                 if (rend < n && src.charAt(rend) === '/') {

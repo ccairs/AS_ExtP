@@ -87,6 +87,7 @@
     // ── input 节点辅助函数（ctx 提供 canvasIndex 的能力）──
 
     function _inputClear(node, ctx) {
+        if (!ctx.beginInputChange(node)) return;
         node.params = node.params || {};
         node.params.path = null;
         if (ctx.renderNode) ctx.renderNode(node.id);
@@ -97,12 +98,14 @@
     }
 
     function _inputPickFile(node, ctx) {
+        var current = ctx.beginInputChange(node);
+        if (!current) return;
         var inp = document.createElement('input');
         inp.type = 'file';
         inp.accept = node.type === 'videoInput' ? 'video/*' : 'image/*';
         inp.addEventListener('change', function () {
             var file = inp.files && inp.files[0];
-            if (!file) return;
+            if (!file || !current()) return;
             _inputHandleFile(node, ctx, file);
         });
         inp.click();
@@ -125,6 +128,7 @@
     }
 
     function _inputHandleFile(node, ctx, file) {
+        if (!ctx.beginInputChange(node)) return;
         var path = file.path;
         if (path) {
             if (ctx.setInputNodePath) ctx.setInputNodePath(node.id, path);
@@ -138,7 +142,10 @@
         var ctrl = ctx.getController ? ctx.getController() : null;
         if (!ctrl) { if (global.AEToast) AEToast.warn(AEI18n.t('AE IO 未就绪')); return; }
         if (!ctx.readClipboardImage) { if (global.AEToast) AEToast.warn(AEI18n.t('剪贴板不可用')); return; }
-        ctx.readClipboardImage().then(function (res) {
+        var current = ctx.beginInputChange(node);
+        if (!current) return;
+        return ctx.trackInputWrite(ctx.readClipboardImage().then(function (res) {
+            if (!current()) return;
             // 契约：{ file: File } 或 { path: 绝对路径 }；旧浏览器通道直接返回 File，做兼容
             if (res && typeof res.arrayBuffer === 'function') res = { file: res };
             if (res && res.path) {
@@ -162,20 +169,24 @@
             if (!path) throw new Error('无法生成保存路径');
             return ctrl.writeBlobToFile(file, path).then(function () { return path; });
         }).then(function (path) {
-            if (ctx.setInputNodePath) ctx.setInputNodePath(node.id, path);
+            if (!path || !current() || !ctx.setInputNodePath || !ctx.setInputNodePath(node.id, path)) return;
             if (global.AEToast) AEToast.success(AEI18n.t('已粘贴'));
         }).catch(function (e) {
+            if (!current()) return;
             console.warn('[ComfyUI Canvas] 粘贴失败:', e && e.message);
             if (global.AEToast) AEToast.error(AEI18n.t('粘贴失败: ') + (e && e.message || AEI18n.t('请用拖拽或点击选择')));
-        });
+        }));
     }
 
     function _inputCapture(node, ctx) {
         if (!ctx.checkOutputReady || !ctx.checkOutputReady()) return;
         var ctrl = ctx.getController ? ctx.getController() : null;
         if (!ctrl || !ctrl.captureCurrentFrame) { if (global.AEToast) AEToast.warn(AEI18n.t('截帧不可用')); return; }
+        var current = ctx.beginInputChange(node);
+        if (!current) return;
         if (global.AEToast) AEToast.info(AEI18n.t('截取 AE 帧…'));
-        ctrl.captureCurrentFrame().then(function (file) {
+        return ctx.trackInputWrite(ctrl.captureCurrentFrame().then(function (file) {
+            if (!current()) return;
             // captureCurrentFrame 返回 File 对象，有 .name/.type，没有 .filePath/.blob
             if (!file || !(file instanceof File)) throw new Error('截帧返回空');
             var ext = (file.name.split('.').pop() || 'png').toLowerCase();
@@ -183,12 +194,13 @@
             if (!dest) throw new Error('无法生成保存路径');
             return ctrl.writeBlobToFile(file, dest).then(function () { return dest; });
         }).then(function (path) {
-            if (ctx.setInputNodePath) ctx.setInputNodePath(node.id, path);
+            if (!path || !current() || !ctx.setInputNodePath || !ctx.setInputNodePath(node.id, path)) return;
             if (global.AEToast) AEToast.success(AEI18n.t('已截帧'));
         }).catch(function (e) {
+            if (!current()) return;
             console.warn('[ComfyUI Canvas] 截帧失败:', e && e.message);
             if (global.AEToast) AEToast.error(AEI18n.t('截帧失败: ') + (e && e.message || ''));
-        });
+        }));
     }
 
     // 供 videoInputNode 复用

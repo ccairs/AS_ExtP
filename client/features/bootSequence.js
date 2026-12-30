@@ -11,6 +11,7 @@
     var _phase2 = null;
     var _finished = false;
     var _dismissed = false;
+    var _replaying = false;
 
     var MIN_DISPLAY_MS = 900;   // 最小展示时长：从首次 setProgress 起算
     var _firstProgressAt = 0;
@@ -38,10 +39,19 @@
     }
 
     // bootstrap 全部完成：等满足最小展示时长后切 phase2 → dismiss
-    function finish(onStaggerCard) {
+    function finish(onStaggerCard, options) {
         if (!_boot && !_resolve()) return;
+        var manifest = global.SCRIPTS_MANIFEST;
+        var failed = options && options.failed;
+        if (failed || (!_replaying && manifest && manifest.fastStartup)) {
+            _finished = true;
+            _dismissed = true;
+            _boot.classList.add('done');
+            return;
+        }
         if (_finished) return;
         _finished = true;
+        if (manifest && manifest.markReady) manifest.markReady();
         if (_fill) _fill.style.width = '100%';
         if (_status) _status.textContent = 'ALL SYSTEMS ACTIVE';
 
@@ -78,6 +88,7 @@
     // 重置内部状态，供彩蛋 bootNow 重播使用
     // 不重置 DOM 类（bootNow 自己已处理），只清模块级 _finished/_dismissed 锁
     function replay() {
+        _replaying = true;
         _finished = false;
         _dismissed = false;
         _firstProgressAt = 0;

@@ -134,8 +134,7 @@
             getActiveCm: function () { return chatViewHelpers.getActiveCm(); },
             // 记账/落盘/恢复的数据源（不传时 helper 回落缺省单例 = 单 Agent 路径）
             getTokenStats: function () { return _statsStore(); },
-            // 消息落盘的覆盖守卫：团队 lane 的历史回读失败时拒绝覆写原文件
-            //（判据实现见 _adoptWriteBlocked；单 Agent 路径该判据恒 false，行为不变）
+            // 会话已删除或历史未能完整加载时，禁止用当前视图覆盖落盘内容。
             isSessionWriteBlocked: function () { return _adoptWriteBlocked(); },
             view: view
         });
@@ -514,13 +513,8 @@
             } catch (_) {}
         }
 
-        // getPreviewFrame 预览帧池的保留入口（agent / script 两条视觉钩子共用）。
-        // 帧读完**不删**，改为池内保留最新 30 张、超出才按最旧先删——
-        // Agent 可能复读同一张图（会话里再取一次同一路径），即删会让复读拿不到文件。
-        // 池口径来自 AETempSweep.previewFrameTargets（temp/ae-tools 主目录 + temp 根回退目录，
-        // 两目录合计最新 30 张）；数据目录拿不到时退化为「本帧所在目录」单目标（同一命名模式）。
-        // 清理是尽力而为的后台动作：不 await、不抛（失败留给 ae-tools 的兜底清扫）。
-        function _retainPreviewFramePool(framePath) {
+        // 预览帧保留池只使用已配置的数据目录。
+        function _retainPreviewFramePool() {
             try {
                 var sweep = global.AETempSweep;
                 if (!sweep || typeof sweep.retainNewest !== 'function'
@@ -531,12 +525,7 @@
                         ? global.AEShared.getDataDir() : null;
                     if (dd && dd.dir) targets = sweep.previewFrameTargets(dd.dir);
                 } catch (_) {}
-                if (!targets) {
-                    var fp = String(framePath || '');
-                    var dir = fp.replace(/[\\\/][^\\\/]*$/, '');
-                    if (!dir || dir === fp) return;   // 无目录成分（相对名/空串）→ 不猜路径
-                    targets = [{ dir: dir, match: sweep.AE_PREVIEW_MATCH }];
-                }
+                if (!targets) return;
                 var p = sweep.retainNewest({ targets: targets, keep: sweep.AE_PREVIEW_KEEP });
                 if (p && typeof p.catch === 'function') p.catch(function () {});
             } catch (_) {}
@@ -627,6 +616,26 @@
         // state.sessionId 已是 agent 会话，getActiveCm() 按 settings 返回 script cm，
         // 下一条消息静默写进 script 会话。入口同步置位、try/finally 释放。
         var _modeSwitching = false;
+        var _pendingSwitch = null;
+        var _switchCount = 0;
+        var _resolveSwitch = null;
+
+        // 删除、切换和团队回读共享等待点，最后一个操作结束后再投递。
+        function _beginSwitch() {
+            if (!_pendingSwitch) _pendingSwitch = new Promise(function (resolve) { _resolveSwitch = resolve; });
+            _switchCount++;
+            var ended = false;
+            return function () {
+                if (ended) return;
+                ended = true;
+                if (--_switchCount) return;
+                var finish = _resolveSwitch;
+                _pendingSwitch = _resolveSwitch = null;
+                finish();
+                if (_askDef && _askDef.recheckPending) _askDef.recheckPending();
+            };
+        }
+        var _deletingSessions = 0;
         // 消息编辑互斥锁。editUserMessage
         // 入口守卫通过后的 gather/读图/showConfirm 的 await 窗口内不设 state.busy
         // （busy 要到 _runUserRequest 才置位），期间 submitUserInput 照常放行会并发
@@ -677,6 +686,37 @@
         // （判定见 Script 分支 finally）。不用「嵌套深度计数」是因为深度必须在 finally 尾部
         // 归还，finally 中部一旦抛异常就会永久泄漏 → 完成音从此静默；序号只增不还，无此风险。
         var _reqRunSeq = 0;
+        var _canDrainAnswers = false;
+        var _askDef = null;
+
+        // 每个控制器只处理本会话的提问。异步回答与手动发送共享追加队列和空闲起轮流程。
+        function _takeQueuedAnswers(queue, destination) {
+            for (var i = queue.length - 1; i >= 0; i--) {
+                if (!queue[i] || !queue[i].questionId) continue;
+                var answer = queue.splice(i, 1)[0];
+                if (destination) destination.unshift(answer);
+            }
+        }
+
+        function _cancelQuestion(reason, cause) {
+            if (_askDef && _askDef.cancelPending) _askDef.cancelPending(reason);
+            if (cause !== 'forced-send') {
+                _takeQueuedAnswers(_injectQueue);
+                _takeQueuedAnswers(_deferQueue);
+            }
+        }
+
+        function _finishAnswerQueue() {
+            _canDrainAnswers = false;
+            // 优先消息单独发送完毕后，暂存的回答需要唤醒模型，普通消息仍保持排队。
+            _takeQueuedAnswers(_deferQueue, _injectQueue);
+        }
+
+        function _submitAnswer(reply, sid, origin) {
+            var display = AEI18n.t('回答「{question}」', { question: reply.question }) + '\n' + reply.answer;
+            var text = '[askUser] ' + JSON.stringify(reply);
+            return apiActions.injectSystemMessage(text, null, sid, null, origin, { displayText: display, questionId: reply.questionId });
+        }
         var _goalDriver = null;
         function _goalState() { return global.AEEngine && global.AEEngine.goalState; }
         function _goalSupported() {
@@ -723,8 +763,8 @@
         // 而它只在轮收尾/派发器复查点复位——空闲残留不代表有活要停，唯一有意义的清理窗口是
         // _stopping（下面已判）。把它算进空闲会让 goal 在团队新会话里永久起不了轮。
         function _goalIdleNow() {
-            if (state.busy || state.restoring || _stopping
-                || _switching || _adoptRestoring > 0 || _msgActionBusy) return false;
+            if (state.busy || state.restoring || _stopping || (apiActions && apiActions.isCompressing())
+                || _switching || _deletingSessions || _adoptWriteBlocked() || _msgActionBusy) return false;
             if (typeof inputDispatch !== 'undefined' && inputDispatch
                 && typeof inputDispatch.getDispatching === 'function') {
                 return !inputDispatch.getDispatching();
@@ -1585,21 +1625,23 @@
         //     supported 兜底；团队执行 lane 还有 lanes.js 的 execLaneToolFilter 一道。
         _registerGoalTools();
 
-        // ── 提问工具 askUser ──────────────────────────────────────
-        // 交互面是聊天流内联问答卡（view.appendAskUser），不是模态弹窗：模态是模块级单例、
-        // 无 lane 标识、停止也不关闭，团队/多通道同时提问会串队（设计见
-        // 上文所述的成因）。
-        // 每个 runtime 各注册一次（handler 走逐 runtime 绑定表）：执行者身份不支持时
-        // handler 返回 unavailable 且不落卡片——共享注册表 last-wins，若靠「别的 runtime
-        // 不注册」来挡，回落到的那份 handler 会把卡片画进别人的会话。
-        // 可见性另由三处收窄：team/lanes.js 的 execLaneToolFilter（执行 lane）、
-        // engine/bootstrap.js 的 _mkSubagentToolFilter（子 Agent）、_buildRoundTools 的
-        // 黑名单（团队主 Agent 通道）。
         if (toolRegistry && global.AEEngine && typeof global.AEEngine.createAskUserTool === 'function') {
-            var _askDef = global.AEEngine.createAskUserTool({
+            _askDef = global.AEEngine.createAskUserTool({
                 getView: function () { return view; },
                 getState: function () { return state; },
                 getSettings: function () { return getSettings(); },
+                submitAnswer: _submitAnswer,
+                getTurnOrigin: function () { return _turnOrigin; },
+                getActiveGoalId: function () { return _goal && _goal.phase === 'active' ? _goal.id : ''; },
+                isSwitching: function () { return !!_pendingSwitch; },
+                canSubmitAnswer: function (owner) {
+                    if (_pendingSwitch || _modeSwitching || _deletingSessions || _adoptWriteBlocked() || apiActions.isCompressing()) return false;
+                    // 立刻发送的续轮共用外层收尾锁，真正停止由 cancelPending 和当前中止信号处理。
+                    return (state.busy && _canDrainAnswers && _turnOrigin === owner) || _goalIdleNow();
+                },
+                onDeliveryError: function () {
+                    if (opts.showStatus) opts.showStatus(AEI18n.t('回答发送失败，请检查当前会话。'), 'error');
+                },
                 isTeamMode: opts.isTeamMode,
                 isSubagent: opts.isSubagent === true,
                 getLaneId: function () { return getLaneId(); }
@@ -2156,8 +2198,8 @@
         for (var i = 0; i < evs.length; i++) count += (evs[i] && evs[i].count) || 0;
         if (!count) return;
         if (typeof opts.showStatus === 'function') {
-            // 只留用户能做的事与事实：删掉「本轮起优先改用摘要压缩」
-            // ——那是引擎内部策略，用户既不能验证也无对应动作。
+            // 裁剪提示包含归档数量和查阅入口。
+
             opts.showStatus(AEI18n.t('⚠ 上下文已达上限，已裁剪 {n} 条最早的消息（已归档，可用 read_early_history 回顾）', { n: count }),
                 'warn', { autoHideMs: 8000 });
         }
@@ -2177,7 +2219,7 @@
     function _beepRoundEnd(endKind) {
         if (typeof aeBeep !== 'function') return;
         var kind = endKind || 'clean';
-        aeBeep(kind === 'limit' ? 'warn' : (kind === 'error' ? 'error' : 'done'));
+        aeBeep(kind === 'limit' ? 'warn' : (kind === 'error' ? 'error' : 'done'), kind);
     }
     function _finalizeRound(endKind) {
         state.busy = false;
@@ -2667,11 +2709,11 @@
                             }
                             // 按当前轮起点插入而非追加：被中断这一轮属于「打断消息」之前
                             //（顺序问题与依据见 _roundStart*Idx 的定义处）
-                            // 重绘判据取**插入前**的 UI 侧长度（state.messages 不参与裁剪、
-                            // 重绘判据取**插入前**的 UI 侧长度（state.messages 不参与裁剪、
-                            // 只增不减）与轮初 UI 下标比对——旧判据用会被裁剪的 cm 长度，长会话下
-                            // 裁剪 K ≥ 当前轮新增时恒 false，中间插入画不出来、末条被重复追加；
-                            // 取插入后的长度会因自身 +1 而恒真，导致纯停止也每次全量重绘。
+                            // 会话裁剪可能改变消息下标，插入时根据消息引用重新定位。
+                            // 判断是否重绘时，比较插入前的界面消息数与会话开始本次请求时的界面下标。
+                            // 上下文会被裁剪，不能用它的长度推断界面上新增的消息数。
+
+
                             var _stateLenBeforeInsert = state.messages.length;
                             _spliceAt(state.messages, _roundStartUiIdx,
                                 { role: 'assistant', text: _abortContent, reasoningContent: _abortReasoning, createdAt: Date.now(), _llm: true });
@@ -2700,8 +2742,8 @@
                             if (_errListEl) view.finalizeReasoningStream(_errListEl);
                         }
                         // 同 abort 分支：按当前轮起点插入（网络错误前若有打断消息落库，追加会错序）。
-                        // UI 侧长度取插入前，理由见 abort 分支注释。
-                        // UI 侧长度取插入前，理由见 abort 分支注释。
+                        // 会话裁剪可能改变消息下标，插入时根据消息引用重新定位。
+                        // 插入前读取界面消息数，保持与中止请求时相同的重绘条件。
                         var _stateLenBeforeInsert = state.messages.length;
                         _spliceAt(state.messages, _roundStartUiIdx,
                             { role: 'assistant', text: accumulatedContent, reasoningContent: state.streamingReasoning || '', createdAt: Date.now(), _llm: true });
@@ -2869,6 +2911,8 @@
                     var _action = (tr.toolName === 'executeExtendScript' && tr.args && tr.args.action) ? tr.args.action : '';
                     var _uiToolMsg = {
                         role: 'tool',
+                        createdAt: (_grpLastCm && _grpLastCm.createdAt) || Date.now(),
+                        toolCallId: tr.toolCallId,
                         toolName: tr.toolName,
                         detail: toolDetail,
                         success: tr.success,
@@ -2888,7 +2932,9 @@
                             var _rcArgs = argParsing.safeParseArgs(rc.function.arguments);
                             _grpLastCm = _pushToolResultToCm(chatViewHelpers.getActiveCm(), _grpAnchorCm, _grpLastCm,
                                 rc.id, rc.function.name, '[stopped]', '已停止', { success: false, args: _rcArgs });
-                            var _uiStoppedMsg = { role: 'tool', toolName: rc.function.name, detail: '已停止', success: false, args: _rcArgs };
+                            var _uiStoppedMsg = { role: 'tool', toolName: rc.function.name, toolCallId: rc.id,
+                                createdAt: (_grpLastCm && _grpLastCm.createdAt) || Date.now(),
+                                detail: '已停止', success: false, args: _rcArgs };
                             if (_pushToolMsgAnchored(state.messages, _grpAnchorUi, _grpLastUi, _uiStoppedMsg)) _forceFullRerenderNow();
                             _grpLastUi = _uiStoppedMsg;
                         }
@@ -2922,9 +2968,7 @@
 
                 // ── Vision hook: 截图/读图工具触发图片注入 ──
                 var _d = (global.AEAgentApp && global.AEAgentApp.debugLog) || function () {};
-                var filePaths = [];
-                var filePathSources = []; // 与 filePaths 一一对应：'getPreviewFrame' 或 'read_image'，用于区分注入文案
-                var filePurpose = []; // 与 filePaths 一一对应：工具调用时主 LLM 传入的 purpose 需求提示词
+                var visionFiles = [];
                 var directImageDataUrls = []; // getShaderPreview：canvas 截图直出 data URL，不经文件 I/O
                 var directImagePurposes = []; // 与 directImageDataUrls 一一对应：本次分析该截图的需求提示词
                 for (var pi = 0; pi < toolResults.length; pi++) {
@@ -2936,9 +2980,7 @@
                                 ' fileSize=' + (parsedPath && parsedPath.fileSize) +
                                 ' iendVerified=' + (parsedPath && parsedPath.iendVerified));
                             if (parsedPath && parsedPath.filePath) {
-                                filePaths.push(parsedPath.filePath);
-                                filePathSources.push(pr.toolName);
-                                filePurpose.push(intentValidation.resolvePurpose(pr.args));
+                                visionFiles.push({ payload: parsedPath, source: pr.toolName, purpose: intentValidation.resolvePurpose(pr.args) });
                             }
                         } catch (_) {}
                     } else if (pr.toolName === 'analyzeImage' && pr.success !== false) {
@@ -2947,9 +2989,7 @@
                         try {
                             var parsedAnalyze = JSON.parse(pr.content || '{}');
                             if (parsedAnalyze && parsedAnalyze.attachImage === true && parsedAnalyze.filePath) {
-                                filePaths.push(parsedAnalyze.filePath);
-                                filePathSources.push('analyzeImage');
-                                filePurpose.push(intentValidation.resolvePurpose(pr.args));
+                                visionFiles.push({ payload: parsedAnalyze, source: pr.toolName, purpose: intentValidation.resolvePurpose(pr.args) });
                             }
                         } catch (_) {}
                     } else if (pr.toolName === 'getShaderPreview' && pr.success !== false) {
@@ -2964,10 +3004,10 @@
                     }
                 }
 
-                if (filePaths.length > 0) {
+                if (visionFiles.length > 0) {
                     var imageParts = [];
                     var imageSources = []; // 与 imageParts 一一对应，记录来源工具名用于生成上下文文案
-                    var imagePurpose = []; // 与 imageParts 一一对应：本次分析该图片的需求提示词
+                    var _proxyItems = [];
                     // 停止信号传播到本地媒体轮询链——旧 loop 每图烧满
                     // 30×200ms 轮询（≈6s/图），_stopping 窗口内新消息入队滞留数十秒。
                     function _visionAbortRequested() {
@@ -2976,10 +3016,11 @@
                         return false;
                     }
                     var _firstTmpPreviewPath = null;   // 当前轮第一个临时预览帧：读完按池裁剪（不即删）
-                    for (var fi = 0; fi < filePaths.length; fi++) {
+                    for (var fi = 0; fi < visionFiles.length; fi++) {
                         // 停止后不再读取后续图片
                         if (_visionAbortRequested()) break;
-                        var fp = filePaths[fi];
+                        var visionFile = visionFiles[fi];
+                        var fp = visionFile.payload.filePath;
                         _d('Vision-HOOK', 'readImageStable, filePath=' + fp);
                         // 判定是否为临时预览帧：读完**不删**（Agent 可能复读同一张图），
                         // 改为当前轮结束后把预览帧池裁到最新 30 张（见 _retainPreviewFramePool）
@@ -2991,11 +3032,11 @@
                             if (serverResult && serverResult.success && serverResult.base64) {
                                 _d('Vision-HOOK', '稳定读取完成, size=' + serverResult.size + ' mime=' + serverResult.mime);
                                 var pngUrl = 'data:' + (serverResult.mime || 'image/png') + ';base64,' + serverResult.base64;
-                                var finalUrl = await mediaReaders.convertPngToJpegViaCanvas(pngUrl);
-                                _d('Vision-HOOK', 'Canvas→JPEG, 转换后长度: ' + finalUrl.length);
-                                imageParts.push({ type: 'image_url', image_url: { url: finalUrl } });
-                                imageSources.push(filePathSources[fi]);
-                                imagePurpose.push(filePurpose[fi]);
+                                var prepared = await mediaReaders.prepareVisionImage(pngUrl, visionFile.source, visionFile.payload, visionFile.purpose);
+                                _d('Vision-HOOK', 'Canvas→JPEG, 转换后长度: ' + prepared.url.length);
+                                imageParts.push({ type: 'image_url', image_url: { url: prepared.url } });
+                                imageSources.push(visionFile.source);
+                                _proxyItems.push(prepared);
                             } else {
                                 _d('Vision-HOOK', '读取失败或超时');
                             }
@@ -3004,7 +3045,7 @@
                         }
                     }
                     // 预览帧池裁剪：超出 30 张才删最旧的（读完即删会让 Agent 复读不到同一张图）
-                    if (_firstTmpPreviewPath) _retainPreviewFramePool(_firstTmpPreviewPath);
+                    if (_firstTmpPreviewPath) _retainPreviewFramePool();
 
                     if (imageParts.length > 0) {
                         var _canSee = global.AE_LLM && global.AE_LLM.supportsVision && (global.AE_LLM.supportsVision(_visionModelName, visionPlatform) || global.AE_LLM.supportsVision(model, visionPlatform));
@@ -3018,15 +3059,9 @@
                             : (_imgHasCompShot
                                 ? '以上是AE合成截图。请根据画面信息完成用户需求，如果已完成请直接回复确认结果。'
                                 : '以上是用户读取的图片。请根据图片信息完成用户需求。');
+                        _imgHintText += mediaReaders.gridNotes(_proxyItems);
                         if (_hasVisionProxy) {
                             // 视觉代理优先：配置了视觉代理时，无论主模型是否支持视觉，都用视觉模型生成中文描述
-                            var _proxyItems = [];
-                            for (var di = 0; di < imageParts.length; di++) {
-                                if (imageParts[di] && imageParts[di].type === 'image_url' && imageParts[di].image_url) {
-                                    var _imgHint = (imageSources[di] === 'getPreviewFrame' || imageSources[di] === 'analyzeImage') ? 'AE 合成截图' : '用户读取的图片';
-                                    _proxyItems.push({ url: imageParts[di].image_url.url, hint: _imgHint, purpose: imagePurpose[di] });
-                                }
-                            }
                             var _proxyResults = await visionProxy.describeImagesViaVisionProxy(_proxyItems);
                             // 逐项对齐原始下标（同视频路径的处理）——过滤 null 压缩
                             // 重编号使部分失败时【图片 N】序号错位、失败图凭空消失。
@@ -3878,9 +3913,7 @@
                 // 工具结果已通过 state.messages → renderMessages 渲染，无需额外追加 DOM。
 
                 // ── Vision hook: read_image/getPreviewFrame 成功执行后注入图片 ──
-                var sFilePaths = [];
-                var sFilePathSources = []; // 与 sFilePaths 一一对应：'getPreviewFrame' 或 'read_image'，用于区分注入文案
-                var sFilePurpose = []; // 与 sFilePaths 一一对应：工具调用时主 LLM 传入的 purpose 需求提示词
+                var sVisionFiles = [];
                 for (var ri = 0; ri < sToolResults.length; ri++) {
                     var sr = sToolResults[ri];
                     var _srAttach = false;
@@ -3892,15 +3925,13 @@
                         _srAttach = true;
                     }
                     if (_srAttach) {
-                        sFilePaths.push(sr.parsed.filePath);
-                        sFilePathSources.push(sr.toolName);
-                        sFilePurpose.push(intentValidation.resolvePurpose(sr.args));
+                        sVisionFiles.push({ payload: sr.parsed, source: sr.toolName, purpose: intentValidation.resolvePurpose(sr.args) });
                     }
                 }
-                if (sFilePaths.length > 0) {
+                if (sVisionFiles.length > 0) {
                     var sImageParts = [];
                     var sImageSources = []; // 与 sImageParts 一一对应，记录来源工具名用于生成上下文文案
-                    var sImagePurpose = []; // 与 sImageParts 一一对应：本次分析该图片的需求提示词
+                    var _sProxyItems = [];
                     // 停止信号传播到本地媒体轮询链（script 模式同款）——
                     // 停止后旧 loop 不再逐图烧满轮询，_stopping 窗口内新消息不再滞留。
                     function _sVisionAbortRequested() {
@@ -3909,10 +3940,11 @@
                         return false;
                     }
                     var _sFirstTmpPreviewPath = null;   // 当前轮第一个临时预览帧：读完按池裁剪（不即删）
-                    for (var fi = 0; fi < sFilePaths.length; fi++) {
+                    for (var fi = 0; fi < sVisionFiles.length; fi++) {
                         // 停止后不再读取后续图片
                         if (_sVisionAbortRequested()) break;
-                        var sfp = sFilePaths[fi];
+                        var sVisionFile = sVisionFiles[fi];
+                        var sfp = sVisionFile.payload.filePath;
                         _d('Vision-HOOK', 'readImageStable, filePath=' + sfp);
                         // 判定是否为临时预览帧：读完**不删**（Agent 可能复读同一张图），
                         // 改为当前轮结束后把预览帧池裁到最新 30 张（见 _retainPreviewFramePool）
@@ -3924,11 +3956,11 @@
                             if (sResult && sResult.success && sResult.base64) {
                                 _d('Vision-HOOK', '稳定读取完成, size=' + sResult.size + ' b64Len=' + sResult.base64.length + ' mime=' + sResult.mime);
                                 var sPngUrl = 'data:' + (sResult.mime || 'image/png') + ';base64,' + sResult.base64;
-                                var sFinalUrl = await mediaReaders.convertPngToJpegViaCanvas(sPngUrl);
-                                _d('Vision-HOOK', 'Canvas→JPEG, 转换后长度: ' + sFinalUrl.length);
-                                sImageParts.push({ type: 'image_url', image_url: { url: sFinalUrl } });
-                                sImageSources.push(sFilePathSources[fi]);
-                                sImagePurpose.push(sFilePurpose[fi]);
+                                var sPrepared = await mediaReaders.prepareVisionImage(sPngUrl, sVisionFile.source, sVisionFile.payload, sVisionFile.purpose);
+                                _d('Vision-HOOK', 'Canvas→JPEG, 转换后长度: ' + sPrepared.url.length);
+                                sImageParts.push({ type: 'image_url', image_url: { url: sPrepared.url } });
+                                sImageSources.push(sVisionFile.source);
+                                _sProxyItems.push(sPrepared);
                             } else {
                                 _d('Vision-HOOK', '读取失败或超时');
                             }
@@ -3937,7 +3969,7 @@
                         }
                     }
                     // 预览帧池裁剪：超出 30 张才删最旧的（读完即删会让 Agent 复读不到同一张图）
-                    if (_sFirstTmpPreviewPath) _retainPreviewFramePool(_sFirstTmpPreviewPath);
+                    if (_sFirstTmpPreviewPath) _retainPreviewFramePool();
                     if (sImageParts.length > 0) {
                         var sCanSee = global.AE_LLM && global.AE_LLM.supportsVision && (global.AE_LLM.supportsVision(_visionModelName, _scriptVisionPlatform) || global.AE_LLM.supportsVision(model, _scriptVisionPlatform));
                         _d('Vision-HOOK', '注入检查: _visionModelName=' + _visionModelName + ' model=' + model + ' platform=' + _scriptVisionPlatform + ' supports=' + !!sCanSee + ' images=' + sImageParts.length + ' hasProxy=' + _hasVisionProxy);
@@ -3950,15 +3982,9 @@
                             : (_sHasCompShot
                                 ? '以上是AE合成截图。请根据画面信息完成用户需求。'
                                 : '以上是用户读取的图片。请根据图片内容完成用户需求。');
+                        _sImgHintText += mediaReaders.gridNotes(_sProxyItems);
                         if (_hasVisionProxy) {
                             // 视觉代理优先：配置了视觉代理时，无论主模型是否支持视觉，都用视觉模型生成中文描述
-                            var _sProxyItems = [];
-                            for (var sdi = 0; sdi < sImageParts.length; sdi++) {
-                                if (sImageParts[sdi] && sImageParts[sdi].type === 'image_url' && sImageParts[sdi].image_url) {
-                                    var _sImgHint = (sImageSources[sdi] === 'getPreviewFrame' || sImageSources[sdi] === 'analyzeImage') ? 'AE 合成截图' : '用户读取的图片';
-                                    _sProxyItems.push({ url: sImageParts[sdi].image_url.url, hint: _sImgHint, purpose: sImagePurpose[sdi] });
-                                }
-                            }
                             var _sPResults = await visionProxy.describeImagesViaVisionProxy(_sProxyItems);
                             // 逐项对齐原始下标（与视频路径一致）——过滤 null 压缩
                             // 重编号使部分失败时【图片 N】序号错位、失败图凭空消失。
@@ -4037,12 +4063,16 @@
             } catch (_) {}
         }
 
+        function _hasBackgroundAppends(store, id) {
+            return typeof store.hasBackgroundAppends === 'function' && store.hasBackgroundAppends(id);
+        }
+
         // _internal：仅 switchMode 自身的流程调用时传 true——见下方 _modeSwitching 守卫。
         async function switchSession(sessionId, _internal) {
             var _t0 = (typeof performance === 'object' && performance.now) ? performance.now() : Date.now();
             function _t(label) { console.log('[切换耗时] ' + label + ' +' + Math.round(((typeof performance === 'object' && performance.now) ? performance.now() : Date.now()) - _t0) + 'ms'); }
             // _stopping：停止清理窗口内禁止切换，防旧 loop 的部分回复/已停止消息写入新会话
-            if (state.busy || _stopping) return { ok: false, reason: 'busy' };
+            if (state.busy || _stopping || apiActions.isCompressing() || _deletingSessions) return { ok: false, reason: 'busy' };
             // 并发切换锁：快速连点时第二个切换直接拒，防交错写 contextManager
             if (_switching) return { ok: false, reason: 'busy' };
             // 模式切换（_modeSwitching）await 窗口内的外部会话切换直接拒。
@@ -4067,9 +4097,10 @@
             var store = chatViewHelpers.getActiveStore();
             var cm = chatViewHelpers.getActiveCm();
             var curId = cm.getSessionId();
-            if (curId === sessionId) return { ok: false, reason: 'same' };
+            if (curId === sessionId && _adoptReadFailedSid !== sessionId && !_hasBackgroundAppends(store, curId)) return { ok: false, reason: 'same' };
 
             _switching = true;
+            var finishSwitch = _beginSwitch();
             try {
             // 切走前持久化当前会话的 token 统计，否则 reset 后切回会归零。
             // 但 deleteSession 删除当前会话后会调本函数切到 next：此时 curId 已
@@ -4079,7 +4110,7 @@
             for (var i = 0; i < sessions.length; i++) {
                 if (sessions[i].id === curId) { curExists = true; break; }
             }
-            if (curExists) tokenStats.saveCurrentTokenStats();
+            if (curExists && curId !== sessionId) tokenStats.saveCurrentTokenStats();
 
             // 切走前确保当前会话 plan 已写盘（fire-and-forget 的 pending save 在此 await）
             await planTracking.flushPlan();
@@ -4089,8 +4120,10 @@
             var _curMsgs = null;
             if (curExists) {
                 _curMsgs = cm.exportMessages();
-                await store.save(curId, _curMsgs);
-                await store.flush();  // 切出会话立即落盘，面板随后直接关闭也不丢
+                if (!_adoptWriteBlocked() && !_hasBackgroundAppends(store, curId)) {
+                    await store.save(curId, _curMsgs);
+                    await store.flush();
+                }
             }
 
             cm.setSessionId(sessionId);
@@ -4101,7 +4134,9 @@
 
             sessionLoadingUi.showSessionLoading(true);  // 异步读取会话期间显示加载指示
             _t('show loading');
-            var msgs = await store.load(sessionId);
+            var msgs;
+            try { msgs = await store.load(sessionId, { activate: true }); }
+            catch (_) { msgs = { __readFailed: true }; }
             _t('store.load 完成');
             // 读失败（文件在但读不出/通道 reject）时 load 返回哨兵——按空会话
             // 导入的话，切走时 store.save 会用空内容整包覆盖原文件，会话静默丢失。中止
@@ -4122,6 +4157,7 @@
                 msgs = cm.list();
             }
             cm.importMessages(msgs);
+                if (_adoptReadFailedSid === sessionId) _adoptReadFailedSid = null;
             cm.persist();
             _t('importMessages');
 
@@ -4178,6 +4214,7 @@
             return { ok: true };
             } finally {
                 _switching = false;
+                finishSwitch();
             }
         }
 
@@ -4267,7 +4304,30 @@
         // 世代号 / 闸门 / 读失败守卫的**声明**在文件上方（紧邻 _msgActionBusy，见那里的注释）——
         // switchSession 也要 bump 世代号，声明必须早于它。
         // 覆盖性写的守卫（注入 tokenStats.saveActiveSessionDebounced；见 controller/tokenStats.js）
+        function _activeSessionDeleted() {
+            var store = chatViewHelpers.getActiveStore();
+            var cm = chatViewHelpers.getActiveCm();
+            return !!(store && typeof store.isDeleted === 'function' && cm &&
+                typeof cm.getSessionId === 'function' && store.isDeleted(cm.getSessionId()));
+        }
+
+        function _canSubmitToSession() {
+            if (apiActions && apiActions.isManualCompressing()) {
+                if (typeof opts.showStatus === 'function') opts.showStatus(AEI18n.t('正在压缩上下文...'), 'info');
+                return false;
+            }
+            var switching = _switching || _modeSwitching || _deletingSessions || _adoptRestoring;
+            if (!switching && !_adoptWriteBlocked()) return true;
+            if (typeof opts.showStatus === 'function') {
+                opts.showStatus(switching
+                    ? AEI18n.t('正在切换会话，请稍候再发送')
+                    : AEI18n.t('当前会话不可写，请切换或新建会话后再发送'), 'warn');
+            }
+            return false;
+        }
+
         function _adoptWriteBlocked() {
+            if (_adoptRestoring > 0 || _activeSessionDeleted()) return true;
             if (!_adoptReadFailedSid) return false;
             var cmNow = chatViewHelpers.getActiveCm();
             if (!cmNow || typeof cmNow.getSessionId !== 'function') return false;
@@ -4302,58 +4362,44 @@
         // 回读驱动：store.load 是异步的（可达数百 ms），结果按世代号落地。
         function _restoreAdoptedSession(sid, store, cm) {
             var seq = ++_adoptSeq;
+            var finish = _beginSwitch();
             _adoptRestoring++;
-            // 保险（8s）：读挂住（通道不响应、文件锁）时**必须**把提交闸门放开——否则
-            // getSwitching() 恒 true ⇒ 发送键被永久锁死、文案还说「正在切换会话」（一句假话）。
-            // 到点只放闸门 + 告警，不导入任何东西（宁可这次历史不显示，也不能让面板不能发消息）。
             var settled = false;
-            var abandoned = false;   // 保险到点后置真：迟到的结果**不再导入**
-            var timer = null;
-            var done = function () {
+            var timer = setTimeout(function () { complete(null, 'timeout'); }, 8000);
+            function complete(msgs, error) {
                 if (settled) return;
                 settled = true;
-                if (timer) { clearTimeout(timer); timer = null; }
-                _adoptRestoring = Math.max(0, _adoptRestoring - 1);
-            };
-            timer = setTimeout(function () {
-                timer = null;
-                if (settled) return;
-                settled = true;
-                abandoned = true;
-                _adoptRestoring = Math.max(0, _adoptRestoring - 1);
-                console.warn('[Agent] 会话 ' + sid + ' 的历史回读超时（8s）：本次不导入（迟到结果也不再导入），提交闸门已放开');
-            }, 8000);
-            var p;
-            try { p = store.load(sid); } catch (e) { p = Promise.reject(e); }
-            Promise.resolve(p).then(function (msgs) {
-                done();
-                if (abandoned) return;                      // 保险已放闸：迟到结果不导入
-                if (seq !== _adoptSeq) return;              // 已被更新的切换取代：结果作废
-                if (cm.getSessionId() !== sid) return;      // 双保险
-                if (msgs && msgs.__readFailed) {
-                    _adoptReadFailedSid = sid;
-                    console.warn('[Agent] 会话 ' + sid + ' 的历史读取失败：本次不导入（保护原文件），'
-                        + '且新的消息不会覆盖它');
-                    if (typeof opts.showStatus === 'function') {
-                        opts.showStatus(AEI18n.t('会话历史读取失败：已保护原文件不被覆盖，请重试或检查磁盘'), 'error');
+                if (timer) clearTimeout(timer);
+                try {
+                    if (seq !== _adoptSeq || cm.getSessionId() !== sid) return;
+                    if (error || (msgs && msgs.__readFailed)) {
+                        _adoptReadFailedSid = sid;
+                        console.warn('[Agent] 会话 ' + sid + ' 的历史读取失败，暂停覆盖写入', error || '');
+                        if (typeof opts.showStatus === 'function') {
+                            opts.showStatus(AEI18n.t('会话历史读取失败：已保护原文件不被覆盖，请重试或检查磁盘'), 'error');
+                        }
+                        return;
                     }
-                    return;
+                    if (Array.isArray(msgs) && msgs.length) _applyAdoptedMessages(sid, cm, msgs);
+                    _adoptReadFailedSid = null;
+                } catch (e) {
+                    _adoptReadFailedSid = sid;
+                    console.warn('[Agent] 会话历史导入失败，暂停覆盖写入', e);
+                } finally {
+                    _adoptRestoring--;
+                    finish();
                 }
-                if (_adoptReadFailedSid === sid) _adoptReadFailedSid = null;
-                // null = 文件不存在（新会话）：界面已是空的，无需导入；非空则落地
-                if (Array.isArray(msgs) && msgs.length) _applyAdoptedMessages(sid, cm, msgs);
-            }, function (e) {
-                done();
-                if (seq !== _adoptSeq) return;
-                console.warn('[Agent] 会话 ' + sid + ' 的历史读取异常: ' + ((e && e.message) || e));
-            });
+            }
+            var p;
+            try { p = store.load(sid, { activate: true }); } catch (e) { p = Promise.reject(e); }
+            Promise.resolve(p).then(function (msgs) { complete(msgs); }, function (e) { complete(null, e || 'read failed'); });
         }
 
         function adoptSession(sid) {
             if (!_validAdoptSid(sid)) return { ok: false, reason: 'bad_sid', sid: sid };
             // 与 switchSession 同一组守卫（:2674-2676）：忙 / 停止清理窗口 / 切换窗口内拒绝。
             // binder 侧另有预检（team/sessionBinder.js:321-328），这里是「直调也安全」的第二道。
-            if (state.busy || _stopping || _switching) return { ok: false, reason: 'busy', sid: sid };
+            if (state.busy || _stopping || _switching || _modeSwitching || _deletingSessions || apiActions.isCompressing()) return { ok: false, reason: 'busy', sid: sid };
             var store = chatViewHelpers.getActiveStore();
             var cm = chatViewHelpers.getActiveCm();
             if (!cm) return { ok: false, reason: 'no_store', sid: sid, detail: 'no_cm' };
@@ -4368,6 +4414,7 @@
             }
             // ① cm.setSessionId(sid)：setSessionId 内部会清空消息内存态（对齐 :2725 之后
             //    :2745-2748 的「null = 新会话」分支）。store 的索引项已在上一步落好。
+            _cancelQuestion('session_changed');
             cm.setSessionId(sid);
             // ② 渲染计数与流式态归零（cm 侧 + view 侧都试；真实 cm 没有这两个方法，
             //    真实 view 有——与 switchSession :2778-2779 逐条对应）
@@ -4423,12 +4470,14 @@
         }
 
         async function createSession() {
-            if (state.busy || _stopping) return { ok: false, reason: 'busy' };
+            if (state.busy || _stopping || _deletingSessions || apiActions.isCompressing()) return { ok: false, reason: 'busy' };
             var store = chatViewHelpers.getActiveStore();
             // store.init() 异步读索引完成前 createSession 会因 _index 为 null 崩溃
             // （_index.sessions.push TypeError）。等待就绪后再建，已就绪时立即放行。
             // **有界**（见 _awaitStoreReady 注释）：读挂住时不能把会话菜单也挂死。
             await _awaitStoreReady(store);
+            if (store !== chatViewHelpers.getActiveStore() || state.busy || _stopping || _switching ||
+                _modeSwitching || _deletingSessions || apiActions.isCompressing()) return { ok: false, reason: 'busy' };
             // 就绪等待只是**尽力**：init 自身异常时 `_index` 仍是 null，此时 store 侧会显式拒绝
             // （sessionStore.createSession 的就绪守卫）。本函数对外是「返回结果体」的契约，
             // 不把异常抛给调用方（sessionSwitcher 的 .then 没有 rejection 分支，
@@ -4452,7 +4501,7 @@
             return { ok: true, session: session };
         }
 
-        async function deleteSession(sessionId) {
+        async function deleteSession(sessionId, guard) {
             // 补 _switching 入口守卫——删除的恰是在途切换的目标会话时（点了会话 A
             // 切换、菜单保持展开期间又点 A 的删除），await store.deleteSession 完成后
             // 在途 switchSession 会继续跑完：cm 已 setSessionId(A)，收尾 updateLastActive(A)
@@ -4462,24 +4511,37 @@
             // 模式切换窗口同理拒绝——本函数在 await store.deleteSession 之后
             // 依赖内部 switchSession 收尾；该窗口内并发删除会与 switchMode 的保存/收尾
             // 交错（文件已删而 cm 仍指向它），与既有「切换窗口拒绝删除」同一取舍。
-            if (state.busy || _stopping || _switching || _modeSwitching) return { ok: false, reason: 'busy' };
+            if (state.busy || _stopping || _switching || _modeSwitching || _adoptRestoring ||
+                _deletingSessions || apiActions.isCompressing() || inputDispatch.getDispatching() || _msgActionBusy) return { ok: false, reason: 'busy' };
             var store = chatViewHelpers.getActiveStore();
             if (store.listSessions().length <= 1) {
                 return { ok: false, reason: 'last_one' };
             }
-            await store.deleteSession(sessionId);
+            var finishDelete = _beginSwitch();
+            _deletingSessions++;
+            var deleted;
+            try {
+                deleted = await store.deleteSession(sessionId, guard);
+            } finally {
+                _deletingSessions--;
+                finishDelete();
+            }
+            if (deleted === false && store.getSession && store.getSession(sessionId)) return { ok: false, reason: 'delete_failed' };
             // 同步清理 localStorage 残留：context.js 的会话镜像键（两个 contextManager
             // 的镜像键同为 ae_agent_session_<sid>_v1 格式，一次 removeItem 即覆盖）
             // 注：plan 走 AEFS 文件持久化，由 store.deleteSession 同步清理 .plan.json
-            try { localStorage.removeItem('ae_agent_session_' + sessionId + '_v1'); } catch (_) {}
+            if (deleted !== false) {
+                try { localStorage.removeItem('ae_agent_session_' + sessionId + '_v1'); } catch (_) {}
+            }
             if (chatViewHelpers.getActiveCm().getSessionId() === sessionId) {
+                _cancelQuestion('session_changed');
                 var next = store.listSessions()[0];
                 // store.deleteSession 是异步 IO（百 ms 级窗口），期间用户又点了
                 // 切换会让内部 switchSession 撞 _switching 锁被拒。丢弃返回值照报
                 // ok——当前 cm 仍指向已删会话，后续 addMessage 会 store.save 重建索引外
                 // 孤儿消息文件（重启后不可达）。对齐 createSession 的失败上报：切换失败
                 // 时返回失败结果，由调用方（sessionSwitcher）提示用户重试切换。
-                var r = await switchSession(next.id);
+                var r = next ? await switchSession(next.id) : { ok: false, reason: 'not_found' };
                 if (!r || !r.ok) {
                     // 走到这里时 `store.deleteSession(sessionId)` **已经执行完**（见上 :2649）——
                     // 失败的是「删掉当前会话之后切到下一个」。直接透传 `r`（busy/last_one…），
@@ -4493,7 +4555,7 @@
                     };
                 }
             }
-            return { ok: true };
+            return deleted === false ? { ok: false, reason: 'delete_failed' } : { ok: true };
         }
 
         function renameSession(sessionId, title) {
@@ -4543,18 +4605,19 @@
             // _msgActionBusy：消息编辑的 await 窗口内切模式，编辑路径
             // 按旧模式会话换算的下标会错写错截新模式会话（编辑消息与新 LLM 轮次进错
             // 模式会话）——对齐 switchSession 补上同款守卫。
-            if (state.busy || _stopping || _switching || inputDispatch.getDispatching() || _msgActionBusy) return { ok: false, reason: 'busy' };
+            if (state.busy || _stopping || _switching || _deletingSessions || apiActions.isCompressing() || inputDispatch.getDispatching() || _msgActionBusy) return { ok: false, reason: 'busy' };
             // 模式切换单飞——本函数在下方 flushPlan/curStore.flush/save
             // 处有多段 await，第二次调用若放行会与本次写入/回滚交错（见 _modeSwitching 定义处）。
             if (_modeSwitching) return { ok: false, reason: 'busy' };
-            var settings = getSettings();
-            if (settings && settings.runtimeMode === newMode) return { ok: false, reason: 'same' };
+            var settings = Object.assign({}, getSettings());
+            if (settings.runtimeMode === newMode) return { ok: false, reason: 'same' };
             // 'team' 不归本函数：进团队的唯一落点是 teamUI.setTeamEnabled(true)
             //（它要落设置 + 装配 orchestrator + 绑团队会话，本函数一条都不做）。若放进来，
             // 会写出「runtimeMode='team' 而引擎没开团队」的半态。显式拒绝而不是靠兜底。
             if (newMode === 'team') return { ok: false, reason: 'not_single_mode' };
 
             _modeSwitching = true;
+            var finishSwitch = _beginSwitch();
             try {
             // 外接模式（EXT-MCP）快路径：外接无会话语义——保存当前模式会话（与正常
             // 路径同款尾部落盘）后仅持久化 runtimeMode，不切换/不恢复会话/不碰 plan。
@@ -4573,8 +4636,10 @@
                 var extCurStore = chatViewHelpers.getActiveStore();
                 var extCurCm = chatViewHelpers.getActiveCm();
                 await extCurStore.flush();
-                await extCurStore.save(extCurCm.getSessionId(), extCurCm.exportMessages());
-                await extCurStore.flush();
+                if (!_adoptWriteBlocked() && !_hasBackgroundAppends(extCurStore, extCurCm.getSessionId())) {
+                    await extCurStore.save(extCurCm.getSessionId(), extCurCm.exportMessages());
+                    await extCurStore.flush();
+                }
                 var extSettings = Object.assign({}, settings || {}, { runtimeMode: 'external' });
                 if (typeof opts.saveSettings === 'function') {
                     opts.saveSettings(extSettings);
@@ -4605,8 +4670,10 @@
             // 切走前确保旧模式 plan 已写盘（fire-and-forget 的 pending save 在此 await）
             await planTracking.flushPlan();
             await curStore.flush();
-            await curStore.save(curCm.getSessionId(), curCm.exportMessages());
-            await curStore.flush();  // 同上，切出模式立即落盘
+            if (!_adoptWriteBlocked() && !_hasBackgroundAppends(curStore, curCm.getSessionId())) {
+                await curStore.save(curCm.getSessionId(), curCm.exportMessages());
+                await curStore.flush();
+            }
 
             // 切换 runtimeMode（不覆盖 state.mode--state.mode 是 'A'/'B' 语义，由 setModeByDebug 管理）
             var newSettings = Object.assign({}, settings || {}, { runtimeMode: newMode });
@@ -4643,10 +4710,8 @@
             await _awaitStoreReady(newStore);
             var newCm = chatViewHelpers.getActiveCm();
             var lastId = newStore.getLastActiveId();
-            if (lastId && newCm.getSessionId() === lastId) {
-                // 目标模式的 cm 仍持有 lastActive 会话（切走又切回的稳态路径）：
-                // 无需重载，直接同步状态并视为切换成功。否则 switchSession 返回
-                // 'same' 会让 main.js 回退复选框——settings 已写入新模式，UI 与设置脱节。
+            // 有后台追加的会话须经 switchSession 回读，失败时按原模式回滚。
+            if (lastId && newCm.getSessionId() === lastId && !_hasBackgroundAppends(newStore, lastId)) {
                 activePlan = { steps: [] };
                 if (newMode === 'agent') await restorePlan(lastId);
                 var _laneStats = _statsStore();
@@ -4739,6 +4804,7 @@
             }
             } finally {
                 _modeSwitching = false;
+                finishSwitch();
             }
         }
 
@@ -4866,6 +4932,7 @@
                 chatViewHelpers.syncView();
                 try {
                     // gather 已由调用方（send/editUserMessage）提前完成，此处不再重复
+                    _canDrainAnswers = true;
                     await processToolLoop(effectiveText);
                 } catch (e) {
                     if (chatViewHelpers.isAbortError(e)) {
@@ -4881,6 +4948,7 @@
                         messageHelpers.addMessage('assistant', chatViewHelpers.getErrorMessage(classified.type, e));
                     }
                 } finally {
+                    _finishAnswerQueue();
                     activeAbortController = null;
                     stopPromiseResolve = null;
                     _pendingImages = null;
@@ -4985,6 +5053,7 @@
 
             try {
                 // gather 已由调用方（send/editUserMessage）提前完成，此处不再重复
+                _canDrainAnswers = true;
                 var toolLoopResult = await processScriptToolLoop(effectiveText);
                 if (!toolLoopResult) {
                     return; // 错误已在 processScriptToolLoop 中处理
@@ -5037,6 +5106,7 @@
                 // 本层结局就地捕获：队列续轮会递归进 _runUserRequest，共享的 _roundEndKind
                 // 会被内层请求在入口复位。播报只由最新一轮触发（末尾 _runToken 比对），
                 // 内层用自己的捕获值、外层不再播，二者不会互相顶替。
+                _finishAnswerQueue();
                 var _finEndKind = _roundEndKind;
                 activeAbortController = null;
                 _pendingImages = null;
@@ -5178,6 +5248,7 @@
                 contextCompression.notifyMsg('当前有任务在执行，结束后再编辑消息', 'warn');
                 return { ok: false, reason: 'busy' };
             }
+            if (!_canSubmitToSession()) return { ok: false, reason: 'write_failed' };
             var idx = Number(stateIdx);
             if (!isFinite(idx) || idx < 0 || idx >= state.messages.length) return { ok: false, reason: 'invalid' };
             idx = Math.floor(idx);
@@ -5235,6 +5306,7 @@
                 var llmText = chatViewHelpers.resolveChipTokensForLlm(text);
                 // 编辑后重新注入 <context> 前缀（与 addMessage 格式一致，保持历史消息可缓存）
                 var ctxText = messageHelpers.buildContextPrefix() + llmText;
+                _cancelQuestion('session_changed');
                 cm.updateMessage(cmIdx, ctxText, String(newText == null ? '' : newText));
                 msg.text = ctxText;
                 msg.displayText = String(newText == null ? '' : newText);
@@ -5281,7 +5353,8 @@
             onStateChange: opts.onStateChange,
             showStatus: opts.showStatus,
             getStopping: function () { return _stopping; },
-            getSwitching: function () { return _switching || _adoptRestoring > 0; },
+            getSwitching: function () { return _switching || _modeSwitching || _adoptRestoring > 0 || _deletingSessions > 0; },
+            canSubmitToSession: _canSubmitToSession,
             getInjectQueue: function () { return _injectQueue; },
             setPendingImages: function (v) { _pendingImages = v; },
             setStopRequested: function (v) { stopRequested = v; },
@@ -5318,6 +5391,8 @@
         });
         var apiActions = global.AEEngine.createApiActions({
             state: state,
+            cancelQuestion: _cancelQuestion,
+            onStateChange: onStateChange,
             view: view,
             service: service,
             chatViewHelpers: chatViewHelpers,
@@ -5334,12 +5409,13 @@
             // 跨 store 查找：sessionId 可能属于团队 lane store（后台结果在目标
             // lane runtime 不在时写回原会话）；bootstrap 注入「三档 + 已装配 lane」的唯一收集点。
             // 缺席（旧装配 / 单测桩）时退化为三条单 Agent store，既有语义逐字不变。
-            getSessionStores: function () {
+            getSessionStores: function (requireComplete) {
                 if (typeof opts.getSessionStores === 'function') {
                     try {
                         var extra = opts.getSessionStores();
                         if (Array.isArray(extra) && extra.length) return extra;
                     } catch (_) { /* 提供者抛错：走三档兜底 */ }
+                    if (requireComplete) return [];
                 }
                 return [scriptSessionStore, agentSessionStore, shaderSessionStore];
             },
@@ -5380,7 +5456,10 @@
             // 未置位）内发起会与即将启动的 _runUserRequest 并发交错写状态。
             // 会话切换窗口（含团队 lane 的历史回读窗口 _adoptRestoring，见 adoptSession 头注）内
             // 一律拒发：addMessage 会写进半初始化/半载入的 cm，随后被 importMessages 覆盖丢失。
-            getSwitching: function () { return _switching || _adoptRestoring > 0; },
+            getSwitching: function () { return _switching || _modeSwitching || _adoptRestoring > 0 || _deletingSessions > 0; },
+            canSubmitToSession: _canSubmitToSession,
+            getPendingSwitch: function (sessionId) { return sessionId || _adoptRestoring || _deletingSessions ? _pendingSwitch : null; },
+            isAdoptWriteBlocked: _adoptWriteBlocked,
             getDispatching: inputDispatch.getDispatching,
             // 编辑互斥窗口内注入结果入队、sendInjectItem 拒绝——
             // 窗口内直接注入会并发起第二个工具循环（对齐 E4 守卫链）。
@@ -5471,6 +5550,7 @@
         var api = {
             setModeByDebug: apiActions.setModeByDebug,
             clearConversation: apiActions.clearConversation,
+            canSubmitToSession: _canSubmitToSession,
             submitUserInput: inputDispatch.submitUserInput,
             requestStop: apiActions.requestStop,
             render: apiActions.render,
@@ -5514,6 +5594,10 @@
             addLocalMessage: apiActions.addLocalMessage,
             syncView: chatViewHelpers.syncView,
             isBusy: function () { return state.busy; },
+            isBusyForMigration: function () {
+                return _modeSwitching || _deletingSessions > 0 || _adoptWriteBlocked() || !_goalIdleNow() ||
+                    (_goalArmed && _goalApi.canStartRound());
+            },
             // 团队锁/切换预检需要的「切换/回读在途」出口：真值就是内部两个私有态
             //（teamUI.anyLaneLocked 与 sessionBinder 的 busy 预检都按能力探测读它们）。
             isSwitching: function () { return _switching || _adoptRestoring > 0; },

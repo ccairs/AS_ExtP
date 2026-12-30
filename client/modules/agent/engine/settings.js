@@ -23,8 +23,7 @@
         // 工具执行确认等待超时（ms）：balanced/conservative 档弹出确认卡片后，
         // 用户在限定时间内未点击则默认拒绝并回喂 LLM。0 表示禁用超时（无限等待）。
         permissionConfirmTimeoutMs: 30000,
-        // 提问工具 askUser 的等待上限（ms）：Agent 弹出问答卡后，用户在该时间内未回答则
-        // 工具返回 timeout 并回喂模型（见 engine/askUserTool.js）。0 表示禁用超时（无限等待）。
+        // 同步和异步问题共用时限（毫秒）。0 表示无限等待。
         askUserTimeoutMs: 300000,
         allowCloudModels: false,
         // Agent 联网搜索：通过自定义 search_web 工具调用 Bridge /api/web-search，默认开启

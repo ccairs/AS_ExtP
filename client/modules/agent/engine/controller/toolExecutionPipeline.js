@@ -110,6 +110,17 @@
 
         async function executeToolCall(toolCall, execMode) {
             const toolName = toolCall.function.name;
+            // 异步审查与队列只使用发起请求时的信号，后续轮次会更换控制器。
+            var controller = typeof opts.getActiveAbortController === 'function' ? opts.getActiveAbortController() : null;
+            var signal = controller && controller.signal;
+            function stopped() {
+                return !!((signal && signal.aborted) || (opts.getStopRequested && opts.getStopRequested()));
+            }
+            function cancelled() {
+                var receipt = { status: 'stopped', message: '已停止，本次工具未执行。' };
+                return { success: false, result: JSON.stringify(receipt), error: 'stopped', parsed: receipt };
+            }
+            if (stopped()) return cancelled();
             // args 在 AST 门通过后会被替换为重发射产物（code 字段），故用 let
             var _argsRes = opts.argParsing.parseArgsResult(toolCall.function.arguments);
             let args = _argsRes.args;
@@ -290,7 +301,7 @@
                         _rvResult = await opts.validator.review(_rvCode, {
                             userMessage: opts.getCurrentUserText() || '',
                             contextMessages: opts.argParsing.filterContextForReview(resolveReviewCm(execMode).toLlmMessages()),
-                            signal: opts.getActiveAbortController() && opts.getActiveAbortController().signal
+                            signal: signal
                         });
                     } finally {
                         if (_rvProgressEl && opts.view && typeof opts.view.removeToolProgress === 'function') {
@@ -299,9 +310,7 @@
                     }
                     // signal abort 导致的 MODEL_REVIEW_FAILED 不应诱导 LLM 重试：
                     // 区分"用户停止"与"审查调用失败"，避免 LLM 误判为临时错误去重试。
-                    if (opts.getStopRequested() || (opts.getActiveAbortController() && opts.getActiveAbortController().signal.aborted)) {
-                        return { success: false, result: JSON.stringify({ status: 'stopped', message: '已停止。' }) };
-                    }
+                    if (stopped()) return cancelled();
                     if (_rvResult && !_rvResult.valid) {
                         var _rvErrs = Array.isArray(_rvResult.errors) ? _rvResult.errors : [];
                         var _rvIsCallFailure = _rvErrs.some(function (e) { return e && e.code === 'MODEL_REVIEW_FAILED'; });
@@ -353,16 +362,14 @@
                         _shResult = await opts.validator.reviewShaderJs(_shCode, {
                             userMessage: opts.getCurrentUserText() || '',
                             contextMessages: opts.argParsing.filterContextForReview(resolveReviewCm(execMode).toLlmMessages()),
-                            signal: opts.getActiveAbortController() && opts.getActiveAbortController().signal
+                            signal: signal
                         });
                     } finally {
                         if (_shProgressEl && opts.view && typeof opts.view.removeToolProgress === 'function') {
                             opts.view.removeToolProgress(_shProgressEl);
                         }
                     }
-                    if (opts.getStopRequested() || (opts.getActiveAbortController() && opts.getActiveAbortController().signal.aborted)) {
-                        return { success: false, result: JSON.stringify({ status: 'stopped', message: '已停止。' }) };
-                    }
+                    if (stopped()) return cancelled();
                     if (_shResult && !_shResult.valid) {
                         var _shErrs = Array.isArray(_shResult.errors) ? _shResult.errors : [];
                         var _shIsCallFailure = _shErrs.some(function (e) { return e && e.code === 'MODEL_REVIEW_FAILED'; });
@@ -407,7 +414,7 @@
                             ? opts.view.appendToolProgress(toolName, '正在审查工具定义')
                             : null;
                         try {
-                            _reviewInfo = await global.AE_LLM.aeToolCreator.reviewToolCreation(args);
+                            _reviewInfo = await global.AE_LLM.aeToolCreator.reviewToolCreation(args, signal);
                         } catch (reviewErr) {
                             _reviewInfo = { ok: false, errors: ['审查请求异常: ' + (reviewErr && reviewErr.message ? reviewErr.message : String(reviewErr))] };
                         } finally {
@@ -416,6 +423,7 @@
                             }
                         }
                         // 审查失败直接拒绝，不弹确认
+                        if (stopped()) return cancelled();
                         if (!_reviewInfo || !_reviewInfo.ok) {
                             var _reviewErrors = (_reviewInfo && _reviewInfo.errors) ? _reviewInfo.errors : ['未知审查错误'];
                             var _reviewErrParsed = { status: 'error', message: '工具审查未通过：\n' + _reviewErrors.join('\n') };
@@ -474,6 +482,10 @@
                         }
                     }
                     // 兜底：即使 UI 异常仍提交 skip，强制确认/不可逆操作（删除/创建/写盘）不记录
+                    if (stopped() && _decision && _decision.approved) {
+                        if (_pending && typeof _pending.invalidate === 'function') _pending.invalidate();
+                        return cancelled();
+                    }
                     if (_decision && _decision.skipSession
                         && (!opts.permissionPolicy || typeof opts.permissionPolicy.allowSessionSkip !== 'function'
                             || opts.permissionPolicy.allowSessionSkip(toolName, args))) {
@@ -701,6 +713,7 @@
                 return { success: resp.success, result: JSON.stringify(parsed, null, 2), error: (resp.error || (resp.isError ? resultStr : '')), parsed: parsed };
             };
 
+            if (stopped()) return cancelled();
             if (opts.toolExecutor && typeof opts.toolExecutor.call === 'function') {
                 // 延迟显示 progress 气泡：只在工具执行超过 150ms 时才插入 DOM。
                 // 快速完成的工具（<150ms）不插入气泡，避免闪现后立即移除造成视觉闪烁。
@@ -739,15 +752,8 @@
                 // stopRequested 不是本执行者的。handler 侧一律经 execCtx 判停止（见
                 // engine/controller.js 的 stopRequestedForCtx），故单 Agent 路径也必须下发。
                 if (!_execCtxOpts) _execCtxOpts = {};
-                _execCtxOpts.getStopRequested = function () {
-                    try { return !!(opts.getStopRequested && opts.getStopRequested()); } catch (_) { return false; }
-                };
-                _execCtxOpts.getAbortSignal = function () {
-                    try {
-                        var _ac = (typeof opts.getActiveAbortController === 'function') ? opts.getActiveAbortController() : null;
-                        return _ac ? (_ac.signal || null) : null;
-                    } catch (_) { return null; }
-                };
+                _execCtxOpts.getStopRequested = stopped;
+                _execCtxOpts.getAbortSignal = function () { return signal || null; };
                 // 执行侧**运行事实**（同类「共享注册表 last-wins」收口）：凡 handler
                 // 需要「本 runtime 的」可变/身份状态（不只是停止态），都必须由执行者随调用下发——
                 //   · execLane         执行者所属 lane（单 Agent/外接为 ''）：预览快照分槽等；

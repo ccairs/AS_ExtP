@@ -406,7 +406,8 @@
             return null;
         }
 
-        async function _llmReview(name, description, extendScript, deps, isExtCall) {
+        async function _llmReview(name, description, extendScript, deps, isExtCall, signal) {
+            if (signal && signal.aborted) return { ok: false, error: 'stopped', detail: '已停止' };
             // 外接通道跳过面板 LLM 强制审查（理由见 createAETool 头部注释）。
             // 仍然**不跳过**确定性层：调用方在此之前已跑 _regexPreCheck + _gatePreCheck（AST 门）。
             if (isExtCall) {
@@ -430,9 +431,11 @@
                 reviewResult = await llmReviewFn({
                     script: extendScript,
                     toolName: name,
-                    toolDescription: description
+                    toolDescription: description,
+                    signal: signal || null
                 });
             } catch (reviewErr) {
+                if (signal && signal.aborted) return _fail('stopped', '已停止');
                 return {
                     ok: false,
                     error: 'REVIEW_FAILED',
@@ -440,6 +443,7 @@
                         + (reviewErr && reviewErr.message ? reviewErr.message : String(reviewErr))
                 };
             }
+            if (signal && signal.aborted) return { ok: false, error: 'stopped', detail: '已停止' };
             if (!reviewResult || reviewResult.valid === false) {
                 var reviewErrors = (reviewResult && Array.isArray(reviewResult.errors) ? reviewResult.errors : [])
                     .map(function (e) { return '  - ' + (e.message || e.code || JSON.stringify(e)); });
@@ -473,6 +477,7 @@
          * @returns {Promise<{ok:boolean, error?:string, detail?:string, name?:string, overwritten?:boolean, message?:string}>}
          */
         async function createAETool(args, execCtx) {
+            var signal = execCtx && typeof execCtx.getAbortSignal === 'function' ? execCtx.getAbortSignal() : null;
             args = args || {};
             // 审查层按**通道**分流：外接（callerId 前缀 `ext:`）跳过面板
             // LLM 强制审查——外接客户端自带模型、面板不必配 LLM，否则外接建工具会被面板配置卡死。
@@ -614,7 +619,7 @@
                 var gateRej = _gatePreCheck(extendScript);
                 if (gateRej) return gateRej;
 
-                var llmReviewResult = await _llmReview(name, description, extendScript, deps, _isExtCall);
+                var llmReviewResult = await _llmReview(name, description, extendScript, deps, _isExtCall, signal);
                 if (!llmReviewResult.ok) return _fail(llmReviewResult.error, llmReviewResult.detail);
                 if (llmReviewResult.warnings && llmReviewResult.warnings.length > 0) {
                     warnings = llmReviewResult.warnings;
@@ -627,6 +632,9 @@
             if (!toolRegistry) return _fail('NO_TOOL_REGISTRY', 'toolRegistry 未注入');
             var existsFinal = exists;
             var reloadResult = await _serializedWrite(function () {
+                if ((signal && signal.aborted) || (execCtx && execCtx.getStopRequested && execCtx.getStopRequested())) {
+                    return _fail('stopped', '已停止');
+                }
                 var latest = getToolsData().slice();
                 existsFinal = false;
                 var createdByNow = null;
@@ -660,7 +668,7 @@
             // registerToolsFromConfig 的 ok:false 仅表示部分工具注册有误，不影响新工具的创建与持久化
             if (reloadResult && reloadResult.error) {
                 // upsert 阶段对最新数据的校验失败，原样透出
-                if (reloadResult.error === 'DUPLICATE_NAME' || reloadResult.error === 'PROTECTED_TOOL') {
+                if (reloadResult.error === 'stopped' || reloadResult.error === 'DUPLICATE_NAME' || reloadResult.error === 'PROTECTED_TOOL') {
                     return reloadResult;
                 }
                 return _fail('HOTRELOAD_FAILED', '热重载失败: ' + reloadResult.error);
@@ -682,7 +690,7 @@
 
         // 预审查：在确认弹窗前执行，返回审查结果供 UI 展示
         // 通过后写入 _preReviewed 缓存，createAETool 据此跳过重复审查
-        async function reviewToolCreation(args) {
+        async function reviewToolCreation(args, signal) {
             args = args || {};
             var name = String(args.name || '').trim();
             var description = String(args.description || '').trim();
@@ -715,7 +723,8 @@
                 return { ok: false, errors: [gateRej.detail] };
             }
 
-            var llmReviewResult = await _llmReview(name, description, extendScript, deps);
+            var llmReviewResult = await _llmReview(name, description, extendScript, deps, false, signal);
+            if (signal && signal.aborted) return { ok: false, errors: ['已停止'] };
             if (!llmReviewResult.ok) {
                 return { ok: false, errors: [llmReviewResult.detail] };
             }
@@ -845,7 +854,8 @@
          *   name (string, 必填) 工具名
          * @returns {Promise<{ok:boolean, error?:string, detail?:string, name?:string, message?:string}>}
          */
-        async function deleteAETool(args) {
+        async function deleteAETool(args, execCtx) {
+            var signal = execCtx && typeof execCtx.getAbortSignal === 'function' ? execCtx.getAbortSignal() : null;
             args = args || {};
 
             var name = String(args.name === undefined || args.name === null ? '' : args.name).trim();
@@ -870,6 +880,9 @@
 
             // 串行化写入：重读最新数据后删除 + hotReload，避免与并发写（UI 保存/其他工具创建删除）互相覆盖
             var reloadResult = await _serializedWrite(function () {
+                if ((signal && signal.aborted) || (execCtx && execCtx.getStopRequested && execCtx.getStopRequested())) {
+                    return _fail('stopped', '已停止');
+                }
                 var latest = getToolsData().slice();
                 var idx = -1;
                 for (var d = 0; d < latest.length; d++) {
@@ -888,7 +901,7 @@
             });
             if (reloadResult && reloadResult.error) {
                 // 删除阶段对最新数据的校验失败，原样透出
-                if (reloadResult.error === 'PROTECTED_TOOL') {
+                if (reloadResult.error === 'stopped' || reloadResult.error === 'PROTECTED_TOOL') {
                     return reloadResult;
                 }
                 return _fail('HOTRELOAD_FAILED', '删除后热重载失败: ' + reloadResult.error);
@@ -924,8 +937,8 @@
                     },
                     required: ['name']
                 },
-                handler: function (args) {
-                    return deleteAETool(args).then(function (r) {
+                handler: function (args, execCtx) {
+                    return deleteAETool(args, execCtx).then(function (r) {
                         if (!r.ok) {
                             return {
                                 success: false, isError: true,

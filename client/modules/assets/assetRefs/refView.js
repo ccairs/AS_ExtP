@@ -308,6 +308,8 @@
         var _destroyed = false;
         var _busy = false;
         var _relinkAbort = null;   // 当前重定位扫描的停止入口（销毁/停用时解除暂停等待）
+        var _relinkPanelEl = null;   // 重新定位结果面板（挂在 body 上，独立于 pane）
+        var _relinkPanelKey = null;
         var _selectGen = 0;   // _onSelect 重入防护：每次选中自增，异步回调比对代龄丢弃过期者
         var IMPORT_WARN_COUNT = 100;   // 批量导入文件数超此值，先弹确认提示
         var NOTICE_THRESHOLD = 20;     // 批量操作超过此数量才显示进度条（少量操作静默处理）
@@ -348,6 +350,7 @@
         // loadedmetadata 可能在停播之后才到，转码完成回调也可能晚到且 autoplay 属性会自行起播。
         // 详情重建（_renderDetail）时复位，恢复正常自动播放。
         var _previewSuppressed = false;
+        var _cardCovered = false;   // 卡被盖住期间后台重建（备注保存/搜索/刷新）不得解除停播抑制
         function _autoplayPreviewVideo(v) {
             if (_previewSuppressed) return;
             if (!v || v.tagName !== 'VIDEO') return;
@@ -356,6 +359,17 @@
                 v.loop = true;
                 if (v.ended) v.currentTime = 0;
                 var p = v.play();
+                if (p && typeof p.catch === 'function') p.catch(function () {});
+            } catch (_) {}
+        }
+        // 详情预览的音频：点击条目后自动播放一次（保留原生 controls，可手动暂停/拖动/重播）。
+        // 带声音的 play() 依赖点击手势，插入后立即调用（仍在点击处理栈内）；被拒时静默保持手动播放。
+        function _autoplayPreviewAudio(a) {
+            if (_previewSuppressed) return;
+            if (!a || a.tagName !== 'AUDIO') return;
+            try {
+                if (a.ended) a.currentTime = 0;
+                var p = a.play();
                 if (p && typeof p.catch === 'function') p.catch(function () {});
             } catch (_) {}
         }
@@ -372,9 +386,9 @@
             _stopSequencePreview();   // 序列帧同理：定时器不停会在已卸载的 <img> 上继续换帧
             var area = pane.querySelector('.assets-detail-preview');
             if (!area) return;
-            var vids = area.querySelectorAll('video');
-            for (var i = 0; i < vids.length; i++) {
-                try { vids[i].pause(); } catch (_) {}
+            var medias = area.querySelectorAll('video, audio');
+            for (var i = 0; i < medias.length; i++) {
+                try { medias[i].pause(); } catch (_) {}
             }
         }
         // loadedmetadata 不冒泡，但捕获阶段仍会经过 pane ✓
@@ -624,10 +638,13 @@
             }
         }
 
-        function _mkBtn(text, type) {
+        function _mkBtn(text, type, icon, hint) {
+            var tools = global.AEAssetsShared.assetTools;
+            if (tools) return tools.button(text, type, icon, hint);
             var b = document.createElement('button');
             b.className = 'btn btn-slice ' + (type || 'secondary');
             b.textContent = text;
+            b.title = hint || text;
             return b;
         }
 
@@ -647,27 +664,26 @@
 
         var tb = document.createElement('div');
         tb.className = 'assets-toolbar';
-        var btnImport = _mkBtn(AEI18n.t('导入'), 'secondary');
+        var btnImport = _mkBtn(AEI18n.t('导入'), 'secondary', 'plus');
         tb.appendChild(btnImport);
         var hint = document.createElement('span');
         hint.className = 'assets-toolbar-hint';
         hint.textContent = AEI18n.t('或拖入文件');
         tb.appendChild(hint);
-        var btnRefresh = _mkBtn('↻', 'secondary');
+        var btnRefresh = _mkBtn('↻', 'secondary', 'refresh',
+            AEI18n.t('刷新'));
         btnRefresh.style.marginLeft = 'auto';
-        btnRefresh.title = AEI18n.t('刷新');
         tb.appendChild(btnRefresh);
-        var btnClearCache = _mkBtn(AEI18n.t('清缓存'), 'secondary');
-        btnClearCache.title = AEI18n.t('清除转码缓存');
-        btnClearCache.style.marginLeft = '6px';
-        var btnArchive = _mkBtn(AEI18n.t('归档区'), 'secondary');
-        btnArchive.title = AEI18n.t('查看归档区（7 天后自动清理，可恢复/立即清理）');
+        var btnClearCache = _mkBtn(AEI18n.t('清缓存'), 'secondary', 'cache',
+            AEI18n.t('清除转码缓存'));
+        var btnArchive = _mkBtn(AEI18n.t('归档区'), 'secondary', 'archive',
+            AEI18n.t('查看归档区（7 天后自动清理，可恢复/立即清理）'));
         btnArchive.addEventListener('click', function () { _openArchivePanel(); });
-        var btnRelink = _mkBtn(AEI18n.t('定位丢失'), 'secondary');
-        btnRelink.title = AEI18n.t('为丢失素材指定新位置：选文件自动匹配同目录与同结构路径；选文件夹则递归查找同名文件');
+        var btnRelink = _mkBtn(AEI18n.t('定位丢失'), 'secondary', 'link',
+            AEI18n.t('为丢失素材指定新位置：选文件自动匹配同目录与同结构路径；选文件夹则递归查找同名文件'));
         btnRelink.addEventListener('click', function () { _relinkByFolder(); });
-        var btnCleanMissing = _mkBtn(AEI18n.t('清理索引'), 'secondary');
-        btnCleanMissing.title = AEI18n.t('清理丢失索引（原文件不存在但索引仍在的条目）');
+        var btnCleanMissing = _mkBtn(AEI18n.t('清理索引'), 'secondary', 'clean',
+            AEI18n.t('清理丢失索引（原文件不存在但索引仍在的条目）'));
         btnCleanMissing.addEventListener('click', function () {
             _cleanMissing();
         });
@@ -684,22 +700,26 @@
             input.addEventListener('change', function (ev) {
                 var files = ev.target.files;
                 if (!files || !files.length) return;
-                _importFiles(files);
+                global.AEAssetsShared.trackAssetTransfer(_importFiles(files));
             });
             input.click();
         });
         btnRefresh.addEventListener('click', _reload);
         btnClearCache.addEventListener('click', function () {
             var cacheDir = (dataDir || '').replace(/[\\\/]+$/,'') + '/temp/transcoded';
-            // 只清理转码产物（带统一前缀标识 'tc_' 的 .webm）；无标识符的非缓存文件保留且静默跳过
-            var isCacheName = function (n) {
-                return typeof n === 'string' && n.indexOf('tc_') === 0 && /\.webm$/i.test(n);
-            };
+            var cacheMatch = global.AETempSweep && global.AETempSweep.TRANSCODE_MATCH;
+            var io = global.AEFS;
+            function current() {
+                try { return !_destroyed && dataDir && io === global.AEFS && global.AEShared.getDataDir().dir === dataDir; }
+                catch (_) { return false; }
+            }
+            if (!io || !cacheMatch || !current()) return;
+            function isCacheName(n) { return typeof n === 'string' && cacheMatch.test(n); }
             // 体积由 Bridge 侧 statSync 提供（CEP 运行时的 cep.fs.stat 不带 size 字段）：优先
             // AEFS.listFilesWithSize（只走 Bridge，拿不到返回 null），回退 AEFS.listFiles 名单，
             // 此时弹窗标注「大小未知」而不是按 0 显示。
             var sized = (global.AEFS && typeof global.AEFS.listFilesWithSize === 'function')
-                ? global.AEFS.listFilesWithSize(cacheDir).catch(function () { return null; })
+                ? io.listFilesWithSize(cacheDir, { fileVersion: true }).catch(function () { return null; })
                 : Promise.resolve(null);
             sized.then(function (detailed) {
                 if (Array.isArray(detailed)) {
@@ -708,7 +728,7 @@
                         var e = detailed[i];
                         if (!e || !isCacheName(e.name)) continue;
                         var sz = Number(e.size) || 0;
-                        entries.push({ name: e.name, size: sz });
+                        entries.push({ name: e.name, size: sz, mtimeMs: e.mtimeMs, version: e.fileVersion });
                         total += sz;
                     }
                     return _confirmClearCache(cacheDir, entries, total, true);
@@ -724,16 +744,24 @@
             });
 
             // 确认并逐条删除。sizeKnown=false（Bridge 体积清单不可用）时弹窗明示大小未知
-            function _confirmClearCache(dir, entries, totalSize, sizeKnown) {
+            async function _confirmClearCache(dir, entries, totalSize, sizeKnown) {
+                if (!current()) return;
                 if (!entries.length) {
                     if (global.AEToast) AEToast.info(AEI18n.t('转码缓存为空'));
                     return;
                 }
+                for (var idx = 0; !sizeKnown && idx < entries.length; idx++) {
+                    if (!current()) return;
+                    if (typeof io.realpathAsync === 'function') {
+                        entries[idx].version = await io.realpathAsync(dir + '/' + entries[idx].name, { fileVersion: true });
+                    }
+                }
+                if (!current() || typeof global.showConfirm !== 'function') return;
                 var sizeText = sizeKnown
                     ? AEI18n.t('（共 {size}）', { size: _fmtSize(totalSize) })
                     : AEI18n.t('（大小未知）');
                 return global.showConfirm(AEI18n.t('清除转码缓存'), AEI18n.t('清除 ') + entries.length + AEI18n.t(' 个转码缓存文件') + sizeText + AEI18n.punct('？', '?', null, null, null, ' ?')).then(function (ok) {
-                    if (!ok) return;
+                    if (ok !== true || !current()) return;
                     var delCount = 0;
                     var failCount = 0;
                     var freed = 0;
@@ -766,9 +794,15 @@
                             }
                             return;
                         }
-                        var fp = dir + '/' + entries[i].name;
-                        global.AEFS.deleteFile(fp).then(function (ok2) {
-                            if (ok2) {
+                        var item = entries[i];
+                        var fp = dir + '/' + item.name;
+                        var remove = current() && typeof item.version === 'string' && item.version
+                            ? io.deleteFile(fp, {
+                                strict: true, expectedVersion: item.version,
+                                expectedSize: sizeKnown ? item.size : undefined, expectedMtime: item.mtimeMs
+                            }) : false;
+                        Promise.resolve(remove).then(function (ok2) {
+                            if (ok2 === true) {
                                 delCount++;
                                 freed += entries[i].size || 0;
                                 deleted[String(fp).replace(/\\/g, '/')] = true;
@@ -859,24 +893,37 @@
             if (!SH || typeof SH.createPreviewStore !== 'function') return null;
             _coverPv = SH.createPreviewStore({
                 AEFS: global.AEFS, dataDir: dataDir, lib: 'asset-refs',
+                retryCanceled: true,
                 // 滚动中暂停缩略图/封面生成（滚动帧优先），停止后由 onScrollIdle → resume 续跑
                 shouldPause: function () { return !!(_tv && _tv.isScrolling && _tv.isScrolling()); }
             });
             return _coverPv;
         }
 
+        function _coverVisible(cell) {
+            if (!cell || !cell.closest || !cell.getBoundingClientRect) return null;
+            return function () {
+                if (cell.isConnected === false) return false;
+                var root = cell.closest('.assets-tree-content');
+                if (!root) return false;
+                var view = root.getBoundingClientRect();
+                var rect = cell.getBoundingClientRect();
+                return rect.bottom > view.top && rect.top < view.bottom &&
+                    rect.right > view.left && rect.left < view.right;
+            };
+        }
+
         var _treeBaseOpts = _fh.folderTreeViewOpts;
         _tv = global.AEAssetsShared.createTreeView({
             container: dz,
             onSelect: function (id) { _onSelect(id); },
+            missingFilter: true,
             itemLabel: function (it) { return it.name; },
             itemIcon: function (it) {
                 var r = it._raw || it;
-                if (r.sequence) return '🎞️';
-                if (r.type === 'image') return '🖼️';
-                if (r.type === 'video') return '🎬';
-                if (r.type === 'audio') return '🎵';
-                return '📄';
+                if (r.sequence) return 'sequence';
+                if (r.type === 'image' || r.type === 'video' || r.type === 'audio') return r.type;
+                return 'file';
             },
             // 网格模式缩略图：本库直接指向外部原文件——图片与序列帧出首帧图（静态缩略图，
             // 序列帧的 originalPath 即首帧路径）；视频返回 videoUrl → 格子 hover 时播放
@@ -884,9 +931,11 @@
             itemThumb: function (it) {
                 var r = it._raw || it;
                 if (!r.originalPath) return null;
+                var sourcePath = r.originalPath;
+                var revision = r.coverRevision;
                 var toUrl = global.AEShared && global.AEShared.toFileUrl;
                 if (typeof toUrl !== 'function') return null;
-                var u = toUrl(r.originalPath);
+                var u = toUrl(sourcePath);
                 if (!u) return null;
                 if (r.type === 'image') {
                     // 序列帧首帧多为 4K 级 PNG：网格缩略图走降采样缓存（异步产出），
@@ -896,28 +945,29 @@
                     if (r.sequence) {
                         return {
                             url: u,
-                            asyncThumb: function () {
+                            asyncThumb: function (cell) {
                                 var st = _coverStore();
                                 return (st && typeof st.ensureImageCover === 'function')
-                                    ? st.ensureImageCover(r.id, r.originalPath) : null;
+                                    ? st.ensureImageCover(r.id, sourcePath, revision, _coverVisible(cell)) : null;
                             }
                         };
                     }
                     return { url: u };
                 }
-                if (r.type === 'video') return { videoUrl: u, movPath: r.originalPath };
+                if (r.type === 'video') return { videoUrl: u, movPath: sourcePath, coverRevision: revision };
                 return null;
             },
             // 网格视频格子的静态封面：Bridge ffmpeg 抽一帧（CEF 88 解不出画面的源——本机
             // 素材库的 mjpeg mov——在面板侧拿不到像素，抽帧只能在能解码的一侧做），落盘到
             // 预览根后长期命中；拿不到（无 ffmpeg/探测失败）就保持图标态。
-            videoCover: function (it, thumb) {
+            videoCover: function (it, thumb, cell) {
                 var pv = _coverStore();
                 if (!pv) return null;
                 var r = it._raw || it;
                 var p = (thumb && thumb.movPath) || r.originalPath;
                 if (!p) return null;
-                return pv.ensureVideoCover(it.id, p);
+                var revision = thumb && thumb.movPath ? thumb.coverRevision : r.coverRevision;
+                return pv.ensureVideoCover(it.id, p, revision, _coverVisible(cell));
             },
             // 滚动停止后恢复被暂停的缩略图/封面生成队列（与 _coverStore 的 shouldPause 成对）
             onScrollIdle: function () { if (_coverPv) _coverPv.resume(); },
@@ -952,6 +1002,11 @@
                 });
             },
             renderDetail: function (it) { return _renderDetail(it); },
+            afterRenderDetail: function (root, autoplay) {
+                if (!autoplay) return;
+                var a = root && root.querySelector ? root.querySelector('audio') : null;
+                if (a) _autoplayPreviewAudio(a);
+            },
             isEditing: function () { return !!(_tv && _tv.isEditing && _tv.isEditing()); },
             nameForEdit: function (it) { return (it._raw || it).name || ''; },
             onRename: function (id, newName) {
@@ -1007,7 +1062,7 @@
             // 内部 DnD 由 treeView 处理
             if (dt && dt.types && (dt.types.indexOf('application/x-ae-assets') !== -1 || dt.types.indexOf('application/x-ae-folder-move') !== -1)) return;
             if (!dt || !dt.files || !dt.files.length) return;
-            _importFiles(dt.files);
+            global.AEAssetsShared.trackAssetTransfer(_importFiles(dt.files));
         };
         dz.addEventListener('dragover', _handlers.dragover);
         dz.addEventListener('dragleave', _handlers.dragleave);
@@ -1485,7 +1540,9 @@
             _tv.render(_treeItems());
             // 归档区按钮计数（删除=归档）
             var archN = _archivedCount();
-            btnArchive.textContent = archN > 0 ? (AEI18n.t('归档区 (') + archN + ')') : AEI18n.t('归档区');
+            var tools = global.AEAssetsShared.assetTools;
+            if (tools) tools.archive(btnArchive, archN);
+            else btnArchive.textContent = archN > 0 ? AEI18n.t('归档区 (') + archN + ')' : AEI18n.t('归档区');
         }
 
         // 重新定位后只更新行数据：renderList 不重置选中集与滚动位置，详情随后按新路径重绘。
@@ -1500,45 +1557,42 @@
         function _onSelect(id) {
             // 懒检测 missing
             var gen = ++_selectGen;
-            var items = store.list();
-            var it = null;
-            for (var i = 0; i < items.length; i++) { if (items[i].id === id) { it = items[i]; break; } }
-            if (!it) return;
+            if (!id) return;
+            function currentItem() {
+                return store.getById ? store.getById(id) : store.list().find(function (item) { return item.id === id; });
+            }
+            var it = currentItem();
+            if (!it || it.archived) return;
+            var source = { originalPath: it.originalPath, coverRevision: it.coverRevision };
+            function selectedSource() {
+                if (_destroyed || gen !== _selectGen || _tv.getSelected() !== id) return null;
+                var current = currentItem();
+                return current && !current.archived && current.originalPath === source.originalPath &&
+                    current.coverRevision === source.coverRevision ? current : null;
+            }
+            function refreshMissing(updated) {
+                if (updated === false || !selectedSource() || _notesEditing) return;
+                if (_tv && _tv.isEditing && _tv.isEditing()) return;
+                _refreshListOnly();
+            }
             // 单点 exists 无法区分「真不存在」与「通道故障」——AEFS.exists 的
             // ExtendScript 回退对 CSInterface 未定义/超时/异常均 resolve(false)，通道故障
             // 误标 missing 落盘后叠加 cleanMissing 会误删引用（只修了批量路径，
             // 单点未覆盖）。调用前快照 AEFS.lastError()，false 且 lastError 有新增 →
             // 通道故障不落 missing 标记（方向偏安全：宁可不标也不误删）
             var _errBefore = (global.AEFS && typeof global.AEFS.lastError === 'function') ? global.AEFS.lastError() : '';
-            global.AEFS.exists(it.originalPath).then(function (ok) {
-                if (_destroyed || gen !== _selectGen) return;   // 过期（用户已选别项）
-                if (ok === false && !it.missing) {
+            global.AEFS.exists(source.originalPath).then(function (ok) {
+                var current = selectedSource();
+                if (!current) return;
+                if (ok === false && !current.missing) {
                     var _errNow = (global.AEFS && typeof global.AEFS.lastError === 'function') ? global.AEFS.lastError() : '';
                     if (_errNow && _errNow !== _errBefore) {
                         console.warn('[Assets] exists 通道故障，跳过 missing 标记: ' + _errNow);
                         return;
                     }
-                    // return 内层 promise → 接入外层 .catch，setMissing 持久化失败不再成 unhandled rejection
-                    return store.setMissing(id, true).then(function () {
-                        if (_destroyed || gen !== _selectGen) return;
-                        // 行内重命名/新建进行中不重渲染。render 与 renderList 都走
-                        // _renderLeftOnly → innerHTML='' 重建左树，会销毁行内编辑器（移除聚焦元素
-                        // 不触发 blur，正在输入的名称静默丢失）且 _editingId 残留 stale 拦截后续行点击
-                        // （treeView 折叠箭头守卫注释同款结论）。missing 标记已持久化，行数据经 _raw
-                        // 活引用在下一次重建（提交/取消重命名）时自然带出
-                        // 行内重命名或备注编辑中跳过全量刷新（重建会销毁正在输入的元素）
-                        if (_tv && _tv.isEditing && _tv.isEditing()) return;
-                        if (_notesEditing) return;
-                        _refresh(); _tv.select(id);
-                    });
-                } else if (ok === true && it.missing) {
-                    return store.setMissing(id, false).then(function () {
-                        if (_destroyed || gen !== _selectGen) return;
-                        // 行内重命名或备注编辑中跳过全量刷新（重建会销毁正在输入的元素）
-                        if (_tv && _tv.isEditing && _tv.isEditing()) return;
-                        if (_notesEditing) return;
-                        _refresh(); _tv.select(id);
-                    });
+                    return store.setMissing(id, true, source).then(refreshMissing);
+                } else if (ok === true && current.missing) {
+                    return store.setMissing(id, false, source).then(refreshMissing);
                 }
             }).catch(function (e) {
                 // exists 或 setMissing 失败：非致命，记日志不打断用户
@@ -1547,12 +1601,23 @@
         }
 
         function _renderDetail(it) {
-            _previewSuppressed = false;   // 详情重建恢复自动播放（进全屏/卡被盖住的抑制到此结束）
+            // 详情重建恢复自动播放；卡被盖住期间的后台重建保持停播抑制，等 onActive 复位
+            if (!_cardCovered) _previewSuppressed = false;
             if (!it) return AEI18n.html('<div class="assets-empty-state"><div class="assets-empty-state-icon">📄</div><div class="assets-empty-state-text">未选中</div></div>');
             var r = it._raw || it;
             var url = global.AEShared.toFileUrl(r.originalPath);
+            var ui = global.AEAssetsShared.assetTools;
+            var icon = global.AEAssetsShared.assetIcon;
+            var name = String(r.name || '');
+            var match = /\.([a-z0-9]{1,12})$/i.exec(String(r.originalPath || ''));
             var typeLabel = { image: AEI18n.t('图片'), video: AEI18n.t('视频'), audio: AEI18n.t('音频') }[r.type] || r.type;
             if (r.sequence) typeLabel = AEI18n.t('图像序列');
+            if (match) {
+                if (name.length > match[0].length && name.toLowerCase().endsWith(match[0].toLowerCase())) {
+                    name = name.slice(0, -match[0].length);
+                }
+                typeLabel = (typeLabel ? typeLabel + ' · ' : '') + match[1].toUpperCase();
+            }
             var preview = '';
             var seqRow = r.sequence ? '<div class="assets-detail-row"><span class="k">' + AEI18n.t('帧数') + '</span><span class="v">' + _esc(AEI18n.t('{n} 帧', { n: r.sequence.count })) + '</span></div>' : '';
             if (r.missing) {
@@ -1587,7 +1652,7 @@
                 // data-movpath 保留：无画面/报错时转去转码兜底（_onPreviewVideoUnplayable）
                 preview = '<video preload="auto" muted autoplay loop src="' + _esc(url) + '" data-movpath="' + _esc(r.originalPath) + '"></video><div class="mov-fallback" style="display:none;width:100%"></div>';
             } else if (r.type === 'audio') {
-                preview = '<audio controls src="' + _esc(url) + '" style="width:100%"></audio>';
+                preview = '<audio controls preload="auto" src="' + _esc(url) + '" style="width:100%"></audio>';
             } else {
                 preview = '<div class="assets-empty-state"><div class="assets-empty-state-icon">📄</div><div class="assets-empty-state-text">' + _esc(r.type) + '</div></div>';
             }
@@ -1605,21 +1670,21 @@
                 + '<div class="assets-detail-section">'
                 + '<div class="assets-detail-section-title">' + AEI18n.t('详情') + '</div>'
                 + '<div class="assets-detail-section-body">'
-                + '<div class="assets-detail-row"><span class="k">' + AEI18n.t('名称') + '</span><span class="v">' + _esc(r.name) + '</span></div>'
+                + '<div class="assets-detail-row"><span class="k">' + AEI18n.t('名称') + '</span><span class="v" title="' + _esc(r.name) + '">' + _esc(name) + '</span></div>'
                 + '<div class="assets-detail-row"><span class="k">' + AEI18n.t('类型') + '</span><span class="v">' + _esc(typeLabel) + '</span></div>'
                 + seqRow
-                + '<div class="assets-detail-row"><span class="k">' + AEI18n.t('路径') + '</span><span class="v">' + _esc(r.originalPath) + '</span></div>'
+                + '<div class="assets-detail-row"><span class="k">' + AEI18n.t('路径') + '</span>' + ui.pathValue(r.originalPath, true) + '</div>'
                 + '<div class="assets-detail-row"><span class="k">' + AEI18n.t('大小') + '</span><span class="v">' + _fmtSize(r.size || 0) + '</span></div>'
-                + '<div class="assets-detail-row"><span class="k">' + AEI18n.t('添加时间') + '</span><span class="v">' + _esc(r.addedAt || '') + '</span></div>'
+                + ui.dateRow(AEI18n.t('添加时间'), r.addedAt, AEI18n.t('添加'))
                 + '</div></div>'
                 // 操作按钮
                 + '<div class="assets-detail-actions">'
                 + (r.missing
-                    ? '<button class="btn btn-slice secondary" data-act="relink" data-id="' + _esc(r.id) + '">' + AEI18n.t('重新定位') + '</button>'
-                        + '<button class="btn btn-slice secondary" data-act="relinkFolder" data-id="' + _esc(r.id) + '">' + AEI18n.t('从文件夹查找…') + '</button>'
+                    ? '<button class="btn btn-slice secondary" data-act="relink" data-id="' + _esc(r.id) + '">' + icon('link', 13) + AEI18n.t('重新定位') + '</button>'
+                        + '<button class="btn btn-slice secondary" data-act="relinkFolder" data-id="' + _esc(r.id) + '">' + icon('folder', 13) + AEI18n.t('从文件夹查找…') + '</button>'
                     : '')
-                + '<button class="btn btn-slice secondary" data-act="importAE" data-id="' + _esc(r.id) + '">' + AEI18n.t('导入AE') + '</button>'
-                + '<button class="btn btn-slice secondary" data-act="delete" data-id="' + _esc(r.id) + '">' + AEI18n.t('归档') + '</button>'
+                + '<button class="btn btn-slice secondary" data-act="importAE" data-id="' + _esc(r.id) + '">' + icon('import', 13) + AEI18n.t('导入AE').replace(/(\S)AE$/, '$1 AE') + '</button>'
+                + '<button class="btn btn-slice secondary" data-act="delete" data-id="' + _esc(r.id) + '">' + icon('archive', 13) + AEI18n.t('归档') + '</button>'
                 + '</div>'
                 // 备注（三库统一字段；失焦保存，上限 2000 与工具面一致）
                 + '<textarea class="assets-ref-notes" data-id="' + _esc(r.id) + '" maxlength="2000" placeholder="' + _esc(AEI18n.t('备注…')) + '">' + _esc(r.notes || '') + '</textarea>'
@@ -1647,7 +1712,8 @@
             });
         }
 
-        function _handleDetailAction(act, id) {
+        function _handleDetailAction(act, id, button) {
+            if (act === 'copySourcePath') return global.AEAssetsShared.assetTools.copyPath(button);
             if (act === 'fullscreen') _fullscreen(id);
             else if (act === 'importAE') _importToAE(id).catch(function (e) { if (global.AEToast) AEToast.error(AEI18n.t('导入AE失败: ') + (e.message || e)); });
             else if (act === 'relink') _relinkByFile(id);
@@ -1759,6 +1825,18 @@
             if (started === false && global.AEToast) AEToast.warn(AEI18n.t('正在执行操作，请等待'));
         }
 
+        async function _scanForRelink(scopeIds) {
+            var scan = await store.scanMissing();
+            var unknown = new Set((scan && scan.unknownIds) || []);
+            var missing = _scopeMissing(store.listMissing(), scopeIds).filter(function (item) { return !unknown.has(item.id); });
+            if (unknown.size) {
+                var message = AEI18n.t('无法核验 {n} 个文件，已保留相关记录', { n: unknown.size });
+                if (!missing.length) throw new Error(message);
+                if (global.AEToast) AEToast.warn(message);
+            }
+            return missing;
+        }
+
         function _relinkByFolder(scopeIds) {
             if (_busy) { if (global.AEToast) AEToast.warn(AEI18n.t('正在执行操作，请等待')); return; }
             if (!_relinkTool()) { if (global.AEToast) AEToast.warn(AEI18n.t('重新定位不可用')); return; }
@@ -1775,11 +1853,11 @@
                 tone: 'info',
                 dismissible: false
             }) : null;
-            store.scanMissing().catch(function () { return null; }).then(function () {
+            _scanForRelink(scopeIds).then(function (missing) {
                 if (scanNotice) { try { scanNotice.close(); } catch (_) {} }
                 _busy = false;
                 if (_destroyed) return;
-                if (!_scopeMissing(store.listMissing(), scopeIds).length) {
+                if (!missing.length) {
                     if (global.AEToast) AEToast.info(AEI18n.t('没有丢失的素材'));
                     return;
                 }
@@ -1788,24 +1866,269 @@
                     title: AEI18n.t('选择包含丢失素材的文件夹')
                 }, function (dir) {
                     if (!dir || _destroyed) return;
-                    _runRelink({ root: dir, skipScan: true, scopeIds: scopeIds });
+                    _runRelink({ root: dir, checkedIds: missing.map(function (item) { return item.id; }) });
                 });
                 if (started === false && global.AEToast) AEToast.warn(AEI18n.t('正在执行操作，请等待'));
+            }, function (err) {
+                _busy = false;
+                if (scanNotice) scanNotice.close();
+                if (!_destroyed && global.AEToast) AEToast.warn(AEI18n.t('扫描失败: {detail}', { detail: err.message || String(err) }));
             });
         }
 
-        function _relinkResultNotice(res, relinked, scopeIds) {
-            var rest = _scopeMissing(store.listMissing(), scopeIds).length;
-            var suffix = '';
-            if (res && res.ambiguous && res.ambiguous.length) {
-                suffix += AEI18n.t('；{n} 个同名文件有多个候选，未自动匹配', { n: res.ambiguous.length });
+        function _snapItem(it) {
+            it = it || {};
+            return {
+                id: String(it.id == null ? '' : it.id),
+                name: it.name || '',
+                oldPath: it.originalPath || '',
+                type: it.type || '',
+                size: Number(it.size) || 0
+            };
+        }
+
+        function _relinkReasonLabel(u) {
+            var reason = u && u.reason;
+            if (reason === 'unverified') return AEI18n.t('文件状态未确认或已变化，请重新扫描');
+            if (reason === 'not-found') return AEI18n.t('所选位置没有同名文件');
+            if (reason === 'mapped-missing') return AEI18n.t('按原目录结构推断的新位置不存在');
+            if (reason === 'claimed') return AEI18n.t('同名文件已被其他素材匹配');
+            if (reason === 'ambiguous') return u.candidates && u.candidates.length === 1
+                ? AEI18n.t('请确认候选文件') : AEI18n.t('多个同名候选，未自动匹配');
+            if (reason === 'path-invalid') {
+                return u && u.detail ? AEI18n.t('新路径不可用：{reason}', { reason: u.detail }) : AEI18n.t('路径校验未通过');
             }
-            if (res && res.errors) suffix += AEI18n.t('；部分目录读取失败，结果可能不完整');
-            if (rest) suffix += AEI18n.t('；仍有 {n} 个未找到', { n: rest });
-            if (res && res.truncated) suffix += AEI18n.t('；扫描达到上限，结果可能不完整');
-            if (!global.AEToast) return;
-            if (relinked > 0) AEToast.success(AEI18n.t('已重新定位 {n} 个素材', { n: relinked }) + suffix);
-            else AEToast.warn(AEI18n.t('未找到可匹配的素材') + suffix);
+            if (reason === 'entry-missing') return AEI18n.t('索引条目已不存在或已归档');
+            if (reason === 'path-empty') return AEI18n.t('路径为空或含非法字符');
+            if (reason === 'path-rejected') return AEI18n.t('路径校验未通过');
+            if (reason === 'duplicate') return AEI18n.t('重复条目');
+            if (reason === 'save-failed') return AEI18n.t('保存索引失败：{reason}', { reason: (u && u.detail) || '' });
+            return AEI18n.t('未找到');
+        }
+
+        function _skipReasonCode(reason) {
+            if (reason === 'not-found' || reason === 'missing-id' || reason === 'archived') return 'entry-missing';
+            if (reason === 'empty-path' || reason === 'invalid-path') return 'path-empty';
+            if (reason === 'path-rejected') return 'path-rejected';
+            if (reason === 'duplicate') return 'duplicate';
+            return reason || 'unknown';
+        }
+
+        function _closeRelinkPanel() {
+            if (_relinkPanelEl && _relinkPanelEl.parentNode) _relinkPanelEl.parentNode.removeChild(_relinkPanelEl);
+            _relinkPanelEl = null;
+            if (_relinkPanelKey) {
+                try { document.removeEventListener('keydown', _relinkPanelKey); } catch (_) {}
+                _relinkPanelKey = null;
+            }
+        }
+
+        function _openRelinkResultPanel(outcome) {
+            _closeRelinkPanel();
+            outcome = outcome || {};
+            outcome.relinked = outcome.relinked || [];
+            outcome.unresolved = outcome.unresolved || [];
+            outcome.warnings = outcome.warnings || [];
+            var overlay = document.createElement('div');
+            overlay.className = 'assets-archive-panel assets-relink-panel';
+            var box = document.createElement('div');
+            var page = 0;
+            var pageSize = 60;
+            box.className = 'assets-archive-box assets-relink-box';
+            overlay.appendChild(box);
+
+            function render() {
+                var relinked = outcome.relinked;
+                var unresolved = outcome.unresolved;
+                var pages = Math.ceil((unresolved.length + relinked.length) / pageSize);
+                page = Math.max(0, Math.min(page, pages - 1));
+                var start = page * pageSize;
+                var end = start + pageSize;
+                var totalMissing = 0;
+                try { totalMissing = store.listMissing().length; } catch (_) {}
+                var summary = AEI18n.t('已重新定位 {n} 个', { n: relinked.length }) + ' · '
+                    + AEI18n.t('未处理 {n} 个', { n: unresolved.length });
+                var html = '<div class="assets-archive-head">'
+                    + '<span class="assets-archive-title">' + _esc(AEI18n.t('重新定位结果'))
+                    + '<span class="assets-archive-count">' + (unresolved.length + relinked.length) + '</span></span>'
+                    + '<span class="assets-archive-sub">' + _esc(summary) + '</span>'
+                    + '<button class="btn btn-slice secondary" data-relink-act="close">' + _esc(AEI18n.t('关闭')) + '</button>'
+                    + '</div>';
+                html += '<div class="assets-relink-body">';
+                for (var wi = 0; wi < outcome.warnings.length; wi++) {
+                    var w = outcome.warnings[wi];
+                    var wt = w.code === 'errors'
+                        ? AEI18n.t('部分目录读取失败，结果可能不完整')
+                        : (w.code === 'truncated' ? AEI18n.t('扫描达到上限，结果可能不完整') : '');
+                    if (wt) html += '<div class="assets-relink-warn">' + _esc(wt) + '</div>';
+                }
+                if (start < unresolved.length) {
+                    html += '<div class="assets-relink-section"><div class="assets-relink-section-title is-unresolved">'
+                        + _esc(AEI18n.t('未处理')) + ' (' + unresolved.length + ')</div>';
+                    for (var i = start; i < Math.min(end, unresolved.length); i++) {
+                        var u = unresolved[i];
+                        html += '<div class="assets-relink-row is-unresolved" data-relink-item="' + _esc(u.id) + '">'
+                            + '<div class="assets-relink-row-top"><span class="assets-relink-row-name">' + _esc(u.name) + '</span>'
+                            + '<span class="assets-relink-row-reason">' + _esc(_relinkReasonLabel(u)) + '</span></div>'
+                            + '<div class="assets-relink-path">' + _esc(u.oldPath) + '</div>';
+                        if (u.expectedPath) {
+                            html += '<div class="assets-relink-path">' + _esc(u.expectedPath) + '</div>';
+                        }
+                        if (u.reason === 'ambiguous' && u.candidates && u.candidates.length) {
+                            html += '<div class="assets-relink-candidates">';
+                            for (var ci = 0; ci < u.candidates.length; ci++) {
+                                var cand = u.candidates[ci];
+                                html += '<div class="assets-relink-candidate">'
+                                    + '<span class="assets-relink-candidate-path">' + _esc(cand.path) + '</span>'
+                                    + (cand.size ? '<span class="assets-relink-candidate-size">' + _esc(_fmtSize(cand.size)) + '</span>' : '');
+                                if (cand.invalidReason) {
+                                    html += '<span class="assets-relink-row-reason">'
+                                        + _esc(AEI18n.t('新路径不可用：{reason}', { reason: cand.invalidReason })) + '</span>';
+                                } else {
+                                    html += '<button class="btn btn-slice secondary" data-relink-act="use-candidate" data-index="' + i + '" data-candidate="' + ci + '">'
+                                        + _esc(AEI18n.t('选用')) + '</button>';
+                                }
+                                html += '</div>';
+                            }
+                            html += '</div>';
+                        }
+                        html += '<div class="assets-relink-row-actions">'
+                            + '<button class="btn btn-slice secondary" data-relink-act="retry-file" data-id="' + _esc(u.id) + '">' + _esc(AEI18n.t('重新定位…')) + '</button>'
+                            + '<button class="btn btn-slice secondary" data-relink-act="retry-folder" data-id="' + _esc(u.id) + '">' + _esc(AEI18n.t('从文件夹查找…')) + '</button>'
+                            + '<button class="btn btn-slice secondary" data-relink-act="reveal" data-id="' + _esc(u.id) + '">' + _esc(AEI18n.t('在列表中查看')) + '</button>'
+                            + '</div></div>';
+                    }
+                    html += '</div>';
+                }
+                if (relinked.length && end > unresolved.length) {
+                    html += '<div class="assets-relink-section"><div class="assets-relink-section-title">'
+                        + _esc(AEI18n.t('已重新定位')) + ' (' + relinked.length + ')</div>';
+                    for (var si = Math.max(0, start - unresolved.length); si < Math.min(relinked.length, end - unresolved.length); si++) {
+                        var s = relinked[si];
+                        html += '<div class="assets-relink-row is-success">'
+                            + '<div class="assets-relink-row-top"><span class="assets-relink-row-name">' + _esc(s.name) + '</span>'
+                            + '<span class="assets-relink-row-reason">' + _esc(AEI18n.t('已重新定位')) + '</span></div>'
+                            + '<div class="assets-relink-path">' + _esc(s.oldPath) + ' → ' + _esc(s.newPath) + '</div>'
+                            + '</div>';
+                    }
+                    html += '</div>';
+                }
+                html += '</div>';
+                if (pages > 1) {
+                    html += '<div class="assets-archive-foot">'
+                        + '<button class="btn btn-slice secondary" data-relink-act="prev"' + (!page ? ' disabled' : '') + '>' + _esc(AEI18n.t('上一页')) + '</button>'
+                        + '<span>' + (page + 1) + ' / ' + pages + '</span>'
+                        + '<button class="btn btn-slice secondary" data-relink-act="next"' + (page + 1 >= pages ? ' disabled' : '') + '>' + _esc(AEI18n.t('下一页')) + '</button></div>';
+                }
+                html += '<div class="assets-archive-foot"><span class="assets-archive-foot-hint">' + _esc(summary) + '</span>'
+                    + '<button class="btn btn-slice secondary" data-relink-act="view-missing">' + _esc(AEI18n.t('查看丢失素材 ({n})', { n: totalMissing })) + '</button>'
+                    + '<button class="btn btn-slice primary" data-relink-act="close">' + _esc(AEI18n.t('关闭')) + '</button>'
+                    + '</div>';
+                box.innerHTML = html;
+            }
+
+            box.addEventListener('click', function (e) {
+                var btn = e.target && e.target.closest ? e.target.closest('[data-relink-act]') : null;
+                if (!btn) return;
+                var act = btn.getAttribute('data-relink-act');
+                if (act === 'close') { _closeRelinkPanel(); return; }
+                if (act === 'prev' || act === 'next') { page += act === 'next' ? 1 : -1; render(); return; }
+                if (act === 'view-missing') {
+                    _closeRelinkPanel();
+                    if (_tv && _tv.setMissingOnly) _tv.setMissingOnly(true, { clearSearch: true });
+                    return;
+                }
+                if (act === 'reveal') {
+                    var rid = btn.getAttribute('data-id');
+                    _closeRelinkPanel();
+                    if (_tv && _tv.revealItem) _tv.revealItem(rid);
+                    return;
+                }
+                if (act === 'retry-file') { _relinkByFile(btn.getAttribute('data-id')); return; }
+                if (act === 'retry-folder') { _relinkByFolder([btn.getAttribute('data-id')]); return; }
+                if (act === 'use-candidate') {
+                    var idx = Number(btn.getAttribute('data-index'));
+                    var cidx = Number(btn.getAttribute('data-candidate'));
+                    var u = outcome.unresolved[idx];
+                    var c = u && u.candidates ? u.candidates[cidx] : null;
+                    if (!u || !c) return;
+                    if (_busy) { if (global.AEToast) AEToast.warn(AEI18n.t('正在执行操作，请等待')); return; }
+                    _busy = true;
+                    store.relinkBatch([{ id: u.id, path: c.path, size: c.size }]).then(function (r) {
+                        _busy = false;
+                        if (_destroyed) return;
+                        if (r && r.relinked > 0) {
+                            outcome.unresolved.splice(idx, 1);
+                            var usedPath = c.path.toLowerCase();
+                            outcome.unresolved.forEach(function (other) {
+                                if (!other.candidates || !other.candidates.length) return;
+                                other.candidates = other.candidates.filter(function (candidate) {
+                                    return candidate.path.toLowerCase() !== usedPath;
+                                });
+                                if (!other.candidates.length) other.reason = 'claimed';
+                            });
+                            outcome.relinked.push({
+                                id: u.id, name: u.name, oldPath: u.oldPath,
+                                newPath: c.path, type: u.type, size: c.size
+                            });
+                            _refreshListOnly();
+                            if (global.AEToast) AEToast.success(AEI18n.t('已重新定位 {n} 个素材', { n: 1 }));
+                            render();
+                        } else {
+                            var skipReason = '';
+                            var sList = (r && r.skippedList) || [];
+                            for (var sk = 0; sk < sList.length; sk++) {
+                                if (sList[sk] && String(sList[sk].id) === String(u.id)) {
+                                    skipReason = _skipReasonCode(sList[sk].reason);
+                                    break;
+                                }
+                            }
+                            if (skipReason) {
+                                u.reason = skipReason;
+                                u.expectedPath = c.path;
+                                u.candidates = [];
+                                render();
+                            }
+                            if (global.AEToast) {
+                                AEToast.warn(AEI18n.t('重新定位失败: ') + _relinkReasonLabel(u));
+                            }
+                        }
+                    }).catch(function (e) {
+                        _busy = false;
+                        if (_destroyed) return;
+                        if (global.AEToast) AEToast.error(AEI18n.t('重新定位失败: ') + (e && e.message ? e.message : e));
+                    });
+                }
+            });
+
+            overlay.addEventListener('click', function (e) {
+                if (e.target === overlay) _closeRelinkPanel();
+            });
+            _relinkPanelKey = function (e) {
+                if (e && e.key === 'Escape') _closeRelinkPanel();
+            };
+            try { document.addEventListener('keydown', _relinkPanelKey); } catch (_) {}
+            _relinkPanelEl = overlay;
+            document.body.appendChild(overlay);
+            render();
+        }
+
+        function _showRelinkOutcome(outcome) {
+            var rn = (outcome.relinked || []).length;
+            var un = (outcome.unresolved || []).length;
+            var warnText = '';
+            var ws = outcome.warnings || [];
+            for (var wi = 0; wi < ws.length; wi++) {
+                if (ws[wi].code === 'errors') warnText += ' · ' + AEI18n.t('部分目录读取失败，结果可能不完整');
+                else if (ws[wi].code === 'truncated') warnText += ' · ' + AEI18n.t('扫描达到上限，结果可能不完整');
+            }
+            if (global.AEToast) {
+                if (rn > 0 && un === 0) AEToast.success(AEI18n.t('已重新定位 {n} 个素材', { n: rn }) + warnText);
+                else if (rn > 0) AEToast.warn(AEI18n.t('已重新定位 {n} 个素材，{m} 个未处理', { n: rn, m: un }) + warnText);
+                else if (un > 0) AEToast.warn(AEI18n.t('未找到可匹配的素材，{m} 个未处理', { m: un }) + warnText);
+                else AEToast.info(AEI18n.t('未找到可匹配的素材') + warnText);
+            }
+            if (outcome.total > 0) _openRelinkResultPanel(outcome);
         }
 
         function _runRelink(opts) {
@@ -1888,7 +2211,7 @@
 
             return Promise.resolve()
                 .then(function () {
-                    if (opts.skipScan) return null;
+                    if (opts.checkedIds) return _scopeMissing(store.listMissing(), opts.checkedIds);
                     // 扫描丢失标记可能涉及全库：给一张不可取消的短卡片，避免点完没有反馈
                     if (global.AENotice) {
                         scanNotice = global.AENotice.show({
@@ -1899,21 +2222,39 @@
                             dismissible: false
                         });
                     }
-                    return store.scanMissing().catch(function () { return null; }).then(function () {
-                        _closeScanNotice();
-                    });
+                    return _scanForRelink(scopeIds);
                 })
-                .then(function () {
+                .then(function (missing) {
+                    _closeScanNotice();
                     if (_destroyed) return null;
-                    var missing = _scopeMissing(store.listMissing(), scopeIds);
                     if (!missing.length) {
                         if (global.AEToast) AEToast.info(AEI18n.t('没有丢失的素材'));
+                        return null;
+                    }
+                    if (anchorId && !missing.some(function (item) { return item.id === anchorId; })) {
+                        if (global.AEToast) AEToast.warn(AEI18n.t('文件状态未确认或已变化，请重新扫描'));
                         return null;
                     }
                     var anchor = anchorId ? _findItem(anchorId) : null;
                     if (anchorId && (!anchor || !anchor.missing)) {
                         if (global.AEToast) AEToast.info(AEI18n.t('该素材已可访问，无需重新定位'));
                         return null;
+                    }
+                    var snapById = {};
+                    for (var si = 0; si < missing.length; si++) snapById[String(missing[si].id)] = _snapItem(missing[si]);
+                    var outcome = { total: missing.length, relinked: [], unresolved: [], warnings: [] };
+                    var processed = new Set();
+                    function addUnresolved(item, reason, extra) {
+                        var sp = snapById[String(item && item.id)] || _snapItem(item);
+                        if (processed.has(sp.id)) return;
+                        processed.add(sp.id);
+                        var rec = { id: sp.id, name: sp.name, oldPath: sp.oldPath, type: sp.type, size: sp.size, reason: reason };
+                        if (extra) {
+                            for (var ek in extra) {
+                                if (Object.prototype.hasOwnProperty.call(extra, ek)) rec[ek] = extra[ek];
+                            }
+                        }
+                        outcome.unresolved.push(rec);
                     }
                     if (!anchorId) {
                         scannedDirs = 0;
@@ -1934,12 +2275,49 @@
                             if (!_destroyed && cancelled && global.AEToast) AEToast.info(AEI18n.t('已取消'));
                             return null;
                         }
+                        if (res.truncated) outcome.warnings.push({ code: 'truncated' });
+                        if (res.errors) outcome.warnings.push({ code: 'errors', count: res.errors });
+                        var amb = res.ambiguous || [];
+                        for (var ai = 0; ai < amb.length; ai++) {
+                            var rawCands = amb[ai].candidates || [];
+                            var safeCands = [];
+                            for (var cai = 0; cai < rawCands.length; cai++) {
+                                var candItem = rawCands[cai];
+                                safeCands.push({
+                                    path: candItem.path,
+                                    size: candItem.size,
+                                    score: candItem.score,
+                                    invalidReason: _pathRejected(candItem.path) || null
+                                });
+                            }
+                            addUnresolved(amb[ai].item, 'ambiguous', { candidates: safeCands });
+                        }
+                        var unmatched = res.unmatched || [];
+                        for (var uni = 0; uni < unmatched.length; uni++) {
+                            addUnresolved(unmatched[uni].item, unmatched[uni].reason || 'not-found',
+                                { expectedPath: unmatched[uni].expectedPath || null });
+                        }
                         var usable = [];
-                        for (var mi = 0; mi < res.matches.length; mi++) {
-                            if (!_pathRejected(res.matches[mi].path)) usable.push(res.matches[mi]);
+                        var rejected = [];
+                        var planMatches = res.matches || [];
+                        for (var mi = 0; mi < planMatches.length; mi++) {
+                            var bad = _pathRejected(planMatches[mi].path);
+                            if (bad) rejected.push({ item: planMatches[mi].item, path: planMatches[mi].path, reason: String(bad) });
+                            else usable.push(planMatches[mi]);
+                        }
+                        for (var ri = 0; ri < rejected.length; ri++) {
+                            addUnresolved(rejected[ri].item, 'path-invalid',
+                                { detail: rejected[ri].reason, expectedPath: rejected[ri].path });
+                        }
+                        function finalizeOutcome() {
+                            for (var fi = 0; fi < missing.length; fi++) {
+                                var fid = String(missing[fi].id);
+                                if (!processed.has(fid)) addUnresolved(missing[fi], 'not-found', null);
+                            }
                         }
                         if (!usable.length) {
-                            _relinkResultNotice(res, 0, scopeIds);
+                            finalizeOutcome();
+                            _showRelinkOutcome(outcome);
                             return null;
                         }
                         var entries = usable.map(function (m) {
@@ -1949,7 +2327,41 @@
                             if (_destroyed) return;
                             _refreshListOnly();
                             if (anchorId) { try { _tv.select(anchorId); } catch (_) {} }
-                            _relinkResultNotice(res, (r && r.relinked) ? r.relinked : 0, scopeIds);
+                            var skippedMap = {};
+                            var skippedList = (r && r.skippedList) || [];
+                            for (var ski = 0; ski < skippedList.length; ski++) {
+                                if (skippedList[ski] && skippedList[ski].id != null) {
+                                    skippedMap[String(skippedList[ski].id)] = _skipReasonCode(skippedList[ski].reason);
+                                }
+                            }
+                            for (var ui2 = 0; ui2 < usable.length; ui2++) {
+                                var um = usable[ui2];
+                                var uid = String(um.item.id);
+                                var snap = snapById[uid] || _snapItem(um.item);
+                                if (skippedMap[uid]) {
+                                    addUnresolved(um.item, skippedMap[uid], { expectedPath: um.path });
+                                } else {
+                                    processed.add(uid);
+                                    outcome.relinked.push({
+                                        id: uid,
+                                        name: snap.name,
+                                        oldPath: snap.oldPath,
+                                        newPath: um.path,
+                                        type: snap.type,
+                                        size: Number(um.size) || snap.size || 0
+                                    });
+                                }
+                            }
+                            finalizeOutcome();
+                            _showRelinkOutcome(outcome);
+                        }).catch(function (err) {
+                            if (_destroyed) return;
+                            for (var ei = 0; ei < usable.length; ei++) {
+                                addUnresolved(usable[ei].item, 'save-failed',
+                                    { detail: err && err.message ? err.message : String(err), expectedPath: usable[ei].path });
+                            }
+                            finalizeOutcome();
+                            _showRelinkOutcome(outcome);
                         });
                     });
                 })
@@ -1974,13 +2386,22 @@
                 tone: 'info',
                 dismissible: false
             }) : null;
+            var scan;
             try {
-                await store.scanMissing();
-            } catch (_) {}
+                scan = await store.scanMissing();
+            } catch (err) {
+                if (notice) notice.close();
+                _busy = false;
+                if (!_destroyed && global.AEToast) AEToast.error(AEI18n.t('扫描失败: {detail}', { detail: err.message || String(err) }));
+                return;
+            }
             if (_destroyed) { _busy = false; if (notice) notice.close(); return; }
             if (notice) notice.close();
             _busy = false;
-            var missing = store.listMissing();
+            var unknown = new Set((scan && scan.unknownIds) || []);
+            var missing = store.listMissing().filter(function (item) { return !unknown.has(item.id); });
+            if (unknown.size && global.AEToast) AEToast.warn(AEI18n.t('无法核验 {n} 个文件，已保留相关记录', { n: unknown.size }));
+            if (unknown.size && !missing.length) return;
             if (missing.length === 0) {
                 if (global.AEToast) AEToast.info(AEI18n.t('没有丢失索引的素材'));
                 return;
@@ -1993,7 +2414,10 @@
             ).then(function (ok) {
                 if (!ok) return;
                 _busy = true;
-                store.cleanMissing().then(function (res) {
+                store.cleanMissing(missing.map(function (item) { return item.id; })).then(function (res) {
+                    if (res.unknownIds && res.unknownIds.length && global.AEToast) {
+                        AEToast.warn(AEI18n.t('无法核验 {n} 个文件，已保留相关记录', { n: res.unknownIds.length }));
+                    }
                     _busy = false;
                     _refresh();
                     if (global.AEToast) AEToast.success(AEI18n.t('已清理 ') + res.cleaned + AEI18n.t(' 个丢失索引'));
@@ -2205,9 +2629,12 @@
         function onActive() {
             // 卡回到顶层：onCovered 清了 media src，这里只重渲染详情恢复媒体。
             // 不调 _refresh（全量重建树 + 重置选中）——树数据在被盖住期间不变，重建会闪。
-            if (_tv && _tv.refreshDetail) _tv.refreshDetail();
+            _cardCovered = false;
+            if (_tv && _tv.refreshDetail) _tv.refreshDetail(true);
         }
         function onCovered() {
+            _cardCovered = true;
+            _closeRelinkPanel();
             // CEF 88 点竖条不夺焦，编辑中切卡须主动 blur-save（对齐 presetView/projectAssetView 同款）——
             // 备注只在 focusout 落盘，被覆盖后 textarea 收不到 blur，不主动保存则关闭面板即丢输入
             if (_notesEditing) {
@@ -2261,6 +2688,7 @@
 
         function destroy() {
             _destroyed = true;
+            _closeRelinkPanel();
             // 扫描暂停时 waitIfPaused 的 Promise 仍挂着：先停止并唤醒，避免扫描协程常驻
             if (_relinkAbort) { try { _relinkAbort(); } catch (_) {} _relinkAbort = null; }
             _closeLightbox();
@@ -2270,6 +2698,8 @@
             dz.removeEventListener('dragleave', _handlers.dragleave);
             dz.removeEventListener('drop', _handlers.drop);
             if (_tv) _tv.destroy();
+            if (_coverPv && _coverPv.dispose) _coverPv.dispose();
+            _coverPv = null;
             pane.innerHTML = '';
         }
 

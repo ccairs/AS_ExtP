@@ -19,6 +19,7 @@
         var _activityZone = null;
         var _behaviorRegistry = null;
         var _settings = null;
+        var _initialDataDir = '';
 
         var _container = null;
         var _ctx = {
@@ -49,7 +50,14 @@
         var _contextMenuEl = null;
         var _contextMenuHideHandler = null;
 
+        function _currentDataDir() {
+            var shared = global.AEShared;
+            var root = shared && typeof shared.getDataDir === 'function' && shared.getDataDir();
+            return (root && root.dir) || '';
+        }
+
         function init(opts) {
+            _initialDataDir = _currentDataDir();
             opts = opts || {};
             _container = document.createElement('div');
             _container.className = 'dspet-container';
@@ -1065,6 +1073,8 @@
         // 显式卸载仍走 destroy()。返回值仅供诊断（false 含「同步未落盘/回落异步」），
         // 调用方不据此阻断卸载
         function flush() {
+            // 切换目录后卸载的实例仍持有原目录的内存数据。
+            if (_initialDataDir !== _currentDataDir()) return false;
             var ok = true;
             try {
                 if (_activityZone && typeof _activityZone.flush === 'function') _activityZone.flush();
@@ -1077,6 +1087,34 @@
                 }
             }
             return ok;
+        }
+
+        function _canMigrate() {
+            return _initialDataDir === _currentDataDir() && !(_chat && _chat.isActive()) &&
+                !(_bubble && _bubble.hasDraft && _bubble.hasDraft());
+        }
+
+        // 迁移等待初始读取，写入本次会话有改动的库。复制期间有新修改时快照失效。
+        async function flushForMigration(timeout) {
+            var stores = [_settings, _history, _memory].filter(Boolean);
+            var ready = stores.map(function (m) { return m.whenReady(); });
+            if (_activityZone) ready.push(_activityZone.whenReady());
+            if (await Promise.race([Promise.all(ready), timeout].filter(Boolean)) === false) return false;
+            if (!_canMigrate()) return false;
+            var recovery = stores.map(function (m) { return m.recoverForMigration(); });
+            if (await Promise.race([Promise.all(recovery), timeout].filter(Boolean)) === false || !_canMigrate()) return false;
+            if (_activityZone) _activityZone.flush();
+            var bounds = _activityZone && JSON.stringify(_activityZone.getBounds());
+            var revisions = stores.map(function (m) { return m.getMigrationRevision(); });
+            if (revisions.includes(null)) return false;
+            for (var i = 0; i < stores.length; i++) {
+                if (revisions[i] && !stores[i].flush({ migration: true })) return false;
+            }
+            return function () {
+                if (!_canMigrate()) return false;
+                if (_activityZone && bounds !== JSON.stringify(_activityZone.getBounds())) return false;
+                return stores.every(function (m, idx) { return m.getMigrationRevision() === revisions[idx]; });
+            };
         }
 
         function destroy() {
@@ -1142,6 +1180,7 @@
             },
             // 面板卸载前统一 flush 各库防抖窗口（main.js beforeunload → petIndex.flush）
             flush: flush,
+            flushForMigration: flushForMigration,
             destroy: destroy,
             getBehaviorRegistry: function () { return _behaviorRegistry; },
             getActivityZone: function () { return _activityZone; },

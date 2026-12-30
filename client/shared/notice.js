@@ -39,7 +39,8 @@
     function showNotice(opts) {
         opts = opts || {};
         var id = opts.id || ('notice_' + Date.now() + '_' + Math.random().toString(36).slice(2));
-        if (cards[id]) {
+        var previous = cards[id];
+        if (previous) {
             closeNotice(id, null, true);
         }
 
@@ -106,7 +107,12 @@
         });
 
         stack.appendChild(card);
-        cards[id] = { el: card, onClose: opts.onClose || null };
+        var sound = tone === 'info' && opts.actions && opts.actions.length ? 'receive' : tone;
+        if (opts.progress != null && tone === 'info') sound = null;
+        cards[id] = { el: card, onClose: opts.onClose || null, sound: sound };
+        if (sound && (!previous || previous.sound !== sound) && typeof global.aeBeep === 'function') {
+            global.aeBeep(sound);
+        }
         return { id: id, close: function (result) { closeNotice(id, result, false); } };
     }
 

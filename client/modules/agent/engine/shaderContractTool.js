@@ -54,6 +54,7 @@
                 + 'layers=映射图层（iChannel1/2/3：用合成里另一张图当输入，置换/遮罩/参考图），'
                 + 'camera=相机/3D 与 raymarch 配方，lights=灯光与光照配方，iter=帧内多趟迭代，'
                 + 'solve=结算器（@solve/@solveHz/@solveRes），history=输入历史（拖尾/残影），'
+                + 'mask=蒙版数据（蒙版几何 uMask*、覆盖度采样器 iMask、@maskSource），'
                 + 'core=系统提示词常驻的那部分契约（入口/基础内置/参数规范/硬性规则/示例 **+ JS 编排契约**），'
                 + 'js=只要 JS 编排契约（buildShader 产出 GLSL）。',
             input_schema: {

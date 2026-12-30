@@ -3,6 +3,10 @@
 
     var ACTIVE = null;
 
+    function feedback(type) {
+        if (typeof global.aeBeep === 'function') global.aeBeep(type);
+    }
+
     function buildOptions(inst) {
         inst.list.innerHTML = '';
         var opts = inst.el.options;
@@ -28,7 +32,23 @@
         var sel = inst.el.selectedIndex;
         if (sel >= 0 && inst.el.options[sel]) {
             inst.label.textContent = inst.el.options[sel].textContent || '';
+        } else if (inst.fitViewport) {
+            inst.label.textContent = '';
         }
+        if (inst.fitViewport) {
+            var name = inst.el.getAttribute('aria-label');
+            if (!name && inst.el.labels && inst.el.labels.length) name = inst.el.labels[0].textContent;
+            var label = inst.label.textContent;
+            inst.btn.title = name && label ? name + ' · ' + label : (name || label);
+            inst.btn.setAttribute('aria-label', inst.btn.title);
+        }
+    }
+
+    function closeFittedList(e) {
+        if (!ACTIVE || !ACTIVE.fitViewport) return;
+        // 点击前滚动到控件的事件可能在展开后才送达。
+        if (e && e.type === 'scroll' && ACTIVE.scrollHost && ACTIVE.scrollHost.scrollTop === ACTIVE.openScrollTop) return;
+        close(ACTIVE);
     }
 
     function open(inst) {
@@ -36,31 +56,60 @@
         // 原生 select 被禁用时，自定义按钮也不可展开下拉
         if (inst.el.disabled) return;
         if (ACTIVE && ACTIVE !== inst) close(ACTIVE);
+        if (inst.fitViewport) buildOptions(inst);
         var rect = inst.btn.getBoundingClientRect();
-        var w = Math.max(rect.width, 80);
         // 移到 body 下，逃逸所有层叠上下文
         if (inst.list.parentNode !== document.body) {
             document.body.appendChild(inst.list);
         }
-        inst.list.setAttribute('style',
-            'position:fixed;' +
-            'left:' + Math.round(rect.left) + 'px;' +
-            'top:' + Math.round(rect.bottom + 4) + 'px;' +
-            'width:' + Math.round(w) + 'px;' +
-            'max-height:220px;' +
-            'opacity:1;transform:translateY(0);pointer-events:auto;' +
-            'z-index:2147483647;'
-        );
+        var placement;
+        if (inst.fitViewport) {
+            var maxWidth = Math.max(0, global.innerWidth - 16);
+            var minWidth = Math.min(maxWidth, Math.max(130, Math.ceil(rect.width)));
+            var above = Math.round(rect.top) - 12;
+            var below = global.innerHeight - Math.round(rect.bottom) - 12;
+            var up = inst.el.getAttribute('data-placement') === 'top' ||
+                (below < Math.min(220, inst.el.options.length * 31 + 2) && above > below);
+            var height = Math.max(0, Math.min(220, up ? above : below));
+            placement = (up ? 'top:auto;bottom:' + (global.innerHeight - above - 8) + 'px;'
+                : 'bottom:auto;top:' + (global.innerHeight - below - 8) + 'px;') + 'right:auto;' +
+                'box-sizing:border-box;width:max-content;min-width:' + minWidth + 'px;max-width:' + maxWidth + 'px;' +
+                'max-height:' + height + 'px;overflow-y:auto;overscroll-behavior:contain;';
+        } else {
+            placement = 'left:' + Math.round(rect.left) + 'px;' +
+                'top:' + Math.round(rect.bottom + 4) + 'px;' +
+                'width:' + Math.round(Math.max(rect.width, 80)) + 'px;max-height:220px;';
+        }
+        inst.list.setAttribute('style', 'position:fixed;' + placement +
+            'opacity:1;transform:translateY(0);pointer-events:auto;z-index:2147483647;');
+        if (inst.fitViewport) {
+            var rightLimit = global.innerWidth - 8 - inst.list.offsetWidth;
+            inst.list.style.left = Math.max(8, Math.min(Math.round(rect.left), rightLimit)) + 'px';
+            inst.btn.setAttribute('aria-expanded', 'true');
+            global.addEventListener('resize', closeFittedList);
+            global.addEventListener('blur', closeFittedList);
+            if (inst.scrollHost) {
+                inst.openScrollTop = inst.scrollHost.scrollTop;
+                inst.scrollHost.addEventListener('scroll', closeFittedList);
+            }
+        }
         inst.box.classList.add('cs-open');
         inst.arrow.classList.add('cs-open');
         inst.isOpen = true;
         var cur = inst.list.querySelector('.cs-opt.active');
         if (cur) cur.scrollIntoView({ block: 'nearest' });
         ACTIVE = inst;
+        feedback('open');
     }
 
-    function close(inst) {
+    function close(inst, sound) {
         if (!inst.isOpen) return;
+        if (inst.fitViewport) {
+            global.removeEventListener('resize', closeFittedList);
+            global.removeEventListener('blur', closeFittedList);
+            if (inst.scrollHost) inst.scrollHost.removeEventListener('scroll', closeFittedList);
+            inst.btn.setAttribute('aria-expanded', 'false');
+        }
         inst.box.classList.remove('cs-open');
         inst.arrow.classList.remove('cs-open');
         // 放回原位
@@ -71,6 +120,7 @@
         inst.list.style.display = 'none';
         inst.isOpen = false;
         if (ACTIVE === inst) ACTIVE = null;
+        if (sound) feedback(sound);
     }
 
     document.addEventListener('mousedown', function (e) {
@@ -118,6 +168,8 @@
         wrap.appendChild(btn);
         wrap.appendChild(list);
 
+        var fitDialog = selectEl.closest && selectEl.closest('[data-fit-selects]');
+        if (fitDialog) list.classList.add('cs-fit');
         var inst = {
             el: selectEl,
             box: wrap,
@@ -125,12 +177,15 @@
             label: label,
             arrow: arrow,
             list: list,
+            scrollHost: fitDialog && selectEl.closest('.ae-scrollbar'),
+            fitViewport: !!fitDialog || selectEl.getAttribute('data-placement') === 'top',
             isOpen: false,
             pick: function (idx) {
-                if (selectEl.options[idx] && selectEl.options[idx].disabled) return;
+                if (selectEl.disabled || !selectEl.options[idx] || selectEl.options[idx].disabled) return;
+                var changed = selectEl.selectedIndex !== idx;
                 selectEl.selectedIndex = idx;
                 buildOptions(inst);
-                close(inst);
+                close(inst, changed ? 'select' : 'close');
                 selectEl.dispatchEvent(new Event('change', { bubbles: true }));
             },
             refresh: function () { buildOptions(inst); }
@@ -146,10 +201,20 @@
         }
         syncDisabled();
 
+        if (inst.fitViewport) {
+            btn.setAttribute('aria-expanded', 'false');
+            btn.addEventListener('mouseenter', function () {
+                // 父容器的说明可能跟随当前团队成员变化。
+                var hint = selectEl.parentNode && selectEl.parentNode.title;
+                btn.title = btn.getAttribute('aria-label') + (hint ? '\n' + hint : '');
+            });
+            btn.addEventListener('blur', function () { close(inst); });
+        }
         btn.addEventListener('mousedown', function (e) {
             e.preventDefault();
             e.stopPropagation();
-            if (inst.isOpen) close(inst); else open(inst);
+            if (inst.fitViewport) btn.focus({ preventScroll: true });
+            if (inst.isOpen) close(inst, 'close'); else open(inst);
         });
 
         btn.addEventListener('keydown', function (e) {
@@ -167,35 +232,34 @@
                             if (rows[ai] === act) { inst.pick(ai); break; }
                         }
                     } else {
-                        close(inst);
+                        close(inst, 'close');
                     }
                 } else {
                     open(inst);
                 }
-            } else if (key === 'ArrowDown') {
+            } else if (key === 'ArrowDown' || key === 'ArrowUp') {
                 e.preventDefault();
                 if (!inst.isOpen) open(inst);
+                var down = key === 'ArrowDown';
+                var sibling = down ? 'nextElementSibling' : 'previousElementSibling';
                 var cur = inst.list.querySelector('.cs-opt.active');
-                var nxt = cur ? cur.nextElementSibling : inst.list.firstElementChild;
+                var nxt = cur ? cur[sibling] : (down ? inst.list.firstElementChild : inst.list.lastElementChild);
+                while (inst.fitViewport && nxt && nxt.classList.contains('disabled')) nxt = nxt[sibling];
                 if (nxt && !nxt.classList.contains('disabled')) {
                     if (cur) cur.classList.remove('active');
                     nxt.classList.add('active');
                     nxt.scrollIntoView({ block: 'nearest' });
                 }
-            } else if (key === 'ArrowUp') {
-                e.preventDefault();
-                if (!inst.isOpen) open(inst);
-                var cur2 = inst.list.querySelector('.cs-opt.active');
-                var prv = cur2 ? cur2.previousElementSibling : inst.list.lastElementChild;
-                if (prv && !prv.classList.contains('disabled')) {
-                    if (cur2) cur2.classList.remove('active');
-                    prv.classList.add('active');
-                    prv.scrollIntoView({ block: 'nearest' });
-                }
+            } else if (key === 'Tab' && inst.fitViewport) {
+                close(inst);
             } else if (key === 'Escape') {
+                if (inst.fitViewport && inst.isOpen) {
+                    e.preventDefault();
+                    e.stopPropagation();
+                }
                 // Esc 关闭同时重建选项，把高亮复位回 selectedIndex
                 //（方向键移动过 .active 后关闭，不应残留脱钩的高亮）
-                close(inst);
+                close(inst, 'close');
                 buildOptions(inst);
             }
         });
@@ -251,6 +315,7 @@
                     var t = mutation.target;
                     if (t && t._cs && t.tagName === 'SELECT') {
                         if (t.disabled) {
+                            if (t._cs.fitViewport) close(t._cs);
                             t._cs.btn.disabled = true;
                             t._cs.btn.classList.add('cs-disabled');
                         } else {

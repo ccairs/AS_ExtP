@@ -1,17 +1,6 @@
 /**
- * theme-baseline.js — 主题变量值等价基线工具
- *
- * 职责：
- *   1. 从 theme-presets.js（vm 沙箱）/ themeApplier.js（正则提取映射）/ panel.css :root
- *      构建「每主题有效变量表」（applier 设置的变量取预设值，其余取 :root 静态值）
- *   2. 解析 client 下 10 个 CSS 的全部含 var() / 颜色字面量的声明，逐主题解析最终值
- *   3. 扫描 JS / HTML 内联样式中的 var() 引用，同样逐主题解析
- *   4. 基线数据落盘；--diff 与基线对比，仅报告「解析值变化」
- *      （变量改名但三主题解析值不变 = 值等价，不报告）
- *
- * 用法：
- *   node tools/theme-baseline.js          # 生成/覆盖基线
- *   node tools/theme-baseline.js --diff   # 对比基线，有值差异 exit 1
+ * 解析各主题的 CSS 变量和内联样式，生成主题基线。
+ * --diff 检查主题集合和各主题的解析值。
  */
 
 const fs = require('fs');
@@ -343,7 +332,7 @@ function buildAll() {
     const applierMap = loadApplierMap();
     const rootStatic = loadRootStatic();
     const { deriveThemeColors } = loadThemeApplier();
-    const themeNames = ['default', 'eva01', 'eva02'];
+    const themeNames = Object.keys(presets);
     const effMaps = {};
     for (const t of themeNames) effMaps[t] = buildEffectiveMap(presets[t], applierMap, rootStatic, deriveThemeColors);
 
@@ -366,17 +355,16 @@ function buildAll() {
     }
     const inlineRows = scanInlineVarUsages(effMaps);
 
-    // 有效变量表（三主题并集，含 UNDEF 标记）
+    // 有效变量表（各主题并集，含 UNDEF 标记）
     const allVars = new Set();
     for (const map of Object.values(effMaps)) {
         for (const k of Object.keys(map)) allVars.add(k);
     }
-    const varRows = [...allVars].sort().map((v) => ({
-        varName: v,
-        default: effMaps.default[v] != null ? String(effMaps.default[v]) : '<UNSET>',
-        eva01: effMaps.eva01[v] != null ? String(effMaps.eva01[v]) : '<UNSET>',
-        eva02: effMaps.eva02[v] != null ? String(effMaps.eva02[v]) : '<UNSET>'
-    }));
+    const varRows = [...allVars].sort().map((v) => {
+        const row = { varName: v };
+        for (const t of themeNames) row[t] = effMaps[t][v] != null ? String(effMaps[t][v]) : '<UNSET>';
+        return row;
+    });
 
     return { themeNames, varRows, cssRows, defRows, inlineRows, cssFiles };
 }
@@ -392,17 +380,16 @@ function writeTsv(file, header, rows, toCells) {
 
 function writeBaseline(data) {
     fs.mkdirSync(OUT_DIR, { recursive: true });
-    writeTsv(path.join(OUT_DIR, 'vars.tsv'), ['var', 'default', 'eva01', 'eva02'], data.varRows,
-        (r) => [r.varName, r.default, r.eva01, r.eva02]);
-    writeTsv(path.join(OUT_DIR, 'css.tsv'),
-        ['file', 'line', 'sel', 'prop', 'raw', 'default', 'eva01', 'eva02'], data.cssRows,
-        (r) => [r.file, r.line, r.sel, r.prop, r.raw, r.default, r.eva01, r.eva02]);
-    writeTsv(path.join(OUT_DIR, 'defs.tsv'),
-        ['file', 'line', 'sel', 'prop', 'raw', 'default', 'eva01', 'eva02'], data.defRows,
-        (r) => [r.file, r.line, r.sel, r.prop, r.raw, r.default, r.eva01, r.eva02]);
-    writeTsv(path.join(OUT_DIR, 'inline.tsv'),
-        ['file', 'line', 'var', 'fallback', 'default', 'eva01', 'eva02'], data.inlineRows,
-        (r) => [r.file, r.line, r.varName, r.fallback, r.default, r.eva01, r.eva02]);
+    const { themeNames } = data;
+    const values = (r) => themeNames.map((t) => r[t]);
+    writeTsv(path.join(OUT_DIR, 'vars.tsv'), ['var', ...themeNames], data.varRows,
+        (r) => [r.varName, ...values(r)]);
+    for (const [file, rows] of [['css.tsv', data.cssRows], ['defs.tsv', data.defRows]]) {
+        writeTsv(path.join(OUT_DIR, file), ['file', 'line', 'sel', 'prop', 'raw', ...themeNames], rows,
+            (r) => [r.file, r.line, r.sel, r.prop, r.raw, ...values(r)]);
+    }
+    writeTsv(path.join(OUT_DIR, 'inline.tsv'), ['file', 'line', 'var', 'fallback', ...themeNames], data.inlineRows,
+        (r) => [r.file, r.line, r.varName, r.fallback, ...values(r)]);
 }
 
 function readTsv(file) {
@@ -417,7 +404,7 @@ function readTsv(file) {
     });
 }
 
-// ── 9. diff（仅比较三主题解析值；raw 变化但值等价不报告） ──
+// ── 9. diff（原值变化且解析值相同的声明视为等价） ──
 
 function keyRows(rows, keyFn) {
     const counts = new Map();
@@ -475,6 +462,14 @@ function runDiff() {
 
     const oldVars = readTsv(path.join(OUT_DIR, 'vars.tsv'))
         ?.map((r) => ({ ...r, varName: r['var'] }));
+    if (oldVars?.length) {
+        const oldThemes = Object.keys(oldVars[0]).filter((k) => k !== 'var' && k !== 'varName');
+        if (oldThemes.length !== themes.length || themes.some((t) => !oldThemes.includes(t))) {
+            console.error('主题集合与基线不一致，基线为 ' + oldThemes.join(', ') + '，当前为 ' + themes.join(', '));
+            process.exitCode = 1;
+            return;
+        }
+    }
     total += diffTables('vars.tsv（有效变量表）', oldVars, data.varRows,
         (r) => r.varName,
         (r) => themes.map((t) => `${t}=${r[t]}`).join(' | '),

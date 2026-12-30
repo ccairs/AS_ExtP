@@ -7,12 +7,9 @@ const MODULE_ID = 'agent';
 let llmModuleContext = null;
 let llmUiInitialized = false;
 let llmModuleMounted = false;
-// mount 延迟 init 的定时器句柄 + 本周期 init 幂等标志。
-// 「刷新模块」在 500ms 延迟窗口内 deactivate→activate 时，上一周期迟到的
-// init 会与新周期的 init 双跑（重复 bridge.mount/loadSettings → 事件监听器
-// 双绑，一次点击触发两次）；unmount 清定时器并复位标志拦截迟到双跑
-let llmModuleInitTimer = null;
-let llmModuleInitDone = false;
+let inputEdgeGlow = null;
+// 每次挂载独立持有设置请求和加载结果，卸载时作废。
+let llmInitCycle = null;
 let cachedSettings = {};
 
 // 诊断出口：debugMode 下把 [tag] 前缀的消息交给 console，由 shared/logger.js
@@ -71,6 +68,7 @@ const MODULE_SETTINGS_DEFAULT = {
     shaderDraft: '',
     allowCloudModels: false,
     webSearchEnabled: true,
+    agentStatusAutoOpen: true,
     maxLlmStubTools: 200,
     // 待发送消息派发时机：false = 下一轮 LLM 请求前注入（默认，现状）；
     // true = 等当前轮正式回复后再作为新一轮发送。真源语义见 engine/settings.js 同名注释。
@@ -87,7 +85,6 @@ const llmStateFactory = window.AEAgentApp && window.AEAgentApp.state ? window.AE
 const llmSettings = window.AEAgentApp && window.AEAgentApp.settings ? window.AEAgentApp.settings : null;
 /* exported llmPreviewHighlighter */
 const llmPreviewHighlighter = window.AEAgentApp && window.AEAgentApp.previewHighlighter ? window.AEAgentApp.previewHighlighter : null;
-const llmParticles = window.AEAgentApp && window.AEAgentApp.particles ? window.AEAgentApp.particles : null;
 const llmHostBridgeAdapter = window.AEAgentApp && window.AEAgentApp.hostBridgeAdapter ? window.AEAgentApp.hostBridgeAdapter : null;
 function getAgentBridge() {
     return window.AEEngine && window.AEEngine.bridge ? window.AEEngine.bridge : null;
@@ -147,40 +144,6 @@ const modalAnimationState = {
     gen: 0
 };
 
-// 粒子引擎状态机：渲染循环、画布尺寸、指针交互与诊断信息
-const particleEngineState = {
-    running: false,
-    rafId: 0,
-    timerId: 0,
-    startTimerId: 0,
-    startScheduled: false,
-    canvas: null,
-    ctx: null,
-    stage: null,
-    interactionTarget: null,
-    particles: [],
-    pulses: [],
-    lastTs: 0,
-    pointerX: -9999,
-    pointerY: -9999,
-    pointerActive: false,
-    pointerHandlers: null,
-    startRetryCount: 0,
-    startRetryTimerId: 0,
-    diagnosticsEnabled: true,
-    firstFrameDrawn: false,
-    layoutSyncRafId: 0,
-    lastCssWidth: 0,
-    lastCssHeight: 0,
-    lastDpr: 1,
-    lastErrorNoticeAt: 0
-};
-
-// 进入动画进行中标志：动画期间不启动粒子引擎，避免粒子 rAF 循环与
-// anime.js 进入动画抢帧导致动画不流畅。动画完成后由 complete 回调启动粒子。
-let _enterAnimating = false;
-
-
 const scriptListUiState = (llmStateFactory && typeof llmStateFactory.createScriptListUiState === 'function')
     ? llmStateFactory.createScriptListUiState()
     : {
@@ -193,6 +156,9 @@ const scriptListUiState = (llmStateFactory && typeof llmStateFactory.createScrip
 const drawerUiState = {
     leftWidthPx: 320,
     rightWidthPx: 320,
+    closing: null,
+    lastOpened: 'right',
+    minChatWidthPx: 380,
     minWidthPx: 180,
     maxWidthPx: 680
 };
@@ -308,108 +274,20 @@ function stopRunPulse() {
     finalize();
 }
 
-// 模块首屏面板入场动画，增强层级与节奏感
-// 用合成器线程执行的 CSS 动画（见 agent.css 的 ae-panel-enter），避免 anime.js 走
-// JS 主线程逐帧驱动——进入模块时主线程正忙着渲染恢复的会话，JS 动画会掉帧卡顿。
-// 顺序约定（先播动画再分批加载）：动画在 init 同步工作结束后立即播放（面板壳先淡入，
-// 避免等恢复期间面板被整体隐藏、露出背景）；初始会话恢复的重渲染由 bootstrap.js 经
-// AEAgentApp.whenEnterAnimIdle 推迟到动画播完后执行，避免与动画重叠导致掉帧。
+// 会话恢复、预览初始化与主壳的展开动画共享结束信号。
+function _pendingModuleEntry() {
+    const shell = window.AEApp;
+    return shell && typeof shell.getModuleEntry === 'function' ? shell.getModuleEntry() : null;
+}
 
-// 等入场动画播完再执行重任务（代码高亮/布局刷新等），避免它们抢主线程拖帧；
-// 动画未在运行（如二次打开无动画）时立即执行。
 function _whenEnterAnimIdle(cb) {
-    if (_enterAnimating) {
-        setTimeout(() => _whenEnterAnimIdle(cb), 60);
+    const entry = _pendingModuleEntry();
+    if (entry) {
+        entry.then(cb).catch(e => console.warn('[Agent] 入场回调失败:', e));
     } else {
         cb();
     }
 }
-
-// 供 bootstrap.js 等待入场动画结束再执行初始会话恢复的重渲染（先播动画再分批加载）
-function _whenEnterAnimIdleSafe(cb) {
-    try {
-        _whenEnterAnimIdle(cb);
-    } catch (e) {
-        // 等待逻辑异常不应阻塞恢复流程，直接放行
-        if (typeof cb === 'function') cb();
-    }
-}
-
-// 入场动画的 start 延迟（setTimeout(start,0)）与 600ms 兜底定时器句柄
-// 必须入模块状态——句柄即弃时，快速 unmount→remount 的前一周期迟到 start/
-// finish 会在新周期上 remove('panel-enter') 掐断入场动画、提前复位 _enterAnimating
-// 并提前启动粒子（对齐的 llmModuleInitTimer 句柄治理手法）。
-var _enterStartTimer = null;
-var _enterFallbackTimer = null;
-
-function animatePanelsIn() {
-    const layout = document.getElementById('agentPanel');
-    if (!layout) {
-        return;
-    }
-
-    // 重入先撤销上一周期挂起的 start/兜底回调，避免旧周期迟到触发
-    // 干扰本周期动画状态
-    if (_enterStartTimer) { clearTimeout(_enterStartTimer); _enterStartTimer = null; }
-    if (_enterFallbackTimer) { clearTimeout(_enterFallbackTimer); _enterFallbackTimer = null; }
-
-    _enterAnimating = true;
-    layout.classList.remove('panel-enter');
-    layout.classList.add('panel-enter-pending');
-
-    let started = false;
-    const start = () => {
-        if (started) {
-            return;
-        }
-        started = true;
-        // start 已触发，清除挂起句柄
-        _enterStartTimer = null;
-        // 动画真正开播时再次置位，防止 unmount 曾重置标志后事件迟到触发动画时守卫失效
-        _enterAnimating = true;
-        layout.classList.remove('panel-enter-pending');
-        layout.classList.add('panel-enter');
-        let ended = false;
-        const finish = (ev) => {
-            if (ended) {
-                return;
-            }
-            // animationend 会从子孙元素冒泡上来：面板内若有自己的 CSS 动画（消息气泡、
-            // 加载态、状态提示等）提前结束，会误触发 finish 把 420ms 入场动画提前掐断成
-            // 瞬显，视觉上就是首次打开的"卡"。因此只认 ae-panel-enter 自身的结束事件；
-            // setTimeout 兜底调用时无 ev，正常放行。
-            if (ev && ev.animationName && ev.animationName !== 'ae-panel-enter') {
-                return;
-            }
-            ended = true;
-            // 正常完成时撤销兜底句柄（animationend 先于 600ms 兜底触发）
-            if (_enterFallbackTimer) { clearTimeout(_enterFallbackTimer); _enterFallbackTimer = null; }
-            layout.removeEventListener('animationend', finish);
-            layout.classList.remove('panel-enter');
-            _enterAnimating = false;
-            // 动画播完再启动粒子，避免粒子 rAF 循环与进入动画抢帧导致动画不流畅
-            if (llmModuleMounted && !window.AE_ExtP_LowPerfMode && !particleEngineState.running) {
-                startParticleEngine();
-            }
-        };
-        // 不用 once：子元素动画先冒泡触发时守卫会提前 return，once 会把监听消费掉，
-        // 导致面板自身 ae-panel-enter 的结束事件再也收不到。改普通监听、finish 里手动移除。
-        layout.addEventListener('animationend', finish);
-        // 兜底：动画未触发/异常时也保证完成回调执行，避免 _enterAnimating 残留
-        // 句柄入模块状态，unmount/重入可撤销迟到触发
-        _enterFallbackTimer = setTimeout(finish, 600);
-    };
-
-    // 动画开播统一推迟到下一个宏任务：animatePanelsIn 在 init 的同步调用栈中段被调用，
-    // 其后还有 bridge.mount/enforceHeight/refreshList 等同步布局工作。若此处立即 start()，
-    // 动画(420ms) 会与这些主线程工作重叠而被拖帧。setTimeout(0) 让动画在 init 同步尾部
-    // 全部跑完后、主线程空闲时再播放。
-    // 顺序约定（先播动画再分批加载）：动画不等初始会话恢复——否则大上下文会话恢复期间
-    // 面板被 .panel-enter-pending 整体隐藏数秒、露出背景。恢复的重渲染(switchSession)
-    // 由 bootstrap.js 经 AEAgentApp.whenEnterAnimIdle 推迟到动画播完后执行。
-    _enterStartTimer = setTimeout(start, 0);
-}
-
 
 // 优先使用模块注入的 settingsStore，缺省时回退到全局容器上下文。
 function getSettingsStore() {
@@ -447,6 +325,8 @@ async function loadSettings() {
         };
 
         merged.scriptListHeight = clampScriptListHeight(merged.scriptListHeight, 320);
+        merged.agentStatusAutoOpen = merged.agentStatusAutoOpen !== false;
+        merged.permissionMode = merged.permissionMode === 'auto' ? 'auto' : 'balanced';
         return merged;
     }
 
@@ -467,28 +347,34 @@ async function loadSettings() {
 }
 
 // 持久化设置：先归一化关键字段，再分发到全局/模块存储层。
-async function saveSettings(settings) {
+async function saveSettings(settings, includeDrafts) {
+    // 消息框开关只在写入成功后生效。后台草稿保存不回写缓存快照，避免覆盖排队中的表单提交。
+    const { agentStatusAutoOpen, ...immediate } = settings || {};
+    const statusPatch = includeDrafts === true && typeof agentStatusAutoOpen === 'boolean'
+        ? { agentStatusAutoOpen } : {};
     if (llmSettings && typeof llmSettings.saveSettings === 'function') {
         // 先同步更新内存态，让同步调用方（refreshList/switchContext/getSettings）
         // 立即读到新值——否则 await 持久化期间读到旧 runtimeMode 会导致
         // 切 Agent 模式时刷新错列表（Agent 模式刷脚本列表 / 脚本模式刷任务列表）。
-        cachedSettings = { ...cachedSettings, ...settings };
+        cachedSettings = { ...cachedSettings, ...immediate };
         _syncAeToolTimeout();
         _syncLlmStubToolsLimit();
         // 透传写结果（false = settingsStore 写失败，配额满/加密异常）——
         // 调用方（保存按钮/DEBUG 开关）据此弹错，不再把失败当成功提示
-        return await llmSettings.saveSettings({
-            settings,
+        const saved = await llmSettings.saveSettings({
+            settings: { ...immediate, ...statusPatch },
             moduleContext: llmModuleContext,
             moduleId: MODULE_ID,
             defaultModel: _getDefaultModel(),
             openHeightPx: scriptListUiState.openHeightPx,
             clampScriptListHeight
         });
+        if (saved !== false) Object.assign(cachedSettings, statusPatch);
+        return saved;
     }
 
     const normalized = {
-        ...settings,
+        ...immediate,
         scriptListHeight: clampScriptListHeight(settings.scriptListHeight, scriptListUiState.openHeightPx),
         debugMode: !!settings.debugMode
     };
@@ -503,7 +389,8 @@ async function saveSettings(settings) {
         _syncAeToolTimeout();
         _syncLlmStubToolsLimit();
         // 透传写盘结果（false = settingsStore 写失败）——调用方据此弹错，不谎报成功
-        return await store.setModuleSettings(MODULE_ID, {
+        const saved = await store.setModuleSettings(MODULE_ID, {
+            ...statusPatch,
             platform: normalized.platform || 'openrouter',
             model: normalized.model || _getDefaultModel(),
             customModel: normalized.customModel || '',
@@ -526,7 +413,7 @@ async function saveSettings(settings) {
                 ? Math.max(0, Math.min(10000, Number(normalized.maxLlmStubTools)))
                 : 200,
             reasoningEffort: ['low', 'medium', 'high', 'xhigh'].indexOf(normalized.reasoningEffort) >= 0 ? normalized.reasoningEffort : 'high',
-            permissionMode: ['auto', 'balanced', 'conservative'].indexOf(normalized.permissionMode) >= 0 ? normalized.permissionMode : 'balanced',
+            permissionMode: normalized.permissionMode === 'auto' ? 'auto' : 'balanced',
             // 0 = 不超时是合法值（UI 标题明示）：`Number(v) || 30000` 会把 0 挤成 30000，
             // 仅 NaN/非法值回退默认。与 app/settings.js 的 _normPermissionConfirmTimeoutMs 同口径。
             permissionConfirmTimeoutMs: (function () {
@@ -549,6 +436,8 @@ async function saveSettings(settings) {
                 ? _normToolVisibility(normalized.toolVisibility)
                 : normalized.toolVisibility
         });
+        if (saved !== false) Object.assign(cachedSettings, statusPatch);
+        return saved;
     }
 
     // 设置仓库不可用：**不再直写 localStorage**，只告警。
@@ -661,10 +550,7 @@ function _syncLlmStubToolsLimit() {
 }
 
 // 从模块设置面板读取当前输入值
-// includeDrafts：默认 **false** = 不采集「草稿载体」类字段
-//（目前只有 #toolVisibilityInput）。设置页是按钮驱动表单，面板里的草稿在点「保存模块设置」
-// 前不生效；因此只有该保存按钮路径（app/settings.js 的 handleSaveSettings）显式传 true，
-// 其余调用点一律不采集，否则「关设置页不保存则丢弃」会被一条工具栏切换/草稿防抖静默打穿。
+// 仅「保存模块设置」显式传 true 采集工具可见性和消息框开关的草稿。
 // 非保存调用点现状（grep 维护，归一判据只有一处）：app/settings.js 工具栏 strip 即时保存
 //（_persistSettingsFromUI）、main.js 脚本草稿 250ms 防抖 / shader 草稿防抖 / setPreviewCode
 // 两处程序化写、app/service.js 的预览区提交写稿与两个运行入口、app/script-tree.js 载入预览。
@@ -747,9 +633,7 @@ function getCurrentSettingsFromUI(includeDrafts) {
             return typeof parse === 'function' ? parse(elx.value, fallback) : fallback;
         })(),
         reasoningEffort: (function () {
-            // 团队档：工具栏滚轮显示的是**当前 Agent** 的思考等级，不能当全局值采集
-            //（滚轮改为编辑当前 Agent 后，权限滚轮触发的即时保存会把 lane 值
-            // 写进全局设置——这里在团队档直接返回缓存里的全局值，单 Agent 档行为不变）。
+            // 团队档的思考等级只写入当前成员，保留全局值。
             var _teamCtx = null;
             try {
                 _teamCtx = (typeof window !== 'undefined' && window.AEAgentApp
@@ -758,13 +642,7 @@ function getCurrentSettingsFromUI(includeDrafts) {
                     ? window.AEAgentApp.settings.teamThinkingContext() : null;
             } catch (_) { _teamCtx = null; }
             if (_teamCtx && _teamCtx.on && _teamCtx.laneId) return cs.reasoningEffort || 'high';
-            var strip = el('reasoningEffortStrip');
-            if (!strip) return cs.reasoningEffort || 'high';
-            var levels = ['low', 'medium', 'high', 'xhigh'];
-            var transform = strip.style.transform || '';
-            var match = transform.match(/-?\d+/);
-            var idx = match ? Math.round(-parseInt(match[0], 10) / 18) : 2;
-            return levels[idx] || 'high';
+            return val('reasoningEffortSlot') || cs.reasoningEffort || 'high';
         })(),
         previewDraft: String(el('scriptPreview') ? el('scriptPreview').value : (cs.previewDraft || '')),
         shaderDraft: String(el('shaderCodePreview') ? el('shaderCodePreview').value : (cs.shaderDraft || '')),
@@ -789,6 +667,9 @@ function getCurrentSettingsFromUI(includeDrafts) {
         confirmExternalLink: chk('confirmExternalLink', cs.confirmExternalLink !== false),
         confirmPathOpen: chk('confirmPathOpen', cs.confirmPathOpen !== false),
         deferInjectUntilReply: chk('deferInjectUntilReply', cs.deferInjectUntilReply),
+        agentStatusAutoOpen: _includeDrafts
+            ? chk('agentStatusAutoOpen', cs.agentStatusAutoOpen !== false)
+            : cs.agentStatusAutoOpen !== false,
         // 工具可见性：设置面板里的 #toolVisibilityInput 是子面板
         // 草稿的唯一载体（JSON 字符串）。只有点「保存模块设置」的路径（includeDrafts=true）
         // 才采集它；其余即时保存/草稿防抖路径一律沿用**已生效**缓存值——否则工具栏切换或
@@ -813,13 +694,7 @@ function getCurrentSettingsFromUI(includeDrafts) {
             return norm(parsed);
         })(),
         permissionMode: (function () {
-            var strip = el('permissionModeStrip');
-            var levels = ['auto', 'balanced', 'conservative'];
-            if (!strip) return cs.permissionMode || 'balanced';
-            var transform = strip.style.transform || '';
-            var match = transform.match(/-?\d+/);
-            var idx = match ? Math.round(-parseInt(match[0], 10) / 18) : 1;
-            return levels[idx] || 'balanced';
+            return (val('permissionModeSlot') || cs.permissionMode) === 'auto' ? 'auto' : 'balanced';
         })()
     };
     // 团队段（三条 lane 的模型/平台/思考等级 + 子 Agent 闸）由设置面板的团队段采集
@@ -906,6 +781,8 @@ function syncRuntimeMode(mode) {
 
 // 将设置值回填到界面控件，并触发主题与模型列表的联动刷新。
 function applySettingsToUI(settings) {
+    const bar = window.AEAgentApp && window.AEAgentApp.statusBar;
+    if (bar && typeof bar.setAutoOpen === 'function') bar.setAutoOpen(cachedSettings.agentStatusAutoOpen !== false);
     const restorePreviewDraft = (resolvedSettings) => {
         // shader 草稿恢复（独立于 script 草稿，互不干扰）
         const shaderEl = document.getElementById('shaderCodePreview');
@@ -945,6 +822,8 @@ function applySettingsToUI(settings) {
         return;
     }
 
+    const statusToggle = document.getElementById('agentStatusAutoOpen');
+    if (statusToggle) statusToggle.checked = settings.agentStatusAutoOpen !== false;
     document.getElementById('skipRunConfirm').checked = !!settings.skipRunConfirm;
     document.getElementById('executionTimeoutMs').value = (settings.executionTimeoutMs || 30000) / 1000;   // UI 单位是秒
     // 回填经共享归一（10~300 秒）——磁盘遗留 600 秒的旧值显示为夹取后的 300，
@@ -955,16 +834,14 @@ function applySettingsToUI(settings) {
         var _fmt = window.AEAgentApp && window.AEAgentApp.settingsPanel && window.AEAgentApp.settingsPanel.formatTokenValue;
         if (_ctxEl) _ctxEl.value = typeof _fmt === 'function' ? _fmt(settings.maxContextTokens) : String(settings.maxContextTokens);
     }
-    var _effortLevels = ['low', 'medium', 'high', 'xhigh'];
-    var _effortIdx = _effortLevels.indexOf(settings.reasoningEffort);
-    if (_effortIdx < 0) _effortIdx = 2;
-    var _stripEl = document.getElementById('reasoningEffortStrip');
-    if (_stripEl) _stripEl.style.transform = 'translateY(' + (-_effortIdx * 18) + 'px)';
-    var _permLevels = ['auto', 'balanced', 'conservative'];
-    var _permIdx = _permLevels.indexOf(settings.permissionMode);
-    if (_permIdx < 0) _permIdx = 1;
-    var _permStripEl = document.getElementById('permissionModeStrip');
-    if (_permStripEl) _permStripEl.style.transform = 'translateY(' + (-_permIdx * 18) + 'px)';
+    var effort = document.getElementById('reasoningEffortSlot');
+    var permission = document.getElementById('permissionModeSlot');
+    if (effort) effort.value = settings.reasoningEffort || 'high';
+    if (permission) permission.value = settings.permissionMode === 'auto' ? 'auto' : 'balanced';
+    if (typeof window.refreshCustomSelect === 'function') {
+        if (effort) window.refreshCustomSelect(effort);
+        if (permission) window.refreshCustomSelect(permission);
+    }
     restorePreviewDraft(settings || {});
     scriptListUiState.openHeightPx = clampScriptListHeight(settings.scriptListHeight, 320);
 
@@ -1058,138 +935,130 @@ function _doEnforcePreviewFillHeight() {
     const previewRect = previewWrap.getBoundingClientRect();
     const moduleView = document.getElementById('moduleView');
     const moduleViewRect = moduleView ? moduleView.getBoundingClientRect() : null;
-    // 以模块可视区为基准，确保只填满扩展窗口内的剩余区域。
+    // 模块进退期间，视口坐标间距要先还原成未缩放的布局高度。
     const viewportBottom = moduleViewRect ? moduleViewRect.bottom : window.innerHeight;
+    const scale = moduleViewRect && moduleView.offsetHeight ? moduleViewRect.height / moduleView.offsetHeight : 1;
     const safeBottomGap = 12;
-    const available = Math.floor(viewportBottom - previewRect.top - safeBottomGap);
+    const available = Math.round((viewportBottom - previewRect.top) / (scale || 1)) - safeBottomGap;
     const target = Math.max(120, available);
     const newHeight = `${target}px`;
 
-    // 尺寸没变则跳过粒子相关操作
     if (_enforcePreviewFillHeightLastTarget === newHeight) return;
     _enforcePreviewFillHeightLastTarget = newHeight;
 
     previewWrap.style.height = newHeight;
     previewWrap.style.maxHeight = newHeight;
-
-    if (initParticleCanvasStage()) {
-        const resized = resizeParticleCanvas();
-        if (resized && particleEngineState.running) {
-            renderParticleFrame(Date.now());
-        }
-        updatePreviewParticleBrightness();
-    }
-    if (!particleEngineState.running && !particleEngineState.startScheduled && llmModuleMounted && !window.AE_ExtP_LowPerfMode && !_enterAnimating) {
-        particleEngineState.startScheduled = true;
-        particleEngineState.startTimerId = setTimeout(() => {
-            particleEngineState.startTimerId = 0;
-            if (!llmModuleMounted) return;
-            if (window.AE_ExtP_LowPerfMode) return;
-            startParticleEngine();
-        }, 40);
-    }
 }
 
     // lastHighlightedCode / prismLoaded / prismLoadAttempts → service.js
 
-function applyScriptListToggleUi() {
-    const shell = document.getElementById('scriptListDrawer');
-    const toggle = document.getElementById('scriptListToggle');
-    if (!shell || !toggle) {
-        return;
-    }
+function setDrawerExpandedUi(side, expanded) {
+    const isLeft = side === 'left';
+    const prefix = isLeft ? 'scriptList' : 'scriptPreview';
+    const shell = document.getElementById(prefix + 'Drawer');
+    const toggle = document.getElementById(prefix + 'Toggle');
+    if (!shell || !toggle) return;
+    if (isLeft) scriptListUiState.expanded = expanded;
+    shell.classList.toggle('collapsed', !expanded);
+    const arrow = isLeft === expanded ? '◀' : '▶';
+    toggle.textContent = arrow;
+    toggle.setAttribute('data-arrow', arrow);
+    toggle.setAttribute('aria-expanded', String(expanded));
+    const active = document.activeElement;
+    if (!expanded && active && active !== toggle && shell.contains(active)) active.blur();
+}
 
-    if (scriptListUiState.expanded) {
-        shell.classList.remove('collapsed');
-        toggle.textContent = '◀';
-        toggle.setAttribute('data-arrow', '◀');
-        toggle.setAttribute('aria-expanded', 'true');
-    } else {
-        shell.classList.add('collapsed');
-        toggle.textContent = '▶';
-        toggle.setAttribute('data-arrow', '▶');
-        toggle.setAttribute('aria-expanded', 'false');
-    }
+function applyScriptListToggleUi() {
+    setDrawerExpandedUi('left', scriptListUiState.expanded);
     applyDrawerWidths();
 }
 
-function toggleScriptList(expanded, skipAnimation) {
-    const shell = document.getElementById('scriptListDrawer');
-    const toggle = document.getElementById('scriptListToggle');
-    if (!shell || !toggle) {
-        return;
-    }
-
-    if (typeof expanded === 'boolean') {
-        scriptListUiState.expanded = expanded;
-    } else {
-        scriptListUiState.expanded = !scriptListUiState.expanded;
-    }
-
-    void skipAnimation;
+function toggleScriptList(expanded) {
+    scriptListUiState.expanded = typeof expanded === 'boolean' ? expanded : !scriptListUiState.expanded;
+    if (scriptListUiState.expanded) drawerUiState.lastOpened = 'left';
     applyScriptListToggleUi();
-
     setTimeout(enforcePreviewFillHeight, 28);
     setTimeout(enforcePreviewFillHeight, 120);
 }
 
 function togglePreviewDrawer(expanded) {
     const shell = document.getElementById('scriptPreviewDrawer');
-    const toggle = document.getElementById('scriptPreviewToggle');
-    if (!shell || !toggle) {
-        return;
-    }
-    const next = typeof expanded === 'boolean'
-        ? expanded
-        : shell.classList.contains('collapsed');
-    shell.classList.toggle('collapsed', !next);
-    toggle.textContent = next ? '▶' : '◀';
-    toggle.setAttribute('data-arrow', next ? '▶' : '◀');
-    toggle.setAttribute('aria-expanded', next ? 'true' : 'false');
+    if (!shell) return;
+    const next = typeof expanded === 'boolean' ? expanded : shell.classList.contains('collapsed');
+    if (next) drawerUiState.lastOpened = 'right';
+    setDrawerExpandedUi('right', next);
     applyDrawerWidths();
-    if (!next) {
-        // 收起时移除焦点：焦点不应留在折叠抽屉内（键盘输入会落入不可见区域）。
-        // 选区不主动清除（"秒级掉帧"源于 a11y 树序列化，已由 manifest
-        // --disable-renderer-accessibility 根治），保留选区便于重新展开后继续操作。
-        const active = document.activeElement;
-        if (active && shell.contains(active) && active !== document.body) {
-            active.blur();
-        }
+    const historyPanel = document.getElementById('aeAgentHistory');
+    const view = window.AEEngine && window.AEEngine.view;
+    if (next && historyPanel && !historyPanel.hidden && view && view.openExecutionHistory) {
+        view.openExecutionHistory();
     }
 }
 
-function clampDrawerWidth(value) {
-    const maxByViewport = Math.max(drawerUiState.minWidthPx, Math.floor((window.innerWidth || 1200) * 0.6));
-    const max = Math.min(drawerUiState.maxWidthPx, maxByViewport);
-    const n = Number(value);
-    if (!Number.isFinite(n)) return drawerUiState.minWidthPx;
-    return Math.max(drawerUiState.minWidthPx, Math.min(max, Math.round(n)));
+function clampDrawerWidth(value, panelWidth) {
+    const max = Math.min(drawerUiState.maxWidthPx, Math.max(drawerUiState.minWidthPx, Math.floor(panelWidth * 0.6)));
+    return Math.min(max, Math.max(drawerUiState.minWidthPx, Math.round(value)));
 }
 
-function applyDrawerWidths() {
-    const leftShell = document.getElementById('scriptListDrawer');
-    const rightShell = document.getElementById('scriptPreviewDrawer');
-    const leftBody = document.querySelector('#scriptListDrawer .drawer-body');
-    const rightBody = document.querySelector('#scriptPreviewDrawer .drawer-body');
-    if (leftBody) {
-        const w = clampDrawerWidth(drawerUiState.leftWidthPx);
-        drawerUiState.leftWidthPx = w;
-        if (leftShell) {
-            leftShell.style.setProperty('--drawer-width', `${w}px`);
-        }
-        leftBody.style.width = `${w}px`;
-        leftBody.style.minWidth = `${w}px`;
-        leftBody.style.maxWidth = `${w}px`;
+function measureDrawerRoom() {
+    const left = document.getElementById('scriptListDrawer');
+    const right = document.getElementById('scriptPreviewDrawer');
+    if (!left || !right) return;
+    const body = left.parentNode;
+    const width = body.clientWidth || window.innerWidth;
+    if (!width) return;
+    const gap = parseFloat(window.getComputedStyle(body).columnGap) || 0;
+    const handles = document.getElementById('scriptListToggle').offsetWidth +
+        document.getElementById('scriptPreviewToggle').offsetWidth;
+    const room = width - 2 * gap - handles;
+    return { left, right, body, width, room };
+}
+
+function setDrawerBackdrop(visible) {
+    const backdrop = document.getElementById('aeDrawerBackdrop');
+    if (backdrop) backdrop.hidden = !visible;
+    if (llmModuleMounted && document.body) document.body.classList.toggle('has-agent-drawer-overlay', visible);
+}
+
+function applyDrawerWidths(metrics = measureDrawerRoom()) {
+    if (!metrics) return;
+    const { left, right, width, room } = metrics;
+    const limit = room - drawerUiState.minChatWidthPx;
+    const leftWidth = clampDrawerWidth(drawerUiState.leftWidthPx, width);
+    const rightWidth = clampDrawerWidth(drawerUiState.rightWidthPx, width);
+    left.style.setProperty('--drawer-width', leftWidth + 'px');
+    right.style.setProperty('--drawer-width', rightWidth + 'px');
+
+    // 优先保留能停靠的一侧，极窄时只展示最近打开的抽屉。
+    let leftOpen = !left.classList.contains('collapsed');
+    let rightOpen = !right.classList.contains('collapsed');
+    const preferLeft = drawerUiState.lastOpened === 'left';
+    if (leftOpen && rightOpen && ((preferLeft ? rightWidth : leftWidth) > limit || leftWidth + rightWidth > room)) {
+        setDrawerExpandedUi(preferLeft ? 'right' : 'left', false);
+        leftOpen = preferLeft;
+        rightOpen = !preferLeft;
     }
-    if (rightBody) {
-        const w = clampDrawerWidth(drawerUiState.rightWidthPx);
-        drawerUiState.rightWidthPx = w;
-        if (rightShell) {
-            rightShell.style.setProperty('--drawer-width', `${w}px`);
-        }
-        rightBody.style.width = `${w}px`;
-        rightBody.style.minWidth = `${w}px`;
-        rightBody.style.maxWidth = `${w}px`;
+    const overlay = (leftOpen ? leftWidth : 0) + (rightOpen ? rightWidth : 0) > limit;
+    const floatLeft = overlay && leftOpen && (!rightOpen || preferLeft);
+    const floatRight = overlay && rightOpen && !floatLeft;
+    const closing = !leftOpen && left.classList.contains('is-drawer-overlay') ? left :
+        !rightOpen && right.classList.contains('is-drawer-overlay') ? right : null;
+    left.classList.toggle('is-drawer-overlay', floatLeft);
+    right.classList.toggle('is-drawer-overlay', floatRight);
+
+    // 悬浮抽屉滑出前保留遮罩。反向开合或窗口缩放会取消过渡，只有当前动画能释放遮罩。
+    const slide = !floatLeft && !floatRight && closing && closing.getAnimations &&
+        closing.getAnimations().find(animation => animation.transitionProperty === 'width');
+    drawerUiState.closing = slide || null;
+    if (slide) {
+        const finish = () => {
+            if (drawerUiState.closing !== slide) return;
+            drawerUiState.closing = null;
+            setDrawerBackdrop(false);
+        };
+        slide.finished.then(finish, finish);
+    } else {
+        setDrawerBackdrop(floatLeft || floatRight);
     }
 }
 
@@ -1198,98 +1067,6 @@ function applyDrawerWidths() {
 
 
 // 模态对话框已拆至 app/modals.js（window.showConfirm/showPrompt 由其提供）
-
-function reportParticleDiagnostics(reason) {
-    if (llmParticles && typeof llmParticles.reportParticleDiagnostics === 'function') {
-        return llmParticles.reportParticleDiagnostics({
-            state: particleEngineState,
-            reason,
-            showStatus
-        });
-    }
-
-    return '';
-}
-
-// 初始化粒子画布上下文与交互容器引用，作为引擎启动前置条件。
-function initParticleCanvasStage() {
-    if (llmParticles && typeof llmParticles.initParticleCanvasStage === 'function') {
-        return llmParticles.initParticleCanvasStage({
-            state: particleEngineState,
-            document
-        });
-    }
-
-    return false;
-}
-
-// 画布尺寸变化时重设像素比与粒子分布
-function resizeParticleCanvas(forceReset = false) {
-    if (llmParticles && typeof llmParticles.resizeParticleCanvas === 'function') {
-        return llmParticles.resizeParticleCanvas({
-            state: particleEngineState,
-            forceReset,
-            window
-        });
-    }
-
-    return false;
-}
-
-// 粒子渲染主循环：委托粒子子模块处理。
-function renderParticleFrame(ts) {
-    if (llmParticles && typeof llmParticles.renderParticleFrame === 'function') {
-        llmParticles.renderParticleFrame({
-            state: particleEngineState,
-            window,
-            ts,
-            rafTick,
-            cancelRafTick,
-            showStatus,
-            reportParticleDiagnostics
-        });
-    }
-}
-
-function startParticleEngine() {
-    if (llmParticles && typeof llmParticles.startParticleEngine === 'function') {
-        particleEngineState.startScheduled = false;
-        if (particleEngineState.startTimerId) {
-            clearTimeout(particleEngineState.startTimerId);
-            particleEngineState.startTimerId = 0;
-        }
-        llmParticles.startParticleEngine({
-            state: particleEngineState,
-            window,
-            rafTick,
-            cancelRafTick,
-            showStatus,
-            reportParticleDiagnostics
-        });
-        return;
-    }
-
-    showStatus(AEI18n.t('粒子模块未就绪'), 'error', { autoHideMs: 2000 });
-}
-
-function stopParticleEngine() {
-    particleEngineState.startScheduled = false;
-    if (particleEngineState.startTimerId) {
-        clearTimeout(particleEngineState.startTimerId);
-        particleEngineState.startTimerId = 0;
-    }
-    if (llmParticles && typeof llmParticles.stopParticleEngine === 'function') {
-        llmParticles.stopParticleEngine({
-            state: particleEngineState,
-            cancelRafTick
-        });
-        return;
-    }
-
-    showStatus(AEI18n.t('粒子模块未就绪'), 'error', { autoHideMs: 2000 });
-}
-
-
 
 // 应用调试模式：面板启动按持久化值应用；全局设置保存后由主壳经 AEAgent.setDebugMode 调用。
 // 拨动全局设置里的那个开关本身不触发这里——它是表单字段，改动只在点「保存全局设置」后生效
@@ -1324,8 +1101,9 @@ function applyDebugMode(enabled) {
         if (!probeBtn && runBtnRow) {
             probeBtn = document.createElement('button');
             probeBtn.id = 'particleProbeBtn';
-            probeBtn.className = 'btn';
-            probeBtn.textContent = AEI18n.t('测试待发');
+            probeBtn.type = 'button';
+            probeBtn.className = 'ae-agent-action';
+            probeBtn.setAttribute('aria-label', AEI18n.t('测试待发'));
             runBtnRow.appendChild(probeBtn);
             probeBtn.addEventListener('click', function () {
                 if (window.AEEngine && window.AEEngine.bridge && typeof window.AEEngine.bridge.debugPreviewInject === 'function') {
@@ -1337,8 +1115,9 @@ function applyDebugMode(enabled) {
 
             prismBtn = document.createElement('button');
             prismBtn.id = 'prismCheckBtn';
-            prismBtn.className = 'btn';
-            prismBtn.textContent = AEI18n.t('测试弹窗');
+            prismBtn.type = 'button';
+            prismBtn.className = 'ae-agent-action';
+            prismBtn.setAttribute('aria-label', AEI18n.t('测试弹窗'));
             runBtnRow.appendChild(prismBtn);
             prismBtn.addEventListener('click', async () => {
                 const result = await showConfirm(AEI18n.t('测试确认'), AEI18n.t('这是一个测试弹窗，确认是否正常显示？'));
@@ -1362,32 +1141,6 @@ function applyDebugMode(enabled) {
     }
 }
 
-// 给模块内按钮统一挂载按压反馈动画
-function updatePreviewParticleBrightness() {
-    // Script mode: preview brightness
-    var preview = document.getElementById('scriptPreview');
-    var panel = document.querySelector('.app') || document.body;
-    if (preview && panel) {
-        var val = (preview.value || '').trim();
-        var hasContent = val.length > 30;
-        panel.style.setProperty('--preview-brightness', hasContent ? '1.08' : '1');
-    }
-
-    // Agent mode: dim particles when input has text or file chips
-    var inputWrap = document.getElementById('aeAgentInputWrap');
-    if (inputWrap) {
-        var agentInput = document.getElementById('aeAgentInput');
-        var chips = document.getElementById('aeAgentFileChips');
-        var hasText = agentInput && (agentInput.value || '').trim().length > 0;
-        var hasChips = chips && chips.children.length > 0;
-        if (hasText || hasChips) {
-            inputWrap.classList.add('has-content');
-        } else {
-            inputWrap.classList.remove('has-content');
-        }
-    }
-}
-
     // highlightCode / syncScroll / renumberFileChips / updatePreviewScriptFromAgent / decodeHostResult → service.js
     // __hl_dummy_removed__ → cleaned up
     // __hl_dummy__ → service.js
@@ -1402,7 +1155,6 @@ function updatePreviewParticleBrightness() {
 
     // renumberFileChips → service.js
 
-// 监听提示词与面板尺寸变化，确保预览区填充高度与粒子画布尺寸同步。
 
 
     // updatePreviewScriptFromAgent → service.js
@@ -1493,6 +1245,8 @@ function _resolveDropEntry(entry, idx, fileList, isFolder) {
 
 function bindEvents() {
     try {
+    const bar = window.AEAgentApp && window.AEAgentApp.statusBar;
+    if (bar && bar.bindFloating) bar.bindFloating();
     // saveBtn/runBtn → service.js bind() 处理
 
     const scriptListToggleBtn = document.getElementById('scriptListToggle');
@@ -1510,8 +1264,7 @@ function bindEvents() {
         agentInput,
         renderCodeChipOverlay: function () {
             if (typeof _renderCodeChipOverlay === 'function') _renderCodeChipOverlay();
-        },
-        updatePreviewParticleBrightness
+        }
     });
 
     // @ 文件引用补全（app/bindEvents/fileMentions.js）：候选 = 当前输入区的附件 chip（还没发出去的文件）。
@@ -1538,65 +1291,93 @@ function bindEvents() {
     const { PARSEABLE_DOC_EXT, _saveImageToTemp } =
         (window.AEAgentApp && window.AEAgentApp.chatDocParse) || {};
 
-    const bindDrawerToggleInteraction = (toggleEl, onToggle, onDragDelta) => {
+    let drawerDrag = null;
+    const bindDrawerToggleInteraction = (toggleEl, onToggle, widthKey, direction) => {
         if (!toggleEl) return;
-        let down = false;
-        let dragged = false;
-        let lastX = 0;
-        let startX = 0;
-        const DRAG_THRESHOLD = 3;
-        const onMove = (e) => {
-            if (!down) return;
-            const dx = e.clientX - lastX;
-            if (!dragged && Math.abs(e.clientX - startX) >= DRAG_THRESHOLD) {
-                dragged = true;
-            }
-            if (dragged) {
-                onDragDelta(dx);
-                applyDrawerWidths();
-                setTimeout(enforcePreviewFillHeight, 0);
-            }
-            lastX = e.clientX;
+        function toggleDrawer() {
+            onToggle();
+            if (typeof aeBeep === 'function') aeBeep(toggleEl.getAttribute('aria-expanded') === 'true' ? 'open' : 'close');
+        }
+        let frame = 0;
+        const applyWidth = () => {
+            frame = 0;
+            const drag = drawerDrag;
+            const dx = drag.x - drag.startX;
+            drawerUiState[widthKey] = clampDrawerWidth(drag.initial + direction * dx, drag.metrics.width);
+            applyDrawerWidths(drag.metrics);
         };
-        const onUp = () => {
-            if (!down) return;
-            const wasDragged = dragged;
-            down = false;
-            dragged = false;
+        const track = e => {
+            const drag = drawerDrag;
+            if (drag.x === e.clientX) return;
+            drag.x = e.clientX;
+            if (!drag.moved && Math.abs(drag.x - drag.startX) >= 3) {
+                drag.moved = true;
+                drag.metrics.body.classList.add('is-drawer-resizing');
+            }
+            if (drag.moved && !frame) frame = rafTick(applyWidth);
+        };
+        const onMove = e => {
+            if (drawerDrag && e.pointerId === drawerDrag.id) track(e);
+        };
+        const finish = event => {
+            const drag = drawerDrag;
+            if (!drag || (event.type !== 'blur' && event.pointerId !== drag.id)) return;
+            if (event.type === 'pointerup') track(event);
+            if (frame) {
+                cancelRafTick(frame);
+                applyWidth();
+            }
+            drawerDrag = null;
             window.removeEventListener('pointermove', onMove);
-            window.removeEventListener('pointerup', onUp);
-            if (!wasDragged) {
-                onToggle();
-                setTimeout(enforcePreviewFillHeight, 0);
+            window.removeEventListener('pointerup', finish);
+            window.removeEventListener('pointercancel', finish);
+            window.removeEventListener('blur', finish);
+            toggleEl.removeEventListener('lostpointercapture', finish);
+            if (drag.moved) {
+                // 最后一次宽度写入绘制完毕后再恢复开合过渡。
+                rafTick(() => rafTick(() => {
+                    if (!drawerDrag || !drawerDrag.moved) drag.metrics.body.classList.remove('is-drawer-resizing');
+                }));
+            } else if (event.type === 'pointerup') {
+                toggleDrawer();
             }
+            enforcePreviewFillHeight();
         };
-        toggleEl.addEventListener('pointerdown', (e) => {
-            down = true;
-            dragged = false;
-            lastX = e.clientX;
-            startX = e.clientX;
+        toggleEl.addEventListener('pointerdown', e => {
+            if (e.button !== 0 || drawerDrag) return;
+            const metrics = measureDrawerRoom();
+            if (!metrics) return;
+            drawerDrag = {
+                id: e.pointerId, metrics, startX: e.clientX, x: e.clientX, moved: false,
+                initial: clampDrawerWidth(drawerUiState[widthKey], metrics.width)
+            };
             toggleEl.setPointerCapture && toggleEl.setPointerCapture(e.pointerId);
+            toggleEl.addEventListener('lostpointercapture', finish);
             window.addEventListener('pointermove', onMove);
-            window.addEventListener('pointerup', onUp);
+            window.addEventListener('pointerup', finish);
+            window.addEventListener('pointercancel', finish);
+            window.addEventListener('blur', finish);
             e.preventDefault();
         });
-    };
-
-    bindDrawerToggleInteraction(scriptListToggleBtn, () => toggleScriptList(), (dx) => {
-        drawerUiState.leftWidthPx = clampDrawerWidth(drawerUiState.leftWidthPx + dx);
-    });
-
-    bindDrawerToggleInteraction(previewToggleBtn, () => togglePreviewDrawer(), (dx) => {
-        drawerUiState.rightWidthPx = clampDrawerWidth(drawerUiState.rightWidthPx - dx);
-    });
-
-    const refreshScriptListBtn = document.getElementById('refreshScriptListBtn');
-    if (refreshScriptListBtn) {
-        refreshScriptListBtn.addEventListener('click', () => {
-            refreshList();
-            setTimeout(enforcePreviewFillHeight, 0);
+        toggleEl.addEventListener('click', event => {
+            if (event.detail === 0) toggleDrawer();
         });
-    }
+    };
+    bindDrawerToggleInteraction(scriptListToggleBtn, () => toggleScriptList(), 'leftWidthPx', 1);
+    bindDrawerToggleInteraction(previewToggleBtn, () => togglePreviewDrawer(), 'rightWidthPx', -1);
+    const historyClose = document.getElementById('aeHistoryClose');
+    if (historyClose) historyClose.addEventListener('click', () => {
+        togglePreviewDrawer(false);
+        if (typeof aeBeep === 'function') aeBeep('close');
+    });
+    const drawerBackdrop = document.getElementById('aeDrawerBackdrop');
+    if (drawerBackdrop) drawerBackdrop.addEventListener('click', () => {
+        if (drawerBackdrop.hidden || drawerUiState.closing) return;
+        if (scriptListToggleBtn.parentNode.classList.contains('is-drawer-overlay')) toggleScriptList(false);
+        else togglePreviewDrawer(false);
+        if (typeof aeBeep === 'function') aeBeep('close');
+    });
+
     const closeSettingsBtn = document.getElementById('closeSettingsBtn');
     if (closeSettingsBtn) {
         closeSettingsBtn.addEventListener('click', function () {
@@ -1607,44 +1388,33 @@ function bindEvents() {
     // #globalDebugToggleBtn 不在此绑定：拨动开关不产生任何运行时副作用（它只是全局设置
     // 弹窗里的表单字段），调试模式在点「保存全局设置」时由主壳调 AEAgent.setDebugMode 应用。
 
-    // 面板大小调整的昂贵副作用统一节流到单帧 rAF。
-    // 拖拽面板/调整窗口会连续触发多次 resize，若每次同步重建粒子画布
-    // （canvas.width 重新分配 GPU 缓冲）并与流式输出抢占主线程，会造成明显卡顿。
-    // 合并后每帧最多执行一次，且回调内从 getBoundingClientRect 实时读取尺寸，
-    // 即使中间多次 resize 被命中合并，仍取到该帧最新尺寸，不残留旧值。
+    // 每帧按面板最新尺寸调整抽屉和预览高度。
     var _resizeFrameLoading = false;
     window.addEventListener('resize', () => {
         if (_resizeFrameLoading) return;
         _resizeFrameLoading = true;
         rafTick(() => {
             _resizeFrameLoading = false;
-            if (particleEngineState.running) {
-                resizeParticleCanvas();
+            const metrics = measureDrawerRoom();
+            if (drawerDrag && metrics) drawerDrag.metrics = metrics;
+            // 窗口缩放时宽度、负边距和层级必须在同一帧生效。
+            if (metrics) {
+                metrics.body.classList.add('is-drawer-reflow');
+                rafTick(() => metrics.body.classList.remove('is-drawer-reflow'));
             }
-            applyDrawerWidths();
+            applyDrawerWidths(metrics);
             enforcePreviewFillHeight();
         });
     });
 
-    // resize 期间锁定消息列表宽度：长上下文会话里消息列表是全量重排的大头
-    // （实测单次 viewport 变化 5.7k 元素全量重排 460ms；连续拖拽逐帧重排全部
-    // 消息文本换行 → 任务积压表现为数秒"冻结"，且空会话 DOM 少故不卡）。
-    // 锁 px 宽度后子树布局结果被缓存复用，逐帧只剩面板级轻量重排；
-    // ── 团队模式：消息列表的「按 lane 解析」工具 ────────────────────────────
-    // 单 Agent 路径只有一份 `#aeAgentMessageList`；团队模式三条 lane 各一份。宽度锁对**全部 lane**
-    // 生效，拖拽改高与滚动到底针对**当前 lane**。
-    // 解析不到任何 lane 容器时回退单例：既有测试的 document mock 只认 `aeAgentMessageList`，
-    // 没有这层回退它们会静默跳过整段接线（那正是"改动看起来生效、旧测试仍绿"的假安全）。
+    // 列表宽度和水平留白随容器同步计算，拖拽改高与滚动到底针对当前通道。
     function _teamListIds() {
         if (window.AEAgentTeam && window.AEAgentTeam.lanes && typeof window.AEAgentTeam.lanes.listMessageIds === 'function') {
             return window.AEAgentTeam.lanes.listMessageIds();
         }
         return ['aeAgentMessageList'];
     }
-    // 单 Agent 列表**始终**纳入：team/*.js 无条件先于 engine/bootstrap.js 装载，
-    // 「解析得到 lane 列表」不等于「当前跑团队模式」。单 Agent 路径的
-    // 消息渲染在 #aeAgentMessageList，漏掉它会让宽度锁 / 拖拽迁移清理 /「回到底部」按钮
-    // 三处接线在单 Agent 模式下整体静默失效（滚动按钮永不 is-visible）。
+    // 团队通道常驻 DOM，单 Agent 列表也要独立绑定。
     function _existingMessageLists() {
         const out = [];
         const seen = {};
@@ -1669,24 +1439,6 @@ function bindEvents() {
         return document.getElementById('aeAgentMessageList');
     }
 
-    // 拖拽停止 150ms 后解锁恢复自适应宽度。必须同步执行：进 rAF 合并就晚了，
-    // 中间已发生一次全量布局。与上方 rAF 合并监听器职责不同，独立存在。
-    // 注：拖拽中宽度与视口有短暂偏差（松手后对齐），感知影响小，不做渐进跟随。
-    var _listWidthLockTimer = 0;
-    window.addEventListener('resize', () => {
-        const lists = _existingMessageLists();
-        if (!lists.length) return;
-        lists.forEach((listEl) => {
-            if (!listEl.style.width) {
-                listEl.style.width = listEl.getBoundingClientRect().width + 'px';
-            }
-        });
-        clearTimeout(_listWidthLockTimer);
-        _listWidthLockTimer = setTimeout(function () {
-            lists.forEach((listEl) => { listEl.style.width = ''; });
-        }, 150);
-    });
-
     // 运行模式三段开关已拆至 app/bindEvents/runtimeModeSwitch.js
     window.AEAgentApp.createRuntimeModeSwitch({
         getCachedSettings: function () { return cachedSettings; },
@@ -1708,7 +1460,6 @@ function bindEvents() {
 
     if (agentInput) {
         agentInput.addEventListener('input', function () {
-            updatePreviewParticleBrightness();
             // 两个补全弹层互斥（都在输入框上沿同一位置弹出）：@ 文件引用优先——它是光标处的具体意图；
             // 它开着时让 / 命令列表收起来（handleSlashInput 在文本不以 / 开头时本就会自己收）
             if (fileMentions.checkInput()) {
@@ -1725,10 +1476,8 @@ function bindEvents() {
                 }
             }
         });
-        agentInput.addEventListener('focus', updatePreviewParticleBrightness);
-        // blur 延迟隐藏由两个补全模块各自管理定时器，避免点击「/ 命令」按钮时旧定时器盖掉刚显示的列表
+        // 两个补全菜单分别管理失焦后的关闭定时器。
         agentInput.addEventListener('blur', function () {
-            updatePreviewParticleBrightness();
             slash.scheduleHide(200);
             fileMentions.scheduleHide(200);
         });
@@ -1744,8 +1493,40 @@ function bindEvents() {
             return false;
         }
 
+        function _capturePendingSend() {
+            var engine = window.AEEngine;
+            var bridge = getAgentBridge();
+            var files = document.getElementById('aeAgentFileChips');
+            return {
+                draft: agentInput.value,
+                controller: engine && engine.getController && engine.getController(),
+                sessionId: bridge && bridge.getSessionId && bridge.getSessionId(),
+                files: files ? Array.from(files.children) : []
+            };
+        }
+
+        let waitingForModel = false;
         doSendAgentMessage = async function () {
-            var text = agentInput.value.trim();
+            if (waitingForModel) return;
+            var agentModule = window.AEModules && window.AEModules.agentModule;
+            var saving = agentModule && agentModule.getPendingModelSwitch && agentModule.getPendingModelSwitch();
+            if (saving) {
+                waitingForModel = true;
+                try {
+                    var before = _capturePendingSend();
+                    if (!await saving || !llmModuleMounted) return;
+                    var after = _capturePendingSend();
+                    if (after.controller !== before.controller || after.sessionId !== before.sessionId
+                        || after.draft !== before.draft || after.files.length !== before.files.length
+                        || after.files.some((file, index) => file !== before.files[index])) return;
+                } finally {
+                    waitingForModel = false;
+                }
+            }
+            // 命令可在提交前直接消费输入，命令和消息记录均使用明文引用。
+            var ct = window.AEAgentApp && window.AEAgentApp.chipTokens;
+            var displayText = ct ? ct.expandRefTokens(agentInput.value) : agentInput.value;
+            var text = displayText.trim();
             var _sendChips = document.getElementById('aeAgentFileChips');
             var _hasSendFiles = !!(_sendChips && _sendChips.children.length);
             if (!text && !_hasSendFiles) return;
@@ -1758,9 +1539,10 @@ function bindEvents() {
                 console.warn('[AEAgent] doSendAgentMessage: bridge 不可用');
                 return;
             }
+            var ctrl = window.AEEngine && typeof window.AEEngine.getController === 'function' && window.AEEngine.getController();
+            if (ctrl && ctrl.canSubmitToSession && !ctrl.canSubmitToSession()) return;
             var slashCmds = window.AEEngine && window.AEEngine.slashCommands;
             if (text.charAt(0) === '/' && slashCmds) {
-                var ctrl = window.AEEngine && typeof window.AEEngine.getController === 'function' && window.AEEngine.getController();
                 var processed = slashCmds.execute(text, ctrl);
                 if (processed === null) {
                     _clearAgentInputWithUndo();
@@ -1773,7 +1555,11 @@ function bindEvents() {
                     agentInput.focus();
                     return;
                 }
-                agentInput.value = processed;
+                if (processed !== text) {
+                    displayText = processed;
+                    agentInput.value = processed;
+                    agentInput.dispatchEvent(new Event('input', { bubbles: true }));
+                }
             }
 
             var chips = document.getElementById('aeAgentFileChips');
@@ -1857,7 +1643,7 @@ function bindEvents() {
                 return '';
             })();
             if (window.AEEngine && window.AEEngine.pendingInput) {
-                var _raw = agentInput.value.trim();
+                var _raw = displayText.trim();
                 window.AEEngine.pendingInput.set({
                     fileContext: _pendingFilePayload ? _pendingFilePayload.fileContext : null,
                     imageDataUrls: _pendingFilePayload ? _pendingFilePayload.imageDataUrls : null,
@@ -1868,7 +1654,7 @@ function bindEvents() {
                     // LLM 的文本（图层引用解析出 layerId/compositionId）；displayText 保留 token
                     //（气泡里渲染成标签）。不含 token 时留空，走原始文本。
                     codeContext: _hasChipTokens(_raw) ? _resolveChipTokens(_raw) : null,
-                    codeDisplay: agentInput.value
+                    codeDisplay: displayText
                 }, _pendingLaneId);
                 _pendingCodeChips = [];
             }
@@ -1944,6 +1730,7 @@ function bindEvents() {
                         doSendAgentMessage();
                     } else if (typeof bridge.requestStop === 'function') {
                         bridge.requestStop();
+                        if (typeof aeBeep === 'function') aeBeep('stop');
                     }
                     return;
                 }
@@ -2023,10 +1810,10 @@ function bindEvents() {
                         var closeEl = document.createElement('span');
                         closeEl.className = 'ae-agent-file-chip-close';
                         closeEl.textContent = '\u2715';
-                        closeEl.addEventListener('click', (function(el) { return function() { el.remove(); (window.AEAgentApp && window.AEAgentApp.llmService && typeof window.AEAgentApp.llmService.renumberFileChips === 'function' ? window.AEAgentApp.llmService.renumberFileChips : function(){})(); updatePreviewParticleBrightness(); }; })(chip));
+                        closeEl.addEventListener('click', (function(el) { return function() { el.remove(); (window.AEAgentApp && window.AEAgentApp.llmService && typeof window.AEAgentApp.llmService.renumberFileChips === 'function' ? window.AEAgentApp.llmService.renumberFileChips : function(){})(); }; })(chip));
                         chip.appendChild(closeEl);
                         chips.appendChild(chip);
-                        updatePreviewParticleBrightness();
+                        if (typeof aeBeep === 'function') aeBeep('attach');
                     };
                     reader.readAsDataURL(blob);
                 }
@@ -2097,6 +1884,9 @@ function bindEvents() {
 
     var inputWrap = document.getElementById('aeAgentInputWrap');
     if (inputWrap) {
+        if (!inputEdgeGlow && window.AEShared && window.AEShared.bindEdgeGlow) {
+            inputEdgeGlow = window.AEShared.bindEdgeGlow(inputWrap);
+        }
         var dragCounter = 0;
         inputWrap.addEventListener('dragover', function (e) {
             e.preventDefault();
@@ -2381,30 +2171,10 @@ function bindEvents() {
                 _appendFileChip(chips, path, name, isFolder, drop.file, startIdx + i + 1);
             }
 
+            if (chips.children.length > startIdx && typeof aeBeep === 'function') aeBeep('attach');
             if (chips.children.length) {
                 agentInput && agentInput.focus();
             }
-        });
-    }
-
-    // ── 输入框上方工具按钮：/ 命令 与 文件上传 ──
-    var slashBtn = document.getElementById('aeAgentSlashBtn');
-    if (slashBtn && agentInput) {
-        slashBtn.addEventListener('click', function () {
-            agentInput.focus();
-            var pos = agentInput.selectionStart != null ? agentInput.selectionStart : agentInput.value.length;
-            // 光标处插入 "/"；若在行首则 input 事件会触发 slash 命令面板
-            var inserted = false;
-            try {
-                agentInput.setSelectionRange(pos, pos);
-                inserted = document.execCommand('insertText', false, '/');
-            } catch (_) {}
-            if (!inserted) {
-                agentInput.value = agentInput.value.slice(0, pos) + '/' + agentInput.value.slice(pos);
-            }
-            var np = pos + 1;
-            try { agentInput.setSelectionRange(np, np); } catch (_) {}
-            agentInput.dispatchEvent(new Event('input', { bubbles: true }));
         });
     }
 
@@ -2422,6 +2192,7 @@ function bindEvents() {
                 var chips = document.getElementById('aeAgentFileChips');
                 if (!chips) return;
                 var list = Array.isArray(paths) ? paths : [];
+                var before = chips.children.length;
                 for (var i = 0; i < list.length; i++) {
                     var p = list[i];
                     if (!p) continue;
@@ -2441,6 +2212,7 @@ function bindEvents() {
                     }
                     _appendFileChip(chips, p, name, false, null, chips.children.length + 1);
                 }
+                if (chips.children.length > before && typeof aeBeep === 'function') aeBeep('attach');
                 agentInput && agentInput.focus();
             });
         });
@@ -2460,6 +2232,7 @@ function bindEvents() {
                     doSendAgentMessage();
                 } else if (typeof bridge.requestStop === 'function') {
                     bridge.requestStop();
+                    if (typeof aeBeep === 'function') aeBeep('stop');
                 }
                 return;
             }
@@ -2468,12 +2241,7 @@ function bindEvents() {
     }
 
     const messageResizer = document.getElementById('aeAgentMessageResizer');
-    // ── 中列拉条：拖拽调整「消息区 / 输入区」分界 ──────────────
-    // 布局口径（agent.css）：消息区吃满中列剩余高度，输入区定高（默认 200px / 最小 64px）。
-    // ⇒ 拖拽写的是输入区高度（反向）：往下拖 = 消息区变高、输入区变矮；往上拖 = 消息区变矮、
-    // 输入区变高。两块合计恒等于列内可分空间 ⇒ 拖到哪都不会在消息区下方留空位
-    // （按消息列表 / lane 容器定高时，消息区不再撑满就会留空；
-    // 现在消息区始终撑满，空位从根上不存在）。
+    // 输入框上沿可拖动，消息列表占用剩余空间。
     const agentInputWrap = document.getElementById('aeAgentInputWrap');
     const _resizableLists = _existingMessageLists();
     if (agentInputWrap && messageResizer && _resizableLists.length) {
@@ -2496,7 +2264,7 @@ function bindEvents() {
                 box.style.flex = '';
             }
         });
-        // 输入区下限读 CSS 的 min-height（64px），不在这里再写一份数值
+        // 输入区下限与 CSS 的 min-height 同步
         const getInputMinHeight = () => {
             const v = parseFloat(window.getComputedStyle(agentInputWrap).minHeight);
             return (isFinite(v) && v > 0) ? v : 64;
@@ -2508,69 +2276,76 @@ function bindEvents() {
         const _messageBoxOf = (listEl) => (_isLaneList(listEl) ? (_laneBoxOf(listEl) || listEl) : listEl);
         const getInputMaxHeight = (listEl) => {
             const box = _messageBoxOf(listEl);
-            const budget = agentInputWrap.getBoundingClientRect().height
-                + (box ? box.getBoundingClientRect().height : 0);
+            const budget = agentInputWrap.offsetHeight + (box ? box.offsetHeight : 0);
             return Math.max(getInputMinHeight(), Math.round(budget - MESSAGE_AREA_MIN_HEIGHT));
         };
         let dragging = false;
+        let pointerId;
         let startY = 0;
         let startHeight = 0;
-        // rAF 节流：pointermove 可能一帧触发多次（高刷/快速拖动），每次都读 rect +
-        // 写 height 会造成 layout thrashing（读写交替强制同步 reflow）。
-        // 帧内只记录最新 clientY，统一到每帧一次读取+写入，clamp 逻辑不变。
+        let minHeight = 0;
+        let maxHeight = 0;
         let moveRaf = 0;
         let lastClientY = 0;
+        // 高度预算在拖拽起点及面板尺寸变化时测量，移动帧只写最终高度。
         const applyMove = () => {
             moveRaf = 0;
             if (!dragging) return;
-            const listEl = listForDrag();
-            if (!listEl) return;
             const dy = lastClientY - startY;
-            // 反向：往下拖（dy>0）输入区变矮（下限 = CSS min-height），消息区占走差额
-            const next = Math.max(getInputMinHeight(), Math.min(getInputMaxHeight(listEl), Math.round(startHeight - dy)));
-            agentInputWrap.style.flex = '0 1 auto';
+            const next = Math.max(minHeight, Math.min(maxHeight, Math.round(startHeight - dy)));
             agentInputWrap.style.height = `${next}px`;
         };
         const onMove = (e) => {
-            if (!dragging) return;
+            if (!dragging || pointerId !== e.pointerId || lastClientY === e.clientY) return;
             lastClientY = e.clientY;
-            if (!moveRaf) {
-                moveRaf = requestAnimationFrame(applyMove);
-            }
+            if (!moveRaf) moveRaf = rafTick(applyMove);
         };
-        const onUp = () => {
-            dragging = false;
-            if (moveRaf) {
-                cancelAnimationFrame(moveRaf);
-                moveRaf = 0;
+        const onUp = (e) => {
+            if (!dragging || (e.type !== 'blur' && e.pointerId !== pointerId)) return;
+            if (moveRaf) cancelRafTick(moveRaf);
+            if (e.type === 'pointerup' && (moveRaf || e.clientY !== lastClientY)) {
+                lastClientY = e.clientY;
+                applyMove();
             }
+            moveRaf = 0;
+            dragging = false;
             window.removeEventListener('pointermove', onMove);
             window.removeEventListener('pointerup', onUp);
+            window.removeEventListener('pointercancel', onUp);
+            window.removeEventListener('blur', onUp);
+            messageResizer.removeEventListener('lostpointercapture', onUp);
         };
         messageResizer.addEventListener('pointerdown', (e) => {
+            if (e.button !== 0 || dragging) return;
             const listEl = listForDrag();
             if (!listEl) return;
-            // 提问面板在场时输入区是「按内容自适应」（agent.css .has-ask-panel），拖拽写下的
-            // 高度会被 !important 压住、当下无视觉反馈，结算后却突然生效——直接不许拖。
-            if (agentInputWrap.classList && agentInputWrap.classList.contains('has-ask-panel')) return;
+            minHeight = getInputMinHeight();
+            maxHeight = getInputMaxHeight(listEl);
+            startHeight = agentInputWrap.offsetHeight || minHeight;
             dragging = true;
-            startY = e.clientY;
-            startHeight = agentInputWrap.getBoundingClientRect().height || getInputMinHeight();
+            pointerId = e.pointerId;
+            startY = lastClientY = e.clientY;
             messageResizer.setPointerCapture && messageResizer.setPointerCapture(e.pointerId);
+            messageResizer.addEventListener('lostpointercapture', onUp);
             window.addEventListener('pointermove', onMove);
             window.addEventListener('pointerup', onUp);
+            window.addEventListener('pointercancel', onUp);
+            window.addEventListener('blur', onUp);
             e.preventDefault();
         });
         window.addEventListener('resize', () => {
             // 只在用户拖过（有内联高度）时钳制：没拖过的高度由 CSS 定高与 min-height 管
-            if (!agentInputWrap.style.height) return;
-            // 隐藏态（外接/脚本等模式把中列藏起来时）所有 rect 都是 0：此时钳制会把用户拖出的
-            // 高度误钳成 min-height，跳过（回到可见模式后窗口 resize 会重新钳制）
-            if (!agentInputWrap.getBoundingClientRect().height) return;
+            if (!dragging && !agentInputWrap.style.height) return;
+            // 用布局高度避开卡片缩放，隐藏时保留用户手动调整的值。
+            const current = agentInputWrap.offsetHeight;
+            if (!current) return;
             const listEl = listForDrag();
             if (!listEl) return;
-            const current = agentInputWrap.getBoundingClientRect().height;
             const maxNow = getInputMaxHeight(listEl);
+            if (dragging) {
+                minHeight = getInputMinHeight();
+                maxHeight = maxNow;
+            }
             if (current > maxNow) {
                 agentInputWrap.style.height = `${maxNow}px`;
             } else if (current < getInputMinHeight()) {
@@ -2592,6 +2367,25 @@ function bindEvents() {
     };
     const _scrollLists = _existingMessageLists();
     if (_scrollLists.length) {
+        // 滚动到边界或内容不足一屏时，滚轮可能不会触发 scroll。
+        function readAtEdge(list, e) {
+            if (!bar || !bar.setReading) return;
+            if (e.defaultPrevented || e.ctrlKey || e.metaKey || !e.deltaY || !list.clientHeight) return;
+            const up = e.deltaY < 0;
+            const atEdge = up ? list.scrollTop <= 1 : list.scrollHeight - list.scrollTop <= list.clientHeight + 1;
+            if (atEdge && list === _currentMessageList()) bar.setReading(up);
+        }
+        // 状态文字可悬停查看完整标题，滚轮仍作用于当前聊天记录。
+        const statusPanel = document.getElementById('aeAgentStatusPanel');
+        if (statusPanel) statusPanel.addEventListener('wheel', (e) => {
+            if (e.ctrlKey || e.metaKey || !e.deltaY) return;
+            const list = _currentMessageList();
+            if (!list || !list.clientHeight) return;
+            readAtEdge(list, e);
+            const unit = e.deltaMode === 1 ? 16 : e.deltaMode === 2 ? list.clientHeight : 1;
+            list.scrollTop += e.deltaY * unit;
+            e.preventDefault();
+        }, { passive: false });
         // 口径与 view.js 的 _FOLLOW_THRESHOLD（24px）对齐：跟随在距底 > 24 时关闭，
         // 按钮必须同样在 > 24 时出现——否则距底 25–79px 区间「跟随已关、按钮不见」，
         // 用户失去恢复自动滚动的入口（与「系统卡打断自动滚动」同类的症状）。
@@ -2604,6 +2398,7 @@ function bindEvents() {
             btn.classList.toggle('is-visible', notNearBottom);
         }
         _scrollLists.forEach((listEl) => {
+            listEl.addEventListener('wheel', (e) => readAtEdge(listEl, e), { passive: true });
             const btn = _scrollBottomBtnFor(listEl);
             if (!btn) return;
             listEl.addEventListener('scroll', function () {
@@ -2614,9 +2409,7 @@ function bindEvents() {
                 }));
             });
             btn.addEventListener('click', function () {
-                // 历史浏览模式下尾部块处于 display:none（窗口化挂载），scrollHeight 只反映
-                // 挂载窗口——直接 scrollTo(scrollHeight) 会停在窗口底而非会话底。
-                // view.js 在列表元素上挂了 __aeScrollToBottom：先推进窗口到最新 CAP 条再滚动。
+                // 视图负责挂载最后一段历史并恢复底部跟随。
                 if (typeof listEl.__aeScrollToBottom === 'function') {
                     listEl.__aeScrollToBottom();
                 } else {
@@ -2764,32 +2557,20 @@ function bindEvents() {
         // 输入框失焦时记住最后光标位置：预览区右键添加 chip 时（焦点在预览区）插入到该位置，
         // 而不是总追加到文本尾部。聚焦后用实时光标，此缓存失效。
         var _lastInputSelection = null;
-        // chip overlay 的渲染上限（字符）。overlay 是透明文本副本（CSS color: transparent），
-        // 唯一职责是给 chip 标签提供与 textarea 逐字对齐的定位；而「没有换行机会的超长段落」
-        // 在 Chromium 里的折行排版是平方级成本（压力测试实测单段文本：5 万字符
-        // 65ms / 10 万 253ms / 50 万 10.3s，且这个成本落在每一次 input 上）。5 万字符远超
-        // 正常输入，到这个量级说明是粘贴的物料——chip 标签与对齐都无意义，撤掉渲染即可
-        //（textarea 仍照常显示 token 载荷原文；发送解析走文本扫描，不依赖 overlay）。
+        // Chromium 对无换行的长文本排版成本高。按实际参与排版的字符数限制透明副本。
         var CHIP_OVERLAY_MAX_CHARS = 50000;
         // 渲染 overlay：把 textarea 文本中的 token 画成标签，其余文本透明仅占位保证对齐
         function _renderCodeChipOverlay() {
             var overlay = document.getElementById('aeAgentCodeChipOverlay');
             var input = document.getElementById('aeAgentInput');
             if (!overlay || !input) return;
+            _hideChipPopover();
             overlay.innerHTML = '';
             var value = input.value;
             if (!value) return;
-            // 早退①：超过上限不渲染（依据见 CHIP_OVERLAY_MAX_CHARS 注释）。长度判定放在扫描之前，
-            // 省一次全文扫描；overlay 已在上方清空，文本变短后下一次 input 自动恢复渲染
-            if (value.length > CHIP_OVERLAY_MAX_CHARS) return;
-            // token 三类（代码行号引用 L5-L34 / 图层引用 @compId:layerId[,layerId…] / 文件引用 @文件名，
-            // 语法见 utils/chipTokens.js 单一真源）：零宽定界符 \u200b 包裹，内部两侧内边距（图层 chip 用
-            // 不换行空格，个数按标签宽推算），外部两侧各 2 普通空格作框外间隙；
-            // overlay 透明文本副本保证与 textarea 逐字对齐
-            //（chip 框宽必须严格等于 token 文本宽，否则会盖住相邻输入文本）。
-            // 原子编辑（光标不可进入 token 内部）由 keydown 拦截实现（见下方 _tokenRangeAt / keydown 监听）
             var _ct = _chipTokens();
-            if (!_ct) return;   // 语法模块未装载（清单缺项）时不渲染，避免半套语法错位
+            if (!_ct) return;
+            if (value.length > CHIP_OVERLAY_MAX_CHARS && _ct.refLayoutText(value).length > CHIP_OVERLAY_MAX_CHARS) return;
             var tokenRe = _ct.makeScanRe();
             // 早退②：整份文本没有 chip token —— overlay 只为 chip 定位而存在，没有 token 就没有
             // 要画的东西（把全文镜像进来再排一遍版会在长文本上白付一次折行排版）。
@@ -2811,47 +2592,39 @@ function bindEvents() {
                 // 显示去掉零宽定界符、保留内部空格：框内边距由 token 内空格提供（CSS white-space: pre 保留）
                 var tokRaw = m[0].replace(/\u200b/g, '');
                 var layerRef = _ct.parseLayerToken(m[0]);
-                // 项目项 chip（@:c123,f456 —— 项目面板里选中的合成/素材）：标签只说个数（「引用 N 个对象」），
-                // 与图层 chip 同款——载荷字形以 visibility:hidden 撑出逐字对齐的宽度，标签居中浮上；
-                // 类型、名字与 id 在 hover 浮层里给（_showItemChipPopover）。
                 var itemRef = layerRef ? null : _ct.parseItemToken(m[0]);
                 // 文件 chip（@ 引用附件）：标签显示「图片N/视频N」（类型 + 同类型文本序编号），
                 // **不显示真名**——与图层 chip 同款：载荷字形（@名，
                 // 见 chipTokens「名即身份」）以 visibility:hidden 撑宽，标签居中浮上，真名在 hover 浮层。
                 var fileRef = (layerRef || itemRef) ? null : _ct.parseFileToken(m[0]);
-                if (layerRef) {
-                    // 图层 chip：可见标签只说引用了几个图层，与载荷（@compId:layerId[,layerId…]）字符数
-                    // 对不齐——载荷以 visibility:hidden 撑出与 textarea 逐字对齐的宽度（建 token 时已按
-                    // 标签宽补足内边距，见 chipTokens.innerPadFor），标签居中浮在其上；chip 框用不透明底
-                    // 盖住 textarea 画在下层的载荷字形（半透明底会让载荷与标签叠在一起）。
-                    // 载荷里相邻同合成合并成一个组（compId 只写一次）：框宽就是载荷宽，压缩直接换来更窄的 chip
-                    span.className = 'ae-layer-token';
-                    layerOrdinal++;
-                    span.setAttribute('data-layer-ordinal', String(layerOrdinal));
-                    var layerFill = document.createElement('span');
-                    layerFill.className = 'ae-layer-token-fill';
-                    layerFill.setAttribute('aria-hidden', 'true');
-                    layerFill.appendChild(document.createTextNode(tokRaw));
-                    span.appendChild(layerFill);
-                    var layerLabelEl = document.createElement('span');
-                    layerLabelEl.className = 'ae-layer-token-label';
-                    layerLabelEl.textContent = _ct.layerLabel(layerRef.refs.length);
-                    span.appendChild(layerLabelEl);
-                } else if (itemRef) {
-                    // 项目项 chip：标签只说引用了几个对象（合成/素材），引用了哪些在 hover 浮层里给；
-                    // 载荷以 visibility:hidden 撑宽（与图层 chip 同款，见 chipTokens.innerPadFor）
-                    span.className = 'ae-item-token';
-                    itemOrdinal++;
-                    span.setAttribute('data-item-ordinal', String(itemOrdinal));
-                    var itemFill = document.createElement('span');
-                    itemFill.className = 'ae-item-token-fill';
-                    itemFill.setAttribute('aria-hidden', 'true');
-                    itemFill.appendChild(document.createTextNode(tokRaw));
-                    span.appendChild(itemFill);
-                    var itemLabelEl = document.createElement('span');
-                    itemLabelEl.className = 'ae-item-token-label';
-                    itemLabelEl.textContent = _ct.itemLabel(itemRef.items.length);
-                    span.appendChild(itemLabelEl);
+                if (layerRef || itemRef) {
+                    // 隐藏占位与 textarea 逐字对齐，图标和数量在占位内独立排版。
+                    if (layerRef) {
+                        span.className = 'ae-layer-token';
+                        span.setAttribute('data-layer-ordinal', String(++layerOrdinal));
+                    } else {
+                        span.className = 'ae-item-token';
+                        span.setAttribute('data-item-ordinal', String(++itemOrdinal));
+                    }
+                    var fill = document.createElement('span');
+                    fill.className = layerRef ? 'ae-layer-token-fill' : 'ae-item-token-fill';
+                    fill.setAttribute('aria-hidden', 'true');
+                    fill.textContent = _ct.refLayoutText(m[0]).replace(/\u200b/g, '');
+                    span.appendChild(fill);
+                    var label = document.createElement('span');
+                    label.className = layerRef ? 'ae-layer-token-label' : 'ae-item-token-label';
+                    var source = document.getElementById(layerRef ? 'aeAgentTimelineSelection' : 'aeAgentProjectSelection');
+                    var icon = source && source.querySelector('svg');
+                    if (icon) label.appendChild(icon.cloneNode(true));
+                    var kind = document.createElement('span');
+                    kind.className = 'ae-ref-kind';
+                    kind.textContent = layerRef ? AEI18n.t('图层') : AEI18n.t('对象');
+                    label.appendChild(kind);
+                    var count = document.createElement('span');
+                    count.className = 'ae-ref-count';
+                    count.textContent = String(layerRef ? layerRef.refs.length : itemRef.items.length);
+                    label.appendChild(count);
+                    span.appendChild(label);
                 } else if (fileRef) {
                     // 文件 chip：标签 = 类型 + 同类型内文本序编号（图片1/视频1…，与 fileLabel 同源，
                     // 与发送解析 resolveFileTokens 的编号口径一致——用户说"图片1"，消息里也是「引用图片1」）
@@ -2968,7 +2741,6 @@ function bindEvents() {
                     // 点击删除 chip 时同步关闭其 hover 预览浮框（span 移除不触发 mouseleave，浮框会残留）
                     _hideChipPopover();
                     _renderCodeChipOverlay();
-                    updatePreviewParticleBrightness();
                 });
                 frag.appendChild(span);
                 last = m.index + m[0].length;
@@ -3050,46 +2822,47 @@ function bindEvents() {
         }
         function _positionChipPopover(pop, anchor) {
             var r = anchor.getBoundingClientRect();
+            pop.style.maxWidth = 'min(380px, calc(100vw - 16px))';
+            var above = r.top - 14;
+            var below = window.innerHeight - r.bottom - 14;
+            var openAbove = below < pop.offsetHeight && above > below;
+            pop.style.maxHeight = Math.max(0, Math.min(260, openAbove ? above : below)) + 'px';
             var pw = pop.offsetWidth || 320;
             var left = Math.min(r.left, window.innerWidth - pw - 8);
             if (left < 8) left = 8;
             pop.style.left = left + 'px';
-            pop.style.top = (r.bottom + 6) + 'px';
+            pop.style.top = (openAbove ? r.top - pop.offsetHeight - 6 : r.bottom + 6) + 'px';
         }
         // chip token 语法（utils/chipTokens.js，app/engine 两层的唯一语法源）经 global 取
         function _chipTokens() {
             return (window.AEAgentApp && window.AEAgentApp.chipTokens) || null;
         }
-        // 图层 chip 的 hover 浮层：标签只说个数，引用了哪几层在这里给全（名 + 两个稳定键）。
-        // 纯文本节点拼装，防注入。给用户看的只有「引用了哪几层」，定位口径属实现细节，不上浮层。
-        function _showLayerChipPopover(anchor, parsed, ordinal) {
+        // 引用列表按原始顺序展示。名字只取自当前缓存或引用本身，ID 始终可见。
+        function _showRefList(anchor, ordinal, title, entries, names, isLayer) {
             _hideChipPopover();
-            var refs = (parsed && parsed.refs) || [];
-            // 名不在 token 载荷里（见 chipTokens.js 的口径）：本会话点出来的引用在缓存里留有名字，
-            // 跨会话粘贴来的 token 只能给 id——那不是失效，id 才是定位键
-            var names = _layerRefNames[_chipPayloadKey(refs)];
-            var lines = [];
-            for (var i = 0; i < refs.length; i++) {
-                // 名有两个来源，按可信度取：token 自带（旧形态 token 的载荷里有名）> 本会话缓存 >
-                // 没有（跨会话粘贴来的新形态 token 只有 id——id 才是定位键，名字缺了不影响引用）。
-                // token 自带的名是**外部数据**（旧 token 的名允许含换行/制表），过一遍 sanitizeName，
-                // 否则浮层会被撑成多行
-                var ct = _chipTokens();
-                var nmText = refs[i].name
-                    ? (ct ? ct.sanitizeName(refs[i].name) : refs[i].name)
-                    : ((names && names[i]) || '');
-                var nm = nmText ? '「' + nmText + '」' : '';
-                lines.push((i + 1) + '. ' + nm
-                    + 'layerId=' + refs[i].layerId + '，compositionId=' + refs[i].compositionId);
-            }
             var pop = document.createElement('div');
-            pop.className = 'ae-agent-popover';
-            var t = document.createElement('span');
-            t.className = 'popover-title';
-            t.textContent = (ordinal > 0 ? AEI18n.t('第 ') + ordinal + AEI18n.t(' 个引用：') : '')
-                + refs.length + AEI18n.t(' 个图层（点击标签可移除）');
-            pop.appendChild(t);
-            pop.appendChild(document.createTextNode(lines.join('\n')));
+            pop.className = 'ae-agent-popover ae-ref-popover';
+            var header = document.createElement('span');
+            header.className = 'popover-title';
+            header.textContent = (ordinal > 0 ? AEI18n.t('第 ') + ordinal + AEI18n.t(' 个引用：') : '') + title;
+            pop.appendChild(header);
+            var list = document.createElement('ol');
+            var ct = _chipTokens();
+            var layerLabel = AEI18n.t('图层');
+            var compLabel = AEI18n.t('合成');
+            var footageLabel = AEI18n.t('素材');
+            entries.forEach(function (entry, index) {
+                var row = document.createElement('li');
+                var name = entry.name ? ct.sanitizeName(entry.name) : names && names[index];
+                if (name) row.appendChild(document.createTextNode(name));
+                var ids = document.createElement('small');
+                ids.textContent = isLayer
+                    ? layerLabel + ' #' + entry.layerId + ' · ' + compLabel + ' #' + entry.compositionId
+                    : (entry.type === 'comp' ? compLabel : footageLabel) + ' #' + entry.id;
+                row.appendChild(ids);
+                list.appendChild(row);
+            });
+            pop.appendChild(list);
             document.body.appendChild(pop);
             _positionChipPopover(pop, anchor);
             _chipPopover = pop;
@@ -3097,36 +2870,15 @@ function bindEvents() {
             pop.addEventListener('mouseenter', function () { clearTimeout(_chipPopTimer); });
             pop.addEventListener('mouseleave', function () { _chipPopTimer = setTimeout(_hideChipPopover, 200); });
         }
-        // 项目项 chip 的 hover 浮层：标签只说个数，引用了哪些合成/素材在这里给全（类型、名、id）。
-        // 纯文本节点拼装，防注入。给用户看的是「引用了哪些对象」，定位参数名（compositionId/
-        // footageId）属实现细节，不上浮层——与图层 chip 浮层同口径。
+        function _showLayerChipPopover(anchor, parsed, ordinal) {
+            var refs = parsed.refs;
+            _showRefList(anchor, ordinal, refs.length + AEI18n.t(' 个图层（点击标签可移除）'),
+                refs, _layerRefNames[_chipPayloadKey(refs)], true);
+        }
         function _showItemChipPopover(anchor, parsed, ordinal) {
-            _hideChipPopover();
-            var items = (parsed && parsed.items) || [];
-            // 名不在 token 载荷里（见 chipTokens.js 的口径）：本会话点出来的引用在缓存里留有名字，
-            // 跨会话粘贴来的 token 只能给类型与 id——id 才是定位键，名字缺了不影响引用
-            var names = _itemRefNames[_itemPayloadKey(items)];
-            var lines = [];
-            for (var i = 0; i < items.length; i++) {
-                var nmText = (names && names[i]) || '';
-                var nm = nmText ? '「' + nmText + '」' : '';
-                lines.push((i + 1) + '. ' + nm + (items[i].type === 'comp' ? AEI18n.t('合成') : AEI18n.t('素材'))
-                    + '（id=' + items[i].id + '）');
-            }
-            var pop = document.createElement('div');
-            pop.className = 'ae-agent-popover';
-            var t = document.createElement('span');
-            t.className = 'popover-title';
-            t.textContent = (ordinal > 0 ? AEI18n.t('第 ') + ordinal + AEI18n.t(' 个引用：') : '')
-                + items.length + AEI18n.t(' 个项目对象（点击标签可移除）');
-            pop.appendChild(t);
-            pop.appendChild(document.createTextNode(lines.join('\n')));
-            document.body.appendChild(pop);
-            _positionChipPopover(pop, anchor);
-            _chipPopover = pop;
-            clearTimeout(_chipPopTimer);
-            pop.addEventListener('mouseenter', function () { clearTimeout(_chipPopTimer); });
-            pop.addEventListener('mouseleave', function () { _chipPopTimer = setTimeout(_hideChipPopover, 200); });
+            var items = parsed.items;
+            _showRefList(anchor, ordinal, items.length + AEI18n.t(' 个项目对象（点击标签可移除）'),
+                items, _itemRefNames[_itemPayloadKey(items)], false);
         }
         // 文件 chip 的 hover 浮层：标签只说「图片N」，引的是哪个文件
         // 必须能查到（与图层 chip 的「标签短、hover 给全文」同口径）。真名 + 附件路径——路径读输入区
@@ -3227,18 +2979,16 @@ function bindEvents() {
             if (!inserted) {
                 input.value = input.value.slice(0, start) + tokenText + input.value.slice(end);
                 _renderCodeChipOverlay();
-                updatePreviewParticleBrightness();
             }
             var pos = start + tokenText.length;
             try { input.setSelectionRange(pos, pos); } catch (_) {}
             input.focus();
             _renderCodeChipOverlay();
-            updatePreviewParticleBrightness();
             return true;
         }
         // 量测一段文本在输入框字体下的像素宽：与 textarea/overlay 同字号同字体（agent.css 里
         // 这两处的字体/行高/折行规则是逐字对齐的前提，故一律从这里取计算样式，不另写字号）。
-        // 用途：内边距补宽（chip 框宽由 token 文本宽决定，标签宽由字数决定，两者自然不相等）。
+        // 量测标志和不换行空格，确定输入框引用的占位宽度。
         function _measureChipText(text) {
             var probe = document.createElement('span');
             probe.style.cssText = 'position:absolute;left:-9999px;top:0;visibility:hidden;'
@@ -3276,8 +3026,6 @@ function bindEvents() {
             return ct ? ct.itemPayload(items || []) : '';
         }
         // 输入框一行的可用宽（px）= textarea 内容宽（clientWidth 含 padding，要减掉）。
-        // 用途：token 宽过一行时 textarea 会从 token 中间断行、overlay 的 chip 不会断，两者行数
-        // 不一致 → chip 框盖到别的文本上（实测 10 条@300px）。据此切段见 chipTokens.buildLayerTokens。
         function _inputLineWidth() {
             var input = document.getElementById('aeAgentInput');
             if (!input) return 0;
@@ -3288,11 +3036,12 @@ function bindEvents() {
             }
             return w > 0 ? w : 0;
         }
-        // 图层引用 chip 插入（「当前选中」点击 → engine/bootstrap 经 window.AEAgentApp 调用）：
-        // refs = gatherSelectedRefs 的整个选中列表（compositionId/layerId/name/...）。
-        // **一次点击 = 一条 chip**：AE 里选中 N 层就得到「引用 N 个图层」一条，而不是 N 条各引用一层
-        //（位置语义仍在：多条引用可插在同一句的不同位置）。选中很多层时按行宽切成几条插在同一处，
-        // 否则一条超宽 token 会被 textarea 从中间断行而 chip 不断（见 _inputLineWidth）。
+        function _compactInputRefs(text) {
+            var ct = _chipTokens();
+            if (!ct || !text || text.indexOf('\u200b') < 0) return text;
+            return ct.compactRefTokens(text, { measure: _measureChipText, maxWidth: _inputLineWidth() });
+        }
+        // 一次选中在光标处插入一条图层引用，缓存按稳定键排列的名字供悬停查看。
         // 缺稳定键的条目（旧版 AE 无 Layer.id/Item.id）被丢弃并计入 dropped——退回位置键的引用会随
         // 增删/重排指到别的层，宁可不建。返回 { chips, refs, dropped } 供调用方组装提示文案。
         function _addLayerRefChips(refs) {
@@ -3300,6 +3049,7 @@ function bindEvents() {
             var ct = _chipTokens();
             if (!ct || !refs || !refs.length) return result;
             var built = ct.buildLayerTokens(refs, {
+                compact: true,
                 measure: _measureChipText,
                 maxWidth: _inputLineWidth()
             });
@@ -3328,17 +3078,13 @@ function bindEvents() {
         }
         window.AEAgentApp = window.AEAgentApp || {};
         window.AEAgentApp.addLayerRefChips = _addLayerRefChips;
-        // 项目项引用 chip 插入（「当前选中」点击 → engine/bootstrap 经 window.AEAgentApp 调用）：
-        // refs = gatherSelectedItemRefs 的整个选中列表（itemId/itemType/name/...）。
-        // 与图层 chip 同款：一次点击 = 一条 chip（选中的 N 个对象合成一条「引用 N 个对象」，
-        // 超一行宽时按行宽切成几条）；itemType 只认 comp/footage——文件夹不可引用（工具面没有按
-        // 文件夹定位/操作的参数），计入 skipped；缺 id 的条目（旧版 AE 无 Item.id）计入 dropped。
-        // 两类条目一律不建引用（宁可不建，也不建一条用不上的引用）。返回 { chips, refs, dropped, skipped }。
+        // 一次选中在光标处插入一条项目引用，文件夹计入 skipped，缺 id 的条目计入 dropped。
         function _addItemRefChips(refs) {
             var result = { chips: 0, refs: 0, dropped: 0, skipped: 0 };
             var ct = _chipTokens();
             if (!ct || !refs || !refs.length) return result;
             var built = ct.buildItemTokens(refs, {
+                compact: true,
                 measure: _measureChipText,
                 maxWidth: _inputLineWidth()
             });
@@ -3371,7 +3117,7 @@ function bindEvents() {
         // token（零宽定界符 \u200b 包裹、内部两侧各 2 空格为框内边距，外部普通空格为框外间隙）
         // 在 textarea 中是多字符普通文本，以下拦截让 chip 行为像单个字符：
         // 方向键跳过整个 chip、退格/删除整体删除 chip、字符输入（含粘贴/IME 首键）阻止。
-        function _tokenRangeAt(value, pos) {
+        function _tokenRangeAt(value, pos, preferNext) {
             // 原子范围含 token 外部两侧 2 空格（框外占位符属于 chip）：占位符同样不可被单独选中/删除。
             // 两种 chip（代码行号引用 / 图层引用）共用一套范围正则（语法模块单一真源）
             var _ctRange = _chipTokens();
@@ -3380,7 +3126,7 @@ function bindEvents() {
             var m, order = 0;
             while ((m = re.exec(value)) !== null) {
                 // pos <= end：光标停在 chip 末尾也算命中，退格才能整体删除（否则原生退格只删掉尾部空格/定界符残留）
-                if (pos >= m.index && pos <= m.index + m[0].length) {
+                if (pos >= m.index && (pos < m.index + m[0].length || (!preferNext && pos === m.index + m[0].length))) {
                     return { start: m.index, end: m.index + m[0].length, order: order, token: m[0] };
                 }
                 order++;
@@ -3402,7 +3148,6 @@ function bindEvents() {
             }
             if (codeIdx >= 0 && codeIdx < _pendingCodeChips.length) _pendingCodeChips.splice(codeIdx, 1);
             _renderCodeChipOverlay();
-            updatePreviewParticleBrightness();
         }
         // 该 chip（含图层 chip / 文件 chip 混排）在 _pendingCodeChips 里的下标；它本身不是代码 chip 时返回 -1
         //（引用类 chip 不占该数组——直接按混合次序删会删错一条代码 chip 的 hover 缓存）
@@ -3444,6 +3189,39 @@ function bindEvents() {
             if (!range || pos <= range.start || pos >= range.end) return;
             try { agentInput.setSelectionRange(range.start, range.start); } catch (_) {}
         }
+        // 剪贴板使用明文 token，拷贝到其他会话或应用仍能读取完整 ID。
+        function _copyInputRefs(e) {
+            if (!e.clipboardData || e.defaultPrevented || agentInput.selectionStart === agentInput.selectionEnd) return;
+            var ct = _chipTokens();
+            if (!ct) return;
+            _snapSelectionToTokens();
+            var selected = agentInput.value.slice(agentInput.selectionStart, agentInput.selectionEnd);
+            var expanded = ct.expandRefTokens(selected);
+            if (selected === expanded) return;
+            e.clipboardData.setData('text/plain', expanded);
+            e.preventDefault();
+            if (e.type === 'cut' && !document.execCommand('insertText', false, '')) {
+                agentInput.setRangeText('', agentInput.selectionStart, agentInput.selectionEnd, 'end');
+                agentInput.dispatchEvent(new Event('input', { bubbles: true }));
+            }
+        }
+        agentInput.addEventListener('copy', _copyInputRefs);
+        agentInput.addEventListener('cut', _copyInputRefs);
+        // 队列编辑等程序回填在捕获阶段压缩明文引用，原生输入保留浏览器撤销历史。
+        agentInput.addEventListener('input', function (e) {
+            if (e.isTrusted) return;
+            var compact = _compactInputRefs(agentInput.value);
+            if (compact !== agentInput.value) agentInput.value = compact;
+        }, true);
+        agentInput.addEventListener('paste', function (e) {
+            if (!e.clipboardData || e.defaultPrevented) return;
+            var text = e.clipboardData.getData('text/plain');
+            var compact = _compactInputRefs(text);
+            if (compact === text) return;
+            e.preventDefault();
+            _snapSelectionToTokens();
+            _insertChipToken(compact.replace(/\r\n?/g, '\n'));
+        });
         agentInput.addEventListener('keydown', function (e) {
             var key = e.key;
             // Shift+导航键扩展选区：选区任一端已进入 token 内部时阻止本次移动并吸附（键盘选择同样不可选中 chip 内部）
@@ -3470,7 +3248,7 @@ function bindEvents() {
             // 仅处理无选区时的光标原子行为；拖选（跨 chip）编辑不拦截
             if (agentInput.selectionStart !== agentInput.selectionEnd) return;
             var pos = agentInput.selectionStart;
-            var range = _tokenRangeAt(agentInput.value, pos);
+            var range = _tokenRangeAt(agentInput.value, pos, key === 'ArrowRight' || key === 'Delete');
             if (!range) return;
             if (key === 'ArrowLeft') {
                 if (pos > range.start) { e.preventDefault(); try { agentInput.setSelectionRange(range.start, range.start); } catch (_) {} }
@@ -3508,6 +3286,7 @@ function bindEvents() {
             _renderCodeChipOverlay();
         });
         agentInput.addEventListener('scroll', function () {
+            _hideChipPopover();
             var ov = document.getElementById('aeAgentCodeChipOverlay');
             if (ov) ov.scrollTop = agentInput.scrollTop;
         });
@@ -3685,15 +3464,7 @@ function loadCsInterfaceIfNeeded(callback) {
     document.head.appendChild(csInterfaceScript);
 }
 
-// 模块初始化总入口：恢复设置、绑定事件、加载宿主桥与粒子效果
-// 初始化模块：恢复设置、绑定事件、启动布局与粒子/高亮子系统。
-async function init(context) {
-    // 幂等守卫：同一挂载周期 init 至多跑一次——定时器句柄已在
-    // mount/unmount 两侧清理，此处兜底拦截同周期的重复触发（防双跑重复
-    // bridge.mount/loadSettings → 监听器双绑）；unmount 复位标志，保证
-    // 「刷新模块」跨周期重挂载后 init 可重入
-    if (llmModuleInitDone) return;
-    llmModuleInitDone = true;
+async function init(context, cycle) {
     if (context) {
         llmModuleContext = context;
     }
@@ -3706,13 +3477,15 @@ async function init(context) {
     // applyScriptListToggleUi/applyDrawerWidths 漂移。
     window.AEAgentApp.setDrawerExpanded = toggleScriptList;
     // bootstrap.js 初始会话恢复经此等待入场动画播完，避免重渲染与动画重叠掉帧
-    window.AEAgentApp.whenEnterAnimIdle = _whenEnterAnimIdleSafe;
+    window.AEAgentApp.whenEnterAnimIdle = _whenEnterAnimIdle;
     window.AEEngine = window.AEEngine || {};
     window.AEEngine.debugLog = debugLog;
 
     var settingsApplied = false;
     try {
-        cachedSettings = await loadSettings();
+        const settings = await loadSettings();
+        if (cycle !== llmInitCycle) return;
+        cachedSettings = settings;
         applySettingsToUI(cachedSettings);
         settingsApplied = true;
         try {
@@ -3725,7 +3498,9 @@ async function init(context) {
         debugLog('llmApp', '设置加载/应用失败:', e);
     }
 
+    if (cycle !== llmInitCycle) return;
     loadCsInterfaceIfNeeded(() => {
+        if (cycle !== llmInitCycle) return;
         try {
             if (!llmUiInitialized) {
                 scriptListUiState.expanded = false;
@@ -3738,8 +3513,6 @@ async function init(context) {
                     // 启动时按持久化值应用一次（拨动开关不再触发应用，这条是唯一入口的另一半）
                     applyDebugMode(statusState.debugMode);
                 }
-                updatePreviewParticleBrightness();
-                animatePanelsIn();
                 llmUiInitialized = true;
             }
             const bridge = getAgentBridge();
@@ -3771,15 +3544,17 @@ async function init(context) {
                 //（用户看不到它，而它已经写进消息里了）。
                 // view 的来源：编排面逐 lane 取（AEEngine.getOrchestrator → getLane(id).view）；
                 // 编排面缺席（团队关闭/未装配）时回落到 AEEngine.view —— 与改动前逐字同义。
+                if (cycle !== llmInitCycle) return;
                 var targets = _reflectTargets();
                 for (var vi = 0; vi < targets.length; vi++) _hookReflectOnView(targets[vi]);
             }, 100);
             // 恢复抽屉状态而非强制收起：首次进入默认收起（见 llmUiInitialized 分支），
             // 之后保持用户上次手动展开/收起的状态
             applyScriptListToggleUi();
-            applyDrawerWidths();
             enforcePreviewFillHeight();
             refreshList();
+            cycle.ready = true;
+            if (cycle.settingsRequested) window.AEAgent.showSettings();
 
             // Search / Toolbar / Context menu / Container drop → 由 view.js + controller.js bind() 处理
         } catch (e) {
@@ -3790,6 +3565,7 @@ async function init(context) {
         setTimeout(() => {
             try {
                 _whenEnterAnimIdle(() => {
+                    if (cycle !== llmInitCycle) return;
                     enforcePreviewFillHeight();
                 });
             } catch (e) {
@@ -3799,16 +3575,8 @@ async function init(context) {
 
         setTimeout(() => {
             try {
-                if (llmModuleMounted && !window.AE_ExtP_LowPerfMode && !_enterAnimating) {
-                    startParticleEngine();
-                }
-            } catch (e) {
-            }
-        }, 200);
-
-        setTimeout(() => {
-            try {
                 _whenEnterAnimIdle(() => {
+                    if (cycle !== llmInitCycle) return;
                     (window.AEAgentApp && window.AEAgentApp.llmService && typeof window.AEAgentApp.llmService.highlightCode === 'function' ? window.AEAgentApp.llmService.highlightCode : function(){})();
                 });
             } catch (e) {
@@ -3817,7 +3585,7 @@ async function init(context) {
 
         setTimeout(() => {
             try {
-                showStatus(AEI18n.t('Agent已就绪'), 'info');
+                if (cycle === llmInitCycle) showStatus(AEI18n.t('Agent已就绪'), 'info');
             } catch (e) {
             }
         }, 600);
@@ -3855,11 +3623,11 @@ function getShaderUI() {
                 return '';
             },
             getRuntimeMode: function () { return (cachedSettings && cachedSettings.runtimeMode) || 'script'; },
-            // 入场动画进行中（粒子引擎/panel-enter 420ms + 600ms 兜底）：shaderUI 预览初始化
+            // 入场动画进行中：shaderUI 预览初始化
             // 据此等待动画结束再做 GL 工作——WebGL 上下文创建/编译（CEF 数百 ms 级同步阻塞）
             // 若落在动画帧间隙的空闲回调里会把入场动画整个冻住（启动直接进 shader/外接
             // 模式时的启动卡顿来源）
-            isIntroAnimating: function () { return !!_enterAnimating; },
+            isIntroAnimating: function () { return !!_pendingModuleEntry(); },
             // GLSL 编辑区活动判据（shader/外接/团队三档）——与宿主同一函数（单一真源），
             // 避免 shaderUI 内再写一份「模式 === 'shader'」硬编码
             isGlslEditing: function () { return isGlslEditingMode(); },
@@ -4138,10 +3906,8 @@ function _hookReflectOnView(target) {
 }
 
 function refreshList(opts) {
-    // opts.silent：**不写状态条**。为什么需要：换 lane 时若停在「计划」页签，teamUI 会再调一次
-    // refreshList 把计划树换成新 lane 的 todo；而下面的 showStatus('任务清单已刷新…') 会把状态栏上
-    // 那条「已切到 <Agent>」提示（或忙 lane 的真实执行文案）盖掉。
-    var _silent = !!(opts && opts.silent);
+    // 自动同步不弹出状态栏。手动刷新显式请求成功提示，失败信息始终显示。
+    var _silent = !opts || opts.silent !== false;
     // 模块已卸载时的后台 refreshList 直接返回——engine 层（switchSession/
     // planTracking 等）的直调路径不受挂载状态约束（只覆盖了防抖回调路径），
     // 而 getShaderUI 发现实例为 null 会重建 shaderUI（bindResizer/bindPreviewEvents
@@ -4183,22 +3949,16 @@ function refreshList(opts) {
             try { window.AEAgentTeamUI.syncLayoutClass(); } catch (_) { /* 布局类失败：其余 chrome 照走 */ }
         }
 
-        // shader 模式隐藏聊天顶栏的「保存脚本/运行脚本/刷新列表」：保存与 shader
-        // 代码预览区的「保存」（#shaderSaveBtn）、刷新与效果库的「刷新」
-        //（#shaderRefreshLibBtn）入口重复，运行脚本在 shader 模式无意义（GLSL 走
-        // submit_shader 通道提交，不经脚本执行链）。置于外接分支之前统一覆盖四模式。
-        // 团队档：同款理由再收一层——这三颗
-        // 都是**脚本模式**的顶栏入口（保存/运行的是脚本模式的预览区，刷新的是脚本列表），团队档
-        // 下左列是团队面板、右抽屉是 GLSL 预览/代码，三者都没有落点；留着一个「上一个模式的
-        // 按钮」正是「很多东西还是切之前的那个模式」。清空对话不在其列（团队档仍要清当前
-        // lane 的会话）。判据用 `teamOnUi`：团队档的界面档一律按团队走（同 isShader）。
-        var hideTopScriptBtns = isShader || teamOnUi;
+        var hideScriptActions = isAgent || isShader || teamOnUi;
         var topSaveBtn = document.getElementById('saveBtn');
-        if (topSaveBtn) topSaveBtn.style.display = hideTopScriptBtns ? 'none' : '';
+        if (topSaveBtn) topSaveBtn.style.display = hideScriptActions ? 'none' : '';
         var topRunBtn = document.getElementById('runBtn');
-        if (topRunBtn) topRunBtn.style.display = hideTopScriptBtns ? 'none' : '';
-        var topRefreshBtn = document.getElementById('refreshScriptListBtn');
-        if (topRefreshBtn) topRefreshBtn.style.display = hideTopScriptBtns ? 'none' : '';
+        if (topRunBtn) topRunBtn.style.display = hideScriptActions ? 'none' : '';
+        var showHistory = isAgent && !teamOnUi;
+        var historyPanel = document.getElementById('aeAgentHistory');
+        if (historyPanel) historyPanel.hidden = !showHistory;
+        var drawerSwitch = document.getElementById('scriptPreviewToggle');
+        if (drawerSwitch) drawerSwitch.title = showHistory ? AEI18n.t('执行历史') : AEI18n.t('展开代码预览');
 
         // 「当前选中」入口的显隐：不再按模式名单（旧的 `!isShader`），而是按
         // **当前轮身份能不能真的读到工程**——判据在 engine 侧（注册表里 queryProject 的 scope/禁用，
@@ -4261,7 +4021,7 @@ function refreshList(opts) {
         // shader 模式使用独立的 GLSL 代码编辑区（#shaderCodePreview），隐藏 script 代码预览区，两区互不干扰；
         // 团队模式右抽屉下半同样是 GLSL 代码栏，脚本预览区同样让位。
         var scriptWrap = document.getElementById('scriptPreviewWrap');
-        if (scriptWrap) { scriptWrap.style.display = (isShader || teamOnUi) ? 'none' : ''; }
+        if (scriptWrap) { scriptWrap.style.display = (isShader || teamOnUi || showHistory) ? 'none' : ''; }
         // 左抽屉：shader 模式显示 shader 面板（实时预览 + 效果库），隐藏脚本树；其他模式恢复脚本树。
         // #scriptListShell 的显隐**唯一落点**是 refreshList 顶部的 _applyDrawerRoute（团队模式优先，
         // 设计 B-4）——这里不再直接写 display：两处写同一个属性必然互相打脸。
@@ -4357,35 +4117,42 @@ function refreshList(opts) {
 
 // 对外暴露模块生命周期与列表刷新能力，供容器主面板调用
 window.AEAgent = window.AEAgent || {
+    openExecutionHistory: function () {
+        const panel = document.getElementById('aeAgentHistory');
+        if (panel && !panel.hidden) togglePreviewDrawer(true);
+    },
     mount: function mount(context) {
+        if (llmModuleMounted) return;
         llmModuleMounted = true;
         // 后台结果「自动唤起」的前置条件之一：引擎侧（controller/apiActions）
         // 无挂载态概念，故由模块生命周期显式 stamp。模块未挂载时不起轮——否则用户切到别的
         // 模块期间会空跑一轮 LLM（耗 token），回话也要等重开模块才可见。unmount 处置 false。
         if (window.AEEngine) { try { window.AEEngine.agentUiMounted = true; } catch (_) {} }
-        // 定时器句柄必须保存——重挂载前先撤销上一周期挂起的延迟
-        // init，避免双定时器在新周期内双跑（监听器双绑）
-        if (llmModuleInitTimer) { clearTimeout(llmModuleInitTimer); llmModuleInitTimer = null; }
-        llmModuleInitTimer = setTimeout(() => {
-            llmModuleInitTimer = null;
-            try {
-                init(context);
-            } catch (e) {
-                console.error('[AEAgent] mount 初始化失败:', e);
-                showStatus(AEI18n.t('模块初始化失败: ') + (e && e.message ? e.message : String(e)), 'error');
-            }
-        }, 500);
+        const cycle = { ready: false, settingsRequested: false };
+        llmInitCycle = cycle;
+        init(context, cycle).catch(e => {
+            if (cycle !== llmInitCycle) return;
+            console.error('[AEAgent] mount 初始化失败:', e);
+            showStatus(AEI18n.t('模块初始化失败: ') + (e && e.message ? e.message : String(e)), 'error');
+        });
     },
     refreshList: refreshList,
     // 模式旋钮的**唯一写点**：团队开关（设置段/旋钮）变化后，由它重算第 5 档的位置。
     // teamUI 的 setTeamEnabled 落定后会调它——knob 的位置与 data-mode-index 不在这里以外的地方写。
     syncRuntimeMode: syncRuntimeMode,
-    showSettings: function() { var sp = window.AEAgentApp && window.AEAgentApp.settingsPanel; if (sp && typeof sp.open === 'function') { sp.open(); } },
-    setLowPerfMode: function setLowPerfMode(enabled) {
-        // 开启低性能模式：立即停止粒子引擎（关闭时不自动重启，下次 mount 自然恢复）
-        if (enabled) {
-            try { stopParticleEngine(); } catch (e) {}
+    showSettings: function() {
+        if (!llmInitCycle) return;
+        if (!llmInitCycle.ready) {
+            llmInitCycle.settingsRequested = true;
+            return;
         }
+        var sp = window.AEAgentApp && window.AEAgentApp.settingsPanel;
+        if (sp && typeof sp.open === 'function') sp.open();
+    },
+    setLowPerfMode: function setLowPerfMode(enabled) {
+        if (enabled && inputEdgeGlow) inputEdgeGlow.hide();
+        const panel = document.getElementById('aeAgentStatusPanel');
+        if (panel) panel.classList.toggle('is-low-perf', !!enabled);
     },
     setDebugMode: function setDebugMode(enabled) {
         // 全局设置保存后由主壳调用（applyDebugMode 的唯一外部入口）：应用运行时调试态
@@ -4394,30 +4161,13 @@ window.AEAgent = window.AEAgent || {
     },
     unmount: function unmount() {
         llmModuleMounted = false;
-        // 撤销挂起的延迟 init 并复位幂等标志——卸载后迟到的 init
-        // 会在新挂载周期双跑（重复 bridge.mount/loadSettings → 监听器双绑）
-        if (llmModuleInitTimer) { clearTimeout(llmModuleInitTimer); llmModuleInitTimer = null; }
-        llmModuleInitDone = false;
-        // 动画可能未播完就卸载（animationend 不会触发），重置标志并移除入场 class，
-        // 避免下次挂载粒子被卡住不启动或残留 will-change
-        _enterAnimating = false;
-        var _enterLayout = document.getElementById('agentPanel');
-        if (_enterLayout) {
-            _enterLayout.classList.remove('panel-enter');
-            _enterLayout.classList.remove('panel-enter-pending');
-        }
-        stopParticleEngine();
+        if (document.body) document.body.classList.remove('has-agent-drawer-overlay');
+        llmInitCycle = null;
         // shader 模式：卸载时销毁预览渲染器，避免 canvas 渲染器泄漏（destroy 内 stopPreview + renderer.destroy）
         if (shaderUIInstance && typeof shaderUIInstance.destroy === 'function') { try { shaderUIInstance.destroy(); } catch (_) {} }
         shaderUIInstance = null;
         window.AEShaderUIInstance = null;
-        // 撤销入场动画挂起的 start 延迟与 600ms 兜底回调——迟到触发会在
-        // 新周期 remove('panel-enter') 掐断入场动画并提前启动粒子（置于尾部：与
-        // shaderUI 销毁无顺序依赖，清锁语义只要求 unmount 完成前执行）
-        if (_enterStartTimer) { clearTimeout(_enterStartTimer); _enterStartTimer = null; }
-        if (_enterFallbackTimer) { clearTimeout(_enterFallbackTimer); _enterFallbackTimer = null; }
         // 卸载必须摘掉挂 body 上的计划行浮层（浮层不随模块容器卸载消失；实现归 engine/view.js）。
-        // 位置在两处 clearTimeout 之后：定时器清理按 unmount 头部 1500 字符定长切片校验。
         if (window.AEEngine && typeof window.AEEngine.closePlanDetail === 'function') {
             try { window.AEEngine.closePlanDetail(); } catch (_) { /* 关闭失败不阻断卸载 */ }
         }
@@ -4428,5 +4178,6 @@ window.AEAgent = window.AEAgent || {
         // 离开 Agent 模块（切到别的模块）时起轮空跑。置于尾部——按
         // unmount 头部 1500 字符定长切片复核入场定时器清理，顶部插行会把它挤出窗口。
         if (window.AEEngine) { try { window.AEEngine.agentUiMounted = false; } catch (_) {} }
+        if (inputEdgeGlow) inputEdgeGlow.hide();
     }
 };

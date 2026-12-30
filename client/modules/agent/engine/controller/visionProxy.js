@@ -30,7 +30,7 @@
                     { role: 'system', content: sysPrompt },
                     { role: 'user', content: [
                         { type: 'image_url', image_url: { url: it.url } },
-                        { type: 'text', text: '请用中文详细、客观地描述这张图片的内容。' }
+                        { type: 'text', text: (it.gridNote ? it.gridNote + '\n' : '') + '请用中文详细、客观地描述这张图片的内容。' }
                     ]}
                 ],
                 options: {
@@ -58,7 +58,7 @@
         var PROXY_CONCURRENCY = 4;
 
         // 视觉代理分析：每张图片独立一次请求（并发池）逐一分析，返回与 items 逐项对齐的中文描述数组（失败/跳过项为 null）。
-        // items: [{ url, hint, purpose }]；内部过滤空 url 并保持结果对齐。
+        // items: [{ url, hint, purpose, gridNote? }]；内部过滤空 url 并保持结果对齐。
         // 采用单图并发而非一次多图请求：单图结果不被其他图影响、更稳定客观、单张失败不影响其余，且易命中平台缓存；代价是并发请求数较多。
         async function describeImagesViaVisionProxy(items) {
             // 失败原因按批记录——入口清零上一批的残留，否则上一批的

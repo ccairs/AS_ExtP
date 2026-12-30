@@ -2,6 +2,9 @@
     var mounted = false;
     var topbarEl = null;
     var topbarHandler = null;
+    var modelRevision = 0;
+    var displayedModel = null;
+    var pendingModelSwitch = null;
     var sessionSwitcher = null;
     // 会话级 goal 的顶栏目标条（app/goalBar.js 建节点；本文件只负责挂载位置与生命周期）
     var goalBar = null;
@@ -23,9 +26,7 @@
         try { return registry.supportsVision(providerId, modelId) === true; } catch (_) { return false; }
     }
 
-    // 团队档当前 Agent 的模型/平台：顶栏显示的是**当前 lane** 的请求目标，
-    // 解析实现只有引擎一份（AEEngine.getLaneModelSelection → bootstrap.resolveLaneModelSelection）。
-    // 不是团队档 / 当前 lane 未知 / 引擎未装配 ⇒ null（回落全局默认，单 Agent 档行为逐字不变）。
+    // 团队模式使用当前成员的模型配置。
     function _currentLaneModelSelection() {
         if (!_isTeamModeOn()) return null;
         var ui = _teamUI();
@@ -35,7 +36,7 @@
         if (!engine || typeof engine.getLaneModelSelection !== 'function') return null;
         try {
             var sel = engine.getLaneModelSelection(laneId);
-            if (sel && (sel.providerId || sel.modelId)) {
+            if (sel) {
                 return {
                     providerId: sel.providerId || '',
                     modelId: sel.modelId || '',
@@ -47,7 +48,6 @@
         return null;
     }
 
-    // lane 显示名（顶栏标签用）：定义源只有 team/lanes.js，拿不到就用 id。
     function _laneModelLabel(laneId) {
         try {
             var api = global.AEAgentTeam && global.AEAgentTeam.lanes;
@@ -79,72 +79,80 @@
         var modelId = detail && detail.modelId ? detail.modelId : '';
         var providerLabel = _resolveProviderLabel(providerId);
         var hasVision = _resolveSupportsVision(providerId, modelId);
-
-        // 不再用 textContent='' 清空整个 topbar（会误伤 token-stats）。
-        // 改为：topbar 结构固定为 [infoWrapper, tokenStats]，
-        // _renderTopbar 只重建 infoWrapper 内部内容，token-stats 保持不动。
-        var infoWrapper = topbarEl.querySelector('.agent-topbar-info');
-        if (!infoWrapper) {
-            infoWrapper = document.createElement('span');
-            infoWrapper.className = 'agent-topbar-info';
-            topbarEl.appendChild(infoWrapper);
-        }
-        // 清空 wrapper 内部（不影响 token-stats）
-        infoWrapper.textContent = '';
-
-        var labelEl = document.createElement('span');
-        labelEl.className = 'agent-topbar-label';
-        // 团队档显示的是当前 Agent 的模型（与「当前选中」/用量行同源：当前 lane 的镜像）；
-        // 单 Agent 档逐字不变。
-        labelEl.textContent = (detail && detail.laneLabel) ? (AEI18n.t('当前模型 · ') + detail.laneLabel) : AEI18n.t('当前模型');
-        _makeClickable(labelEl);
-        infoWrapper.appendChild(labelEl);
-
-        if (providerId || modelId) {
-            var providerEl = document.createElement('span');
-            providerEl.className = 'agent-topbar-provider';
-            providerEl.textContent = providerLabel || AEI18n.t('未配置');
-            _makeClickable(providerEl);
-            infoWrapper.appendChild(providerEl);
-
-            var dividerEl = document.createElement('span');
-            dividerEl.className = 'agent-topbar-divider';
-            dividerEl.textContent = '·';
-            infoWrapper.appendChild(dividerEl);
-
-            var modelEl = document.createElement('span');
-            modelEl.className = 'agent-topbar-model';
-            modelEl.textContent = modelId || AEI18n.t('未配置');
-            if (modelId) modelEl.title = modelId;
-            _makeClickable(modelEl);
-            infoWrapper.appendChild(modelEl);
-
-            if (hasVision) {
-                var visionEl = document.createElement('span');
-                visionEl.className = 'agent-topbar-vision';
-                visionEl.title = AEI18n.t('支持视觉');
-                visionEl.textContent = AEI18n.t('视觉');
-                infoWrapper.appendChild(visionEl);
-            }
-        } else {
-            var emptyEl = document.createElement('span');
-            emptyEl.className = 'agent-topbar-model';
-            emptyEl.textContent = AEI18n.t('未配置，点击前往模型管理');
-            _makeClickable(emptyEl);
-            infoWrapper.appendChild(emptyEl);
-        }
-
-        // sessionSwitcher 紧跟 token-stats 之后（幂等检查，确保它在 topbar 中）
-        if (sessionSwitcher) {
-            var switcherContainer = sessionSwitcher.getContainer();
-            if (switcherContainer && switcherContainer.parentNode !== topbarEl) {
-                topbarEl.appendChild(switcherContainer);
-            }
+        displayedModel = detail;
+        var modelButton = document.getElementById('aeAgentModelBtn');
+        var modelLabel = document.getElementById('aeAgentModelLabel');
+        if (modelButton && modelLabel) {
+            modelLabel.textContent = modelId || AEI18n.t('选择模型');
+            var title = providerLabel ? providerLabel + ' · ' + modelLabel.textContent : modelLabel.textContent;
+            if (hasVision) title += ' · ' + AEI18n.t('支持视觉');
+            if (detail && detail.laneLabel) title = AEI18n.t('当前模型 · ') + detail.laneLabel + '\n' + title;
+            modelButton.title = title + AEI18n.t('（点击更换）');
+            modelButton.setAttribute('aria-label', title);
         }
     }
 
     function _refreshTopbar() {
-        _readDefaults().then(_renderTopbar);
+        var revision = ++modelRevision;
+        _readDefaults().then(function (detail) {
+            if (revision === modelRevision) _renderTopbar(detail);
+        });
+    }
+
+    function _closeModelMenu() {
+        var btn = document.getElementById('aeAgentModelBtn');
+        if (btn && btn.getAttribute('aria-expanded') === 'true') {
+            global.AEAgentApp.settings.closeTeamLaneModelPicker();
+        }
+    }
+
+    function _openModelMenu(event) {
+        var anchor = event.currentTarget;
+        var selection = displayedModel;
+        var settings = global.AEAgentApp && global.AEAgentApp.settings;
+        if (!selection || !settings || anchor.disabled) return;
+        var opened = settings.openTeamLaneModelPicker(selection.laneId, {
+            anchor: anchor, providerId: selection.providerId, modelId: selection.modelId,
+            onPick: async function (providerId, modelId) {
+                if (!mounted || _isTeamModeOn() !== !!selection.laneId) return;
+                var ctrl = _currentGoalController();
+                if (ctrl && typeof ctrl.isBusy === 'function' && ctrl.isBusy()) {
+                    if (global.AEToast) global.AEToast.show(AEI18n.t('请等待当前任务完成'), 'warn');
+                    return;
+                }
+                if (pendingModelSwitch) return;
+                if (selection.laneId) {
+                    var current = _currentLaneModelSelection();
+                    if (!current || current.laneId !== selection.laneId || current.providerId !== selection.providerId
+                        || current.modelId !== selection.modelId) return;
+                }
+                anchor.disabled = true;
+                try {
+                    pendingModelSwitch = _saveComposerModel(settings, selection, providerId, modelId);
+                    await pendingModelSwitch;
+                } finally {
+                    pendingModelSwitch = null;
+                    anchor.disabled = false;
+                }
+            }
+        });
+        if (!opened) _navigateToModelManager();
+    }
+
+    async function _saveComposerModel(settings, selection, providerId, modelId) {
+        try {
+            var result = selection.laneId
+                ? await settings.persistLaneModel(selection.laneId, providerId, modelId)
+                : await global.AE_LLM.switchActiveProviderModel(global.AEAppContainer.getContext(), providerId, modelId, selection);
+            if (!result || !result.ok) throw new Error((result && result.error) || AEI18n.t('模型选择保存失败'));
+            if (result.visionProxyCleared && global.AEToast) {
+                global.AEToast.show(AEI18n.t('当前模型已更新') + AEI18n.t('（该模型原为视觉代理，已自动取消）'), 'warn');
+            }
+            return true;
+        } catch (err) {
+            if (global.AEToast) global.AEToast.show((err && err.message) || AEI18n.t('模型选择保存失败'), 'error');
+            return false;
+        }
     }
 
     function _navigateToModelManager() {
@@ -155,18 +163,6 @@
         if (global.AEAppContainer && typeof global.AEAppContainer.activate === 'function') {
             global.AEAppContainer.activate('model-manager');
         }
-    }
-
-    // 把 label 和 model 节点包成可点击元素，点击跳转模型管理
-    // provider/divider/vision 等其他区域不响应点击
-    function _makeClickable(el) {
-        if (!el) return;
-        el.style.cursor = 'pointer';
-        el.addEventListener('click', function (e) {
-            e.stopPropagation();
-            if (typeof aeBeep === 'function') aeBeep('open');
-            _navigateToModelManager();
-        });
     }
 
     // ── 团队模式 ────────────────────────────────────────────────
@@ -181,14 +177,11 @@
         try { return !!ui.isTeamModeOn(); } catch (_) { return false; }
     }
 
-    // 团队模式下的顶栏 token 行（`:143-147` 搬进顶栏的那个单节点）：显示**当前 lane** 的用量。
-    // 内容从该 lane 自己的用量节点原样搬过来——**不在这里再写一份格式化**（up/down/缓存的
-    // 排版唯一落点是 engine/view.js 的 _renderTokenStatsDom；两处排版必然不同步）。
-    // 单 Agent 路径一个字节都不动（那行由当前 runtimeMode 的 view 自己写）。
+    // 用量行始终挂在共享输入框下方，团队模式镜像当前 lane 的渲染结果。
     function _syncTokenRowToLane() {
         if (!topbarEl) return;
         var row = document.getElementById('aeAgentTokenStats');
-        if (!row || !topbarEl.contains(row)) return;
+        if (!row) return;
         var ui = _teamUI();
         var laneId = (ui && typeof ui.currentLaneId === 'function') ? (ui.currentLaneId() || '') : '';
         var laneRow = laneId ? document.getElementById('aeAgentTokenStats_' + laneId) : null;
@@ -330,11 +323,8 @@
         }
     }
 
-    // 会话级 goal 的顶栏目标条：节点由 app/goalBar.js 建，本文件只负责
-    // 挂载位置（顶栏左簇、#aeAgentTokenStats 之前——token-stats 的 margin-left:auto 右推布局
-    // 不能动）与生命周期（unmount 里 destroy，节点显式摘除）。goalBar 缺席（未登记 manifest /
-    // 加载失败）时静默跳过：单 Agent 路径不依赖它，缺了也不该让顶栏装配失败。
-    function _ensureGoalBar(beforeEl) {
+    // 会话目标位于会话选择器左侧。
+    function _ensureGoalBar() {
         if (!topbarEl) return;
         if (goalBar) {
             goalBar.update();
@@ -342,14 +332,10 @@
         }
         var factory = global.AEAgentGoalBar;
         if (!factory || typeof factory.createGoalBar !== 'function') return;
-        var anchor = beforeEl || null;
-        if (!anchor) {
-            var ts = document.getElementById('aeAgentTokenStats');
-            if (ts && ts !== topbarEl && topbarEl.contains(ts)) anchor = ts;
-        }
+        var anchor = sessionSwitcher && sessionSwitcher.getContainer();
         try {
             goalBar = factory.createGoalBar({ getController: _currentGoalController });
-            goalBar.mount(topbarEl, anchor);
+            goalBar.mount(topbarEl, anchor || null);
         } catch (e) {
             console.warn('[Agent] goal 顶栏条装配失败: ' + ((e && e.message) || e));
             goalBar = null;
@@ -378,29 +364,14 @@
         var panel = document.getElementById('agentPanel');
         if (!panel) return;
         if (topbarEl && panel.contains(topbarEl)) return;
+        var toolbar = panel.querySelector('.llm-chat-topbar');
+        if (!toolbar) return;
         topbarEl = document.createElement('div');
         topbarEl.id = 'agentCurrentModelBar';
-        topbarEl.className = 'agent-current-model-bar';
-        // 整体不再绑定 click，仅 label/provider/model 节点可点击
-        panel.insertBefore(topbarEl, panel.firstChild);
+        topbarEl.className = 'ae-agent-session-tools';
+        toolbar.appendChild(topbarEl);
+        _ensureGoalBar();
 
-        // 先创建 infoWrapper 占位（_renderTopbar 会填充其内部）
-        var infoWrapper = document.createElement('span');
-        infoWrapper.className = 'agent-topbar-info';
-        topbarEl.appendChild(infoWrapper);
-
-        // 把 token-stats 占位节点移动到 topbar 末尾（display 由 CSS 接管）
-        // topbar 结构固定为 [infoWrapper, tokenStats]
-        var tokenStats = document.getElementById('aeAgentTokenStats');
-        if (tokenStats) {
-            tokenStats.style.display = '';
-            topbarEl.appendChild(tokenStats);
-        }
-
-        // 会话级 goal 目标条：顶栏左簇，插在 token-stats 之前
-        _ensureGoalBar(tokenStats || null);
-
-        // 初始化 sessionSwitcher（顶栏会话切换器），紧跟 token-stats 之后
         if (!sessionSwitcher && global.AEEngine && typeof global.AEEngine.createSessionSwitcher === 'function') {
             sessionSwitcher = global.AEEngine.createSessionSwitcher({
                 // 团队模式下经编排面（binder 的下发口）整队切换；单 Agent 路径与改动前同款
@@ -424,9 +395,11 @@
 
     function _bindEvents() {
         if (topbarHandler) return;
+        var btn = document.getElementById('aeAgentModelBtn');
+        if (btn) btn.addEventListener('click', _openModelMenu);
         topbarHandler = function () {
+            _closeModelMenu();
             _refreshTopbar();
-            // 顶栏模型信息变了：团队模式下当前 lane 的用量行也顺手对齐一次（廉价、幂等）
             _syncTokenRowToLane();
         };
         if (typeof window !== 'undefined' && typeof window.addEventListener === 'function') {
@@ -439,6 +412,11 @@
 
     function _unbindEvents() {
         if (!topbarHandler) return;
+        modelRevision++;
+        displayedModel = null;
+        _closeModelMenu();
+        var btn = document.getElementById('aeAgentModelBtn');
+        if (btn) btn.removeEventListener('click', _openModelMenu);
         if (typeof window !== 'undefined' && typeof window.removeEventListener === 'function') {
             window.removeEventListener('ae:default-llm-changed', topbarHandler);
             window.removeEventListener('ae:lane-model-changed', topbarHandler);
@@ -452,6 +430,7 @@
         get description() { return AEI18n.t('LLM 对话驱动 AE 操作，支持脚本 / Agent / Shader / 外接 / 团队五种模式'); },
         settingsTitle: 'Agent 模块设置',
         panelId: 'agentPanel',
+        getPendingModelSwitch() { return pendingModelSwitch; },
 
         mount(containerContext) {
             if (mounted) return;
@@ -483,16 +462,6 @@
             }
             goalBar = null;
             if (topbarEl && topbarEl.parentNode) {
-                // 拆卸前把 token-stats 还原回 #agentPanel 原位：它是 index.html 的静态
-                // 共享元素，若随 topbarEl 一起移除会从文档丢失（getElementById 找不到
-                // 脱离文档的节点）——重进模块后 token 显示永久消失，会话切换器也因
-                // 缺少带 margin-left:auto 的 token-stats 而贴到模型信息旁。
-                var ts = document.getElementById('aeAgentTokenStats');
-                var panel = document.getElementById('agentPanel');
-                if (ts && panel && topbarEl.contains(ts)) {
-                    ts.style.display = 'none';
-                    panel.insertBefore(ts, panel.firstChild);
-                }
                 topbarEl.parentNode.removeChild(topbarEl);
             }
             topbarEl = null;
@@ -516,7 +485,7 @@
 
         refresh() {
             if (global.AEAgent && typeof global.AEAgent.refreshList === 'function') {
-                global.AEAgent.refreshList();
+                global.AEAgent.refreshList({ silent: false });
             }
         }
     };

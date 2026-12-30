@@ -155,76 +155,8 @@
             return msg;
         }
 
-        // 收集所有给定会话 store 中仍被引用的 chat_img_ 文件名（不含 dataURL）。
-        // 用于清空会话时的安全删除：仅当某图片不再被任何会话引用时才删除，避免共用图断链。
-        // 保留集必须补扫归档（<id>.archive.json）——被压缩/裁剪的旧消息副本
-        // 仍被 read_early_history 以图片路径喂给 LLM，只扫主消息文件会让归档引用成死链。
-        // 归档读取走 sessionStore 既有 loadArchive 入口（上限 500 条/会话）。
-        // fail-closed——任一会话/归档读取失败（load/loadArchive 抛错或返回
-        // __readFailed 哨兵）即整轮返回 null（引用集不完整），调用方在 null 时放弃删除；
-        // 任一失败被折叠成「该会话零引用」会让清空/预算清理把仍被引用的用户附件删掉。
-        // 索引读失败保护态（store.isIndexReadFailed()）同样整轮 fail-closed
-        // ——哨兵态 listSessions() 为空，枚举不到会话等于把旧会话引用全判成孤儿。
-        function collectAllChatImgRefs(stores) {
-            var allStores = Array.isArray(stores) ? stores : [stores];
-            return Promise.all(allStores.map(function (s) {
-                return (s && typeof s.whenReady === 'function') ? s.whenReady().catch(function () {}) : Promise.resolve();
-            })).then(function () {
-                var refs = {};
-                var readFailed = false;
-                // 单条消息 → 引用文件名。附件路径数组字段按持久化口径取全：user 消息
-                // images；system-result 卡 visibleImages/detailImages（context.js 落库形态）。
-                // dataURL 内嵌图不落盘缓存，不参与引用。
-                function addMsgRefs(m) {
-                    if (!m) return;
-                    var fields = [m.images, m.visibleImages, m.detailImages];
-                    for (var f = 0; f < fields.length; f++) {
-                        var arr = fields[f];
-                        if (!Array.isArray(arr)) continue;
-                        for (var j = 0; j < arr.length; j++) {
-                            var p = arr[j];
-                            if (typeof p === 'string' && p.indexOf('data:') !== 0 && p.indexOf('chat_img_') >= 0) {
-                                refs[p.replace(/\\/g, '/').split('/').pop()] = true;
-                            }
-                        }
-                    }
-                }
-                var tasks = [];
-                allStores.forEach(function (store) {
-                    if (!store || typeof store.listSessions !== 'function' || typeof store.load !== 'function') return;
-                    // 索引读失败保护态下 listSessions() 返回空表，枚举不到任何
-                    // 会话（零 task）→ 引用集空 → 清空/预算清理会删掉仍被旧会话引用的图。
-                    // 先查 store 暴露的索引哨兵标志，为真即整轮 fail-closed（返回 null）。
-                    if (typeof store.isIndexReadFailed === 'function' && store.isIndexReadFailed()) {
-                        readFailed = true;
-                        return;
-                    }
-                    var sessions = [];
-                    try { sessions = store.listSessions() || []; } catch (_) { return; }
-                    sessions.forEach(function (s) {
-                        if (!s || !s.id) return;
-                        tasks.push(
-                            store.load(s.id).then(function (msgs) {
-                                if (msgs && msgs.__readFailed) { readFailed = true; return; }
-                                if (!Array.isArray(msgs)) return;
-                                for (var i = 0; i < msgs.length; i++) addMsgRefs(msgs[i]);
-                            }).catch(function () { readFailed = true; })
-                        );
-                        // 归档同扫：清空会话是单次操作（非 30 分钟周期任务），
-                        // 每会话多一次归档文件读（无档时读空即返 null），量级不变。
-                        if (typeof store.loadArchive === 'function') {
-                            tasks.push(
-                                store.loadArchive(s.id).then(function (archived) {
-                                    if (archived && archived.__readFailed) { readFailed = true; return; }
-                                    if (!Array.isArray(archived)) return;
-                                    for (var i = 0; i < archived.length; i++) addMsgRefs(archived[i]);
-                                }).catch(function () { readFailed = true; })
-                            );
-                        }
-                    });
-                });
-                return Promise.all(tasks).then(function () { return readFailed ? null : refs; });
-            });
+        function collectAllChatImgRefs(stores, dataDir, getStores) {
+            return global.AEEngine.collectChatImgRefs(stores, dataDir, getStores);
         }
 
         function isAbortError(error) {
@@ -308,18 +240,10 @@
             opts.view.renderMessages(opts.state.messages, opts.state.mode, onDone);
             opts.view.setBusy(opts.state.busy, opts.state.busyText);
             opts.view.setMode(opts.state.mode);
-            // 全局控件（清空对话 / 模式开关）随**当前 lane** 置灰：非当前 lane 的忙碌不该锁住用户
-            // 正在看的界面；团队模式下会话切换器的锁判据由全局宿主 index.js 按「任一 lane busy」算
-            //（这里拿不到别的 lane 的状态）。
+            // 模式开关只跟随当前通道的忙碌状态。
             var _isTeam = (typeof opts.isTeamMode === 'function') ? opts.isTeamMode() : false;
             var _isCurrent = (typeof opts.isCurrentLane === 'function') ? opts.isCurrentLane() : true;
             if (!_isTeam || _isCurrent) {
-                // 忙碌时禁用模式切换相关按钮
-                var lockBtns = ['clearConversationBtn'];
-                for (var i = 0; i < lockBtns.length; i++) {
-                    var el = document.getElementById(lockBtns[i]);
-                    if (el) el.disabled = opts.state.busy;
-                }
                 var modeSwitchEl = document.getElementById('runtimeModeSwitch');
                 if (modeSwitchEl) {
                     // 点状 slot 整体禁用（无子按钮），通过 pointer-events 控制

@@ -4,13 +4,23 @@
 
 > Eine modulare Erweiterungsplattform (CEP), die KI in After Effects integriert.
 >
-> Version: v1.0.7
+> Version: v1.1.0
 
 AS_ExtP ist eine KI-Erweiterungsplattform für After Effects — ein CEP-Panel plus zwei native AE-Plug-ins (der GLSL-Effekt-Host und die AE-Hotbox). Das Panel besteht aus mehreren Modulen: **Agent** (dialogbasierte Bedienung über große Sprachmodelle), **ComfyUI** (KI-Bild- und -Videogenerierung), **Asset-Bibliothek** (Verwaltung von Projekt-Assets und Vorgaben) sowie **MCP / Skill / Gedächtnis / Modellverwaltung** (Erweiterung und Konfiguration der Fähigkeiten).
 
 Das **Agent-Modul** ist der Kern: Beschreiben Sie den Bedarf in einem Satz auf Chinesisch, und die KI ruft die eingebauten AE-Automatisierungstools selbstständig auf und führt die Operation aus – Komposition anlegen, Ebene hinzufügen, Keyframes setzen, Effekte anwenden, Ausgabe rendern – ganz ohne handgeschriebenen Code; ebenso kann die KI ExtendScript direkt erzeugen, prüfen und ausführen, ja sogar GLSL- / lineare JS-Pixeleffekte erzeugen, die in AE in Echtzeit laufen.
 
 Darüber hinaus stellt der **Extern-Modus** des Agent-Moduls den gesamten Funktionsumfang für AE-Operationen als standardmäßigen **MCP-Server** bereit, den externe Agent-Software aufrufen kann – in Claude Code / Cursor einfach sagen „lege mir in AE eine Komposition an“, ohne zum Erweiterungsbedienfeld zu wechseln. Die Einrichtung steht im Abschnitt [Extern-Modus anbinden](#extern-modus-anbinden).
+
+## Neu in 1.1.0
+
+[Download für Windows x64](https://github.com/ccairs/AS_ExtP/releases/download/v1.1.0/AS_ExtP-1.1.0-win64.zip) · [Versionshinweise und Prüfsumme](https://github.com/ccairs/AS_ExtP/releases/tag/v1.1.0)
+
+- Wähle unter **Globale Einstellungen → Oberfläche und Ton → Übergangsstil** entweder **Karte vergrößern** oder **Bereiche einschieben**. Zum Deaktivieren der Animationen stelle **Modulübergänge** auf **Aus**.
+- Öffne im Einzelagentenmodus rechts **Ausführungsverlauf**. Dort siehst du pro Dialogrunde die Werkzeugaufrufe und welche Projektaktionen noch unbestätigt sind. In der schwebenden Eingabeleiste kannst du zwischen Modellen verschiedener Anbieter wechseln.
+- Aktiviere in der **Asset-Bibliothek** die Option **Nur fehlende Assets anzeigen**. Markiere mehrere Einträge, wähle im Kontextmenü **Fehlende Assets neu verknüpfen…** und gib den Ordner mit den Dateien an. Prüfe nach dem Projektexport im Bericht, welche Dateien noch über ihre ursprünglichen Pfade eingebunden sind.
+- Mit `queryDetails` kannst du mehrere Abfragetypen kombinieren. Ergänze `read_image` um `"grid": true, "gridSize": 100`, um dem Bild für das Bildanalysemodell ein Pixelraster hinzuzufügen. Das Original bleibt unverändert.
+- GLSL-Shader können Ebenenmasken lesen. Mit `@maskSource` lässt sich die gesamte Ebene zeichnen, wenn AE die ganze Ebene in voller Auflösung anfordert und die Eingabe nicht leer ist.
 
 ---
 
@@ -191,7 +201,7 @@ Standardmäßig werden 42 Tools nach außen freigegeben (die feste Tool-Liste um
 | Symptom / Fehlercode | Ursache und Abhilfe |
 | --- | --- |
 | `PANEL_OFFLINE` | Die Bridge läuft, aber die Bedienfeldverbindung ist getrennt – das AS_ExtP-Bedienfeld öffnen |
-| `BRIDGE_OFFLINE` | Die Bridge läuft nicht (AE nicht gestartet / Bedienfeld nie geöffnet) – zuerst das Bedienfeld öffnen, damit der Host die Bridge startet, oder manuell `node client/shared/ae-bridge.js` |
+| `BRIDGE_OFFLINE` | Die Bridge läuft nicht (AE nicht gestartet / Bedienfeld nie geöffnet) – zuerst das Bedienfeld öffnen, damit der Host die Bridge startet |
 | `EXTERNAL_MODE_OFF` | Der Hauptschalter „Externe Zugriffsrechte“ ist aus (die Stufe Extern bedeutet keine Freigabe; auf der Statuskarte von Hand einschalten); blockiert nur Tool-Ausführungen, die Tool-Liste bleibt abrufbar |
 | `CONFIRM_REQUIRED` | Die Operation verlangt eine Bestätigung, der aktuelle Client unterstützt aber keine – Client wechseln oder Stufe „Auto“ wählen |
 | `CONFIRM_TIMEOUT` | Keine Antwort auf den Bestätigungsdialog innerhalb von 60 Sekunden; diesmal wurde nichts ausgeführt |
@@ -200,7 +210,7 @@ Standardmäßig werden 42 Tools nach außen freigegeben (die feste Tool-Liste um
 | `QUEUE_FULL` | Warteschlangenlimit 32 – später erneut versuchen |
 | `RELAY_TIMEOUT` / `EXT_TIMEOUT` | Das Bedienfeld hat nicht rechtzeitig geantwortet – relatives Gate 90 Sekunden (auf der stdio-Seite 100 Sekunden); der `ext_progress`-Heartbeat des Bedienfelds verlängert es fortlaufend. Der Aufruf läuft möglicherweise noch: zuerst das Aufrufprotokoll prüfen, dann über einen erneuten Versuch entscheiden |
 | `EXT_TASK_PENDING` | Das Bedienfeld führt seit mehr als 30 Minuten aus (feste Obergrenze, der Heartbeat verlängert sie nicht) – der Fehlertext enthält `taskId`, der zugrunde liegende Aufruf läuft weiter; das Ergebnis mit `ext_task_get` über `taskId` abfragen (nach einem Neuladen des Bedienfelds ist die Aufgabentabelle leer) |
-| Der HTTP-Endpunkt liefert 503 | Die Bridge hat diesen Endpunkt nicht eingebunden – prüfen, dass die Bridge vom Bedienfeld (oder per `node client/shared/ae-bridge.js`) gestartet wurde |
+| Der HTTP-Endpunkt liefert 503 | Die Bridge hat diesen Endpunkt nicht eingebunden – prüfen, dass die Bridge vom Bedienfeld gestartet wurde |
 | Keine Verbindung zu 9877 | Der Port war belegt, die Bridge ist ausgewichen – `http://127.0.0.1:9877-9886/health` einzeln abfragen |
 
 ---

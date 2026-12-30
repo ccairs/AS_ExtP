@@ -1,32 +1,7 @@
 /**
- * AE LLM Bridge 客户端 — CEP 面板侧
- *
- * 通过 Bridge HTTP 调用本地 Bridge Server (http://127.0.0.1:9877/fs/*)。
- * 同步方法走同步 XHR；异步方法（*Async、existsBatch、writeBlob、readBlob 等）
- * 走异步 XHR / fetch，不阻塞主线程。
- *
- * 同步 XHR 不能设 timeout——桥「TCP 可连但不响应」时，同步调用会把面板主
- * 线程永久冻结（心跳定时器/断线浮层全部失去执行机会，只能杀进程）。同步 API 的唯一
- * 消费方（AEFS 同步族）必须先经 isSyncSafe() 门禁：桥须在最近 SYNC_SAFE_MAX_STALE_MS
- * 内被一次异步探活确认有响应，否则一律走 cep.fs 本地通道。异步族不受门禁影响。
- *
- * 返回值与 AEFS 约定一致：
- *   - readFile → string|null
- *   - writeFile / mkdir / deleteFile / renameFile → boolean
- *   - exists → boolean
- *   - isFile → boolean (只读，对齐 exists 安全级别)
- *   - removeDirRecursive → boolean (⚠️ 危险：递归删整棵目录树，不可恢复)
- *   - listFiles / listDirs → string[]
- *   - *Async 系列 → Promise（与对应同步方法同语义；readFileAsync/writeFileAsync
- *     的 4xx 返回结构化拒绝对象 { __bridgeRejected: true, status, error }，见函数注释）
- *   - isAvailable → boolean
- *
- * AEFS 使用 Bridge 作为第一层（最快），不可用时自动回退 cep.fs / ExtendScript。
- *
- * 鉴权：bridge 对 /fs/*、/api/* 与 WS 通道校验
- * Bearer token。token 由 AE 宿主生成、经 evalScript 从 AE 进程内存下发（本机其他
- * 进程不可达）；本模块负责缓存 + 全局 fetch 自动附加 + 401 刷新重试。bridge 手动
- * 开发启动（无 token 交接）时不鉴权，本模块行为不变。
+ * CEP 面板通过本地 Bridge 读写文件。异步接口使用 fetch 或异步 XHR。
+ * 同步 XHR 不能设置超时，AEFS 仅在 isSyncSafe() 确认最近探活成功时使用同步接口。
+ * readFileAsync 和 writeFileAsync 以结构化结果返回服务端明确拒绝的请求。
  */
 
 (function (global) {
@@ -321,7 +296,7 @@
     }
 
     // 端口鉴权探测结果三态（_probePortAuthAsync / scanPortAsync / waitForReady 共用）
-    var PROBE_OK = 'ok';       // HTTP 200 + ok:true —— 端口可用（token 有效 / 无鉴权模式）
+    var PROBE_OK = 'ok';       // HTTP 200 + ok:true —— 端口可用（token 有效）
     var PROBE_AUTH = 'auth';   // HTTP 401/403 —— 进程是 bridge 但 token 失配：跳过，不缓存
     var PROBE_FAIL = 'fail';   // 网络异常/超时/其它状态码 —— 按端口不可用处理
 
@@ -331,7 +306,7 @@
     // AEFS/WS 全族 401，重连每次又回到同一端口，永不恢复。改为在候选端口上做一次
     // 需要 token 的轻量请求 GET /api/auth-probe（服务端既有端点，无副作用回声），
     // 判定：
-    //   'ok'   200 且响应体 ok:true（token 有效；手动开发启动无鉴权模式同样 200）
+    //   'ok'   200 且响应体 ok:true（token 有效）
     //   'auth' 401/403 —— token 失配：跳过该端口不缓存，并触发 token 刷新（当前轮/下轮自愈）
     //   'fail' 网络异常/超时/其它状态码：与旧 /health 失败同义（端口不可用）
     // 全局 fetch 拦截器自动附加 Bearer（_bridgeToken 非空时）。
@@ -459,7 +434,7 @@
     // token 由 AE 宿主生成（host.jsx startBridge → 一次性临时文件交接给 bridge），
     // 面板经 evalScript('getBridgeToken()') 从 AE 进程内存获取——本机其他进程无该
     // 通道。bridge 侧对 /fs/*、/api/* 与 WS 通道校验；token 为 null（AE 不可达 /
-    // 测试沙盒）时请求照发，bridge 无鉴权模式（手动开发启动）下行为不变。
+    // 测试沙盒）时由服务端拒绝敏感操作。
     var _bridgeToken = null;
     var _tokenFetching = null;
 
@@ -510,17 +485,9 @@
     }
 
     /**
-     * 鉴权健康探测：
-     * GET /api/auth-probe——/api/* 前缀在 bridge 侧受 token 门槛保护，200/401
-     * 区分「token 有效」与「进程活但 token 失配」。fetch 全局拦截器自动附加
-     * Bearer（_bridgeToken 非空时；token 为 null 裸发——bridge 无鉴权模式 200、
-     * 鉴权模式 401，两种结局判定都正确）。
-     * 401/403 时不能继续复用同一端口——服务端 token 不会因面板刷新而改变，
-     * 若该端口是「上一会话残留 / 另一 AE 会话」的 bridge（心跳 /health 仍 200），
-     * 复用会永续全族 401。此处刷新 token 后清掉端口缓存并重扫，换到鉴权可用的
-     * 实际端口；全部端口都不可用才 resolve false（调用方走既有断线 overlay 链）。
-     * @returns {Promise<boolean>} true = 鉴权可用（或刷新后重扫到可用端口 / 桥无鉴权模式）
-     */
+         * 验证当前端口的访问凭据。鉴权失败时刷新凭据并重新探测可用端口。
+         * @returns {Promise<boolean>} 是否有可用且鉴权成功的端口。
+         */
     // 探测本身必须带超时——fetch 挂起（连接既不成功也不拒绝）时
     // 永不 settle，心跳/就绪判定链被无超时探测卡住（重试链也进不去）。AbortController
     // + 兜底 settle：即使宿主实现不响应 abort 也能在超时后 resolve false。
@@ -714,7 +681,7 @@
      * @param {object} params - 请求参数
      * @returns {Promise<object|null>}
      */
-    function _callAsync(method, params) {
+    function _callAsync(method, params, signal) {
         // 每次调用生成递增序号——4xx 拒绝记录同时写单变量镜像（兼容既有
         // 无参 getLastAsyncRejection 读取方）与 per-seq 槽位（随调用隔离，并发同
         // method 调用不再交叉污染）；promise 上挂 __callSeq 供消费方定位本次记录
@@ -736,6 +703,14 @@
                 try {
                     var xhr = new XMLHttpRequest();
                     xhr.open('POST', getBridgeUrl() + '/fs/' + method, true); // true = 异步
+                    var verifyCopy = method === 'realpath' && params && params.verifyCopy;
+                    if (verifyCopy || (method === 'realpath' && params && params.migration) || method === 'swap-data-dir' ||
+                        (method === 'delete' && params.moveSource) ||
+                        ((method === 'copy-dir' || method === 'copy-file') && params.strict)) {
+                        xhr.timeout = (verifyCopy || params.strict || (params.inventory && params.inventory.verify)) ? 1800000
+                            : (params.inventory || method === 'swap-data-dir') ? 120000 : 15000;
+                        xhr.ontimeout = function () { resolve(null); };
+                    }
                     xhr.setRequestHeader('Content-Type', 'application/json');
                     if (_bridgeToken) xhr.setRequestHeader('Authorization', 'Bearer ' + _bridgeToken);
                     xhr.onreadystatechange = function () {
@@ -780,6 +755,12 @@
                         resolve(null);
                     };
                     xhr.onerror = function () { resolve(null); };
+                    if (signal) {
+                        if (signal.aborted) { resolve(null); return; }
+                        var abort = function () { resolve(null); xhr.abort(); };
+                        signal.addEventListener('abort', abort, { once: true });
+                        xhr.onloadend = function () { signal.removeEventListener('abort', abort); };
+                    }
                     xhr.send(JSON.stringify(params || {}));
                 } catch (e) {
                     resolve(null);
@@ -925,15 +906,47 @@
         return (r && r.ok && typeof r.data === 'string') ? r.data : null;
     }
 
+    // 原文比对与版本复核分开执行，写请求只携带新内容和版本，避免重复发送整份文档。
+    function _checkedWrite(path, content, opts, asyncMode) {
+        var expected = opts.expectedContent;
+        function checkedParams(r) {
+            if (!r || !r.ok || typeof expected !== 'string' || r.data !== expected ||
+                typeof r.fileVersion !== 'string' || !r.fileVersion ||
+                    (opts.expectedVersion !== undefined && opts.expectedVersion !== r.fileVersion)) return null;
+            return { path: path, checkedContent: content, expectedVersion: r.fileVersion, fileVersion: !!opts.onPublished };
+        }
+        function confirmed(r) {
+            if (!r || !r.ok || r.checked !== true) return false;
+            if (opts.onPublished && typeof r.fileVersion === 'string') opts.onPublished(r.fileVersion);
+            return true;
+        }
+        var read = { path: path, fileVersion: true };
+        if (asyncMode) {
+            return _callAsync('read', read).then(function (r) {
+                var params = checkedParams(r);
+                return params ? _callAsync('write', params).then(confirmed) : false;
+            }).catch(function () { return false; });
+        }
+        var params = checkedParams(_call('read', read));
+        return params ? confirmed(_call('write', params)) : false;
+    }
+
     /**
      * 写文件（自动建父目录）
      * @param {string} path
      * @param {string} content
      * @returns {boolean}
      */
-    function writeFile(path, content) {
-        var r = _call('write', { path: path, content: content });
-        return !!(r && r.ok);
+    function writeFile(path, content, opts) {
+        if (opts && Object.prototype.hasOwnProperty.call(opts, 'expectedContent')) {
+            return _checkedWrite(path, content, opts, false);
+        }
+        var exclusive = !!(opts && (opts.exclusive || opts.probe));
+        var r = _call('write', exclusive
+            ? { path: path, exclusiveContent: content, probe: !!opts.probe, peer: opts.peer, fileVersion: !!opts.onPublished }
+            : { path: path, content: content, atomic: opts && opts.atomic === true });
+        if (exclusive && r && r.ok && r.exclusive && opts.onPublished && typeof r.fileVersion === 'string') opts.onPublished(r.fileVersion);
+        return !!(r && r.ok && (!exclusive || (r.exclusive && (!opts.peer || r.peerMatch === true))));
     }
 
     /**
@@ -948,12 +961,18 @@
      * @param {string} content
      * @returns {Promise<boolean|object>}
      */
-    function writeFileAsync(path, content) {
+    function writeFileAsync(path, content, opts) {
+        if (opts && Object.prototype.hasOwnProperty.call(opts, 'expectedContent')) {
+            return _checkedWrite(path, content, opts, true);
+        }
         if (typeof fetch !== 'function') return Promise.resolve(false);
+        var exclusive = !!(opts && (opts.exclusive || opts.probe));
         return fetch(getBridgeUrl() + '/fs/write', {
             method: 'POST',
             headers: { 'Content-Type': 'application/json' },
-            body: JSON.stringify({ path: path, content: content })
+            body: JSON.stringify(exclusive
+                ? { path: path, exclusiveContent: content, probe: !!opts.probe, peer: opts.peer, fileVersion: !!opts.onPublished }
+                : { path: path, content: content, atomic: opts && opts.atomic === true })
         }).then(function (r) {
             // 取代「401 按通道失败允许回退」：401 =
             // token 轮换窗口。fetch 拦截器已刷新 token 并重试一次仍 401（或刷新失败）——
@@ -982,7 +1001,8 @@
             }
             if (!r.ok) return false;
             return r.json().then(function (j) {
-                return !!(j && j.ok);
+                if (exclusive && j && j.ok && j.exclusive && opts.onPublished && typeof j.fileVersion === 'string') opts.onPublished(j.fileVersion);
+                return !!(j && j.ok && (!exclusive || (j.exclusive && (!opts.peer || j.peerMatch === true))));
             });
         }).catch(function () {
             return false;  // bridge 不可用/网络异常：调用方回退
@@ -1283,13 +1303,13 @@
      * @param {string} path
      * @returns {Promise<string[]|null>}
      */
-    function listFilesAsync(path) {
+    function listFilesAsync(path, opts) {
         // 改走 _callAsync（与 mkdirAsync/deleteFileAsync 等同通道）——原 fetch
         // 直连版把 4xx 真拒绝（symlink 逃逸 403 等）与通道失败同语义折叠成 []，
         // 调用方无从感知被拒；_callAsync 按 seq 记录 4xx 拒绝，AEFS 经
         // consumeAsyncRejection 二分「真拒绝」与「通道失败」。__callSeq 透传到外层
         // promise（.then 会生成新 promise 丢失挂载属性），供消费方定位本次调用的记录
-        var p = _callAsync('list', { path: path });
+        var p = _callAsync('list', opts && opts.migration ? { path: path, migration: true } : { path: path });
         var out = p.then(function (r) {
             if (r && r.ok && Array.isArray(r.files) && !r.notFound) return r.files;
             return null;
@@ -1334,10 +1354,13 @@
      * 端点对不存在的目录直接回空清单，没有 'list' 那套 ExtendScript 复核链），
      * 通道失败返回 null——消费方据此「整轮跳过」而不是按 0 字节算总量。
      * @param {string} path
-     * @returns {Promise<Array<{name:string,size:number,mtimeMs:number}>|null>}
+     * @param {object} [opts] fileVersion 请求扫描时的文件版本
+     * @returns {Promise<Array<{name:string,size:number,mtimeMs:number,fileVersion?:string|null}>|null>}
      */
-    function listSizesAsync(path) {
-        var p = _callAsync('list-sizes', { path: path });
+    function listSizesAsync(path, opts) {
+        var params = { path: path };
+        if (opts && opts.fileVersion === true) params.fileVersion = true;
+        var p = _callAsync('list-sizes', params);
         var out = p.then(function (r) {
             if (r && r.ok && Array.isArray(r.files)) return r.files;
             return null;
@@ -1357,11 +1380,21 @@
     /**
      * 删文件（异步 XHR，不阻塞主线程）。语义与 deleteFile 对齐：成功返回 true，失败/Bridge 不可用返回 false。
      */
-    function deleteFileAsync(path) {
-        // __callSeq 透传（原因见 mkdirAsync 注释）
-        var p = _callAsync('delete', { path: path });
+    function deleteFileAsync(path, opts) {
+        var strict = !!(opts && opts.strict);
+        var moved = !!(strict && opts.copiedTo);
+        var exported = !!(strict && opts.exportTarget);
+        var p = _callAsync('delete', exported ? {
+            exportSource: path, strict: true, expectedVersion: opts.expectedVersion, exportTarget: opts.exportTarget
+        } : moved ? {
+            moveSource: path, strict: true, expectedVersion: opts.expectedVersion, copiedTo: opts.copiedTo
+        } : strict ? {
+            strictPath: path, strict: true, olderThan: opts.olderThan,
+            expectedSize: opts.expectedSize, expectedMtime: opts.expectedMtime, expectedVersion: opts.expectedVersion
+        } : { path: path });
         var out = p.then(function (r) {
-            return !!(r && r.ok);
+            return !!(r && r.ok && (!strict || r.strict === true) && (!moved || r.verifiedCopy === true) &&
+                (!exported || r.verifiedExport === true));
         });
         out.__callSeq = p.__callSeq;
         return out;
@@ -1374,10 +1407,11 @@
      *   ok:false + needRecycle:false  → 回收站通道不可用/失败（调用方决定是否退回永久删）
      *   ok:false                      → Bridge 不可用/超时（同上，调用方兜底）
      */
-    function deleteFileRecycleAsync(path) {
-        var p = _callAsync('delete', { path: path, recycle: true });
+    function deleteFileRecycleAsync(path, opts) {
+        var params = opts && opts.strict ? { strictPath: path, strict: true, recycle: true } : { path: path, recycle: true };
+        var p = _callAsync('delete', params);
         var out = p.then(function (r) {
-            if (r && r.ok) return { ok: true, method: r.method || 'recyclebin' };
+            if (r && r.ok && (!params.strict || r.strict === true)) return { ok: true, method: r.method || 'recyclebin' };
             return { ok: false, needRecycle: r && r.needRecycle === false, reason: (r && r.reason) || 'bridge unavailable' };
         });
         out.__callSeq = p.__callSeq;
@@ -1387,9 +1421,10 @@
     /**
      * 删空目录（非递归，目录非空会失败）
      */
-    function rmdir(path) {
-        var r = _call('rmdir', { path: path });
-        return !!(r && r.ok);
+    function rmdir(path, opts) {
+        var strict = !!(opts && opts.strict);
+        var r = _call('rmdir', strict ? { strictPath: path, strict: true } : { path: path });
+        return !!(r && r.ok && (!strict || r.strict === true));
     }
 
     /**
@@ -1400,11 +1435,11 @@
      * @param {string} path
      * @returns {Promise<boolean>}
      */
-    function rmdirAsync(path) {
-        // __callSeq 透传（原因见 mkdirAsync 注释）
-        var p = _callAsync('rmdir', { path: path });
+    function rmdirAsync(path, opts) {
+        var strict = !!(opts && opts.strict);
+        var p = _callAsync('rmdir', strict ? { strictPath: path, strict: true } : { path: path });
         var out = p.then(function (r) {
-            return !!(r && r.ok);
+            return !!(r && r.ok && (!strict || r.strict === true));
         });
         out.__callSeq = p.__callSeq;
         return out;
@@ -1439,6 +1474,7 @@
         var params = { path: path };
         if (opts && opts.forceCountConfirm) params.forceCountConfirm = true;
         if (opts && opts.permanent) params.permanent = true;
+        if (opts && opts.strict) params.strict = true;
         return _callAsync('remove-dir-recursive', params);
     }
 
@@ -1467,24 +1503,17 @@
         // __callSeq 透传（原因见 mkdirAsync 注释）
         var p = _callAsync('exists', { path: path });
         var out = p.then(function (r) {
-            return (r && r.ok) ? !!r.exists : null;
+            return (r && r.ok && typeof r.exists === 'boolean') ? r.exists : null;
         });
         out.__callSeq = p.__callSeq;
         return out;
     }
 
     /**
-     * 批量存在性探测（真异步，不阻塞主线程）。仿 readFileAsync：用 fetch POST /fs/exists-batch，
-     * 一次往返校验多个路径，避免遍历几万素材时逐条同步 XHR 冻结 UI。
-     * 成功时语义与 exists 对齐：任意路径校验失败（非法/逃逸/敏感）由服务端按不存在（false）返回。
-     * 通道级故障（网络异常/非 2xx/响应体无效）必须 reject：resolve([]) 会被
-     * AEFS.existsBatch 映射成「等长全 false」，绕过调用方全部「无法校验按存在」防护
-     * （quickBarScanner 三层/store 层 catch），掉线窗口内全部素材被误标 missing——
-     * reject 让 AEFS 走逐条 exists 回退（单条 exists 自带 ExtendScript 回退链）。
-     * @param {string[]} paths
-     * @returns {Promise<boolean[]>} 成功：与输入等长，index 一一对应；通道故障：reject
-     */
-    function existsBatch(paths) {
+         * 一次请求批量查询路径。preserveUnknown 模式用 null 表示无效项和缺项。
+         * 通道失败时拒绝 Promise，交由 AEFS 逐条复核。
+         */
+    function existsBatch(paths, opts) {
         if (typeof fetch !== 'function' || !Array.isArray(paths) || !paths.length) {
             return Promise.reject(new Error('existsBatch 前置检查失败（fetch 不可用/入参非非空数组）'));
         }
@@ -1496,7 +1525,13 @@
             if (!r.ok) throw new Error('exists-batch HTTP ' + r.status);
             return r.json().then(function (j) {
                 if (!j || !j.ok || !Array.isArray(j.exists)) throw new Error('exists-batch 响应无效');
-                // 服务端 exists 已与输入等长；防御性补齐到输入长度（缺省按不存在）
+                if (opts && opts.preserveUnknown) {
+                    var invalid = new Set(j.invalid || []);
+                    return paths.map(function (_, i) {
+                        return !invalid.has(i) && typeof j.exists[i] === 'boolean' ? j.exists[i] : null;
+                    });
+                }
+                // 布尔调用方按不存在处理缺项。
                 while (j.exists.length < paths.length) j.exists.push(false);
                 return j.exists;
             });
@@ -1558,16 +1593,39 @@
     }
 
     /**
-    * 只读真实路径探测（消解 junction/symlink/短名/映射盘）。
-     * 用于迁移前判断两个数据根是不是同一物理目录或物理上互相嵌套。
-     * 失败语义：通道失败 / 4xx 真拒绝 / 旧版 bridge 无此端点 → null（调用方 fail-open）。
+     * 解析真实路径。迁移时检查祖先标识和目录清单，核对副本时要求源文件版本一致。
      * @param {string} path
-     * @returns {Promise<string|null>}
+     * @param {{fileVersion?:boolean, expectedVersion?:string, verifyCopy?:Object, migration?:boolean, inventory?:{dirs:string[],files:string[]}}} [opts]
+     * @returns {Promise<string|{realpath:string,ancestry:string[],links:string[],inventory?:string}|null>}
      */
-    function realpathAsync(path) {
-        var p = _callAsync('realpath', { path: path });
+    function realpathAsync(path, opts) {
+        var migration = !!(opts && opts.migration);
+        var params = migration ? { path: path, migration: true } : { path: path };
+        if (opts && opts.fileVersion) params.fileVersion = true;
+        if (opts && opts.verifyCopy !== undefined) {
+            params.verifyCopy = opts.verifyCopy;
+            params.expectedVersion = opts.expectedVersion;
+        }
+        var inventory = migration && Object.prototype.hasOwnProperty.call(opts, 'inventory');
+        if (inventory) params.inventory = opts.inventory;
+        var p = _callAsync('realpath', params, opts && opts.signal);
         var out = p.then(function (r) {
-            return (r && r.ok && typeof r.realpath === 'string' && r.realpath) ? r.realpath : null;
+            if (!r || !r.ok || typeof r.realpath !== 'string' || !r.realpath) return null;
+            if (params.verifyCopy !== undefined && (r.verifiedCopy !== true || r.fileVersion !== params.expectedVersion)) return null;
+            if (params.fileVersion) return typeof r.fileVersion === 'string' && r.fileVersion || null;
+            if (!migration) return r.realpath;
+            if (!Array.isArray(r.ancestry) || !r.ancestry.length || !Array.isArray(r.links)) return null;
+            var result = { realpath: r.realpath, ancestry: r.ancestry, links: r.links };
+            if (inventory) {
+                if (typeof r.inventory !== 'string' || !r.inventory.trim()) return null;
+                result.inventory = r.inventory;
+                result.tree = r.tree;
+                result.fileCount = r.fileCount;
+                result.peerFound = r.peerFound;
+                result.content = r.content;
+                if (Array.isArray(r.indexes)) result.indexes = r.indexes;
+            }
+            return result;
         });
         out.__callSeq = p.__callSeq;
         return out;
@@ -1601,11 +1659,14 @@
      * @param {string} dst
      * @returns {Promise<boolean>}
      */
-    function renameFileAsync(src, dst) {
+    function renameFileAsync(src, dst, opts) {
         // __callSeq 透传（原因见 mkdirAsync 注释）
-        var p = _callAsync('rename', { src: src, dst: dst });
+        var align = opts && opts.align;
+        var p = _callAsync('rename', align ? {
+            src: src, alignDst: dst, align: align, alignDirectory: false, strict: true
+        } : { src: src, dst: dst });
         var out = p.then(function (r) {
-            return !!(r && r.ok);
+            return !!(r && r.ok && (!align || r.aligned === true));
         });
         out.__callSeq = p.__callSeq;
         return out;
@@ -1617,9 +1678,10 @@
      * @param {string} dst
      * @returns {boolean}
      */
-    function copyFile(src, dst) {
-        var r = _call('copy-file', { src: src, dst: dst });
-        return !!(r && r.ok);
+    function copyFile(src, dst, opts) {
+        var strict = !!(opts && opts.strict);
+        var r = _call('copy-file', strict ? { src: src, strictDst: dst, strict: true } : { src: src, dst: dst });
+        return !!(r && r.ok && (!strict || r.strict === true));
     }
 
     /**
@@ -1628,11 +1690,15 @@
      * @param {string} dst
      * @returns {Promise<boolean>}
      */
-    function copyFileAsync(src, dst) {
+    function copyFileAsync(src, dst, opts) {
         // __callSeq 透传（原因见 mkdirAsync 注释）
-        var p = _callAsync('copy-file', { src: src, dst: dst });
+        var strict = !!(opts && opts.strict);
+        var newParent = !!(strict && opts.newParent);
+        var params = newParent ? { src: src, newParentDst: dst, strict: true } :
+            strict ? { src: src, strictDst: dst, strict: true } : { src: src, dst: dst };
+        var p = _callAsync('copy-file', params, opts && opts.signal);
         var out = p.then(function (r) {
-            return !!(r && r.ok);
+            return !!(r && r.ok && (!strict || r.strict === true) && (!newParent || r.newParent === true));
         });
         out.__callSeq = p.__callSeq;
         return out;
@@ -1648,10 +1714,12 @@
      * @param {string} dst
      * @returns {Promise<{copied:number, failed:number}|null>} 成功返回统计对象，通道失败 null
      */
-    function copyDirAsync(src, dst) {
+    function copyDirAsync(src, dst, opts) {
         // __callSeq 透传（原因见 mkdirAsync 注释）
-        var p = _callAsync('copy-dir', { src: src, dst: dst });
+        var strict = !!(opts && opts.strict);
+        var p = _callAsync('copy-dir', strict ? { src: src, strictDst: dst, strict: true } : { src: src, dst: dst }, opts && opts.signal);
         var out = p.then(function (r) {
+            if (strict && (!r || r.strict !== true || r.failed !== 0)) return null;
             if (r && r.ok && typeof r.copied === 'number') {
                 return { copied: r.copied, failed: (typeof r.failed === 'number') ? r.failed : 0 };
             }
@@ -1678,11 +1746,14 @@
      * @param {string} dst
      * @returns {Promise<boolean>}
      */
-    function renameDirAsync(src, dst) {
+    function renameDirAsync(src, dst, opts) {
         // __callSeq 透传（原因见 mkdirAsync 注释）
-        var p = _callAsync('rename', { src: src, dst: dst });
+        var align = opts && opts.align;
+        var p = _callAsync('rename', align ? {
+            src: src, alignDst: dst, align: align, alignDirectory: true, strict: true
+        } : { src: src, dst: dst });
         var out = p.then(function (r) {
-            return !!(r && r.ok);
+            return !!(r && r.ok && (!align || r.aligned === true));
         });
         out.__callSeq = p.__callSeq;
         return out;
@@ -1786,6 +1857,33 @@
         });
     }
 
+    // 迁移期间仅登记目标根，活动目录和日志仍跟随已保存设置。
+    async function setMigrationUncRoot(root) {
+        if (typeof fetch !== 'function') return false;
+        var ctrl = typeof AbortController === 'function' ? new AbortController() : null;
+        var timer;
+        try {
+            var timeout = new Promise(function (resolve) {
+                timer = setTimeout(function () {
+                    if (ctrl) ctrl.abort();
+                    resolve(false);
+                }, AUTH_PROBE_TIMEOUT_MS);
+            });
+            var request = fetch(getBridgeUrl() + '/api/set-data-dir', {
+                method: 'POST',
+                headers: { 'Content-Type': 'application/json' },
+                body: JSON.stringify({ migrationRoot: root }),
+                signal: ctrl ? ctrl.signal : undefined
+            }).then(function (res) {
+                return res.ok ? res.json() : null;
+            }).then(function (body) {
+                return !!body && body.ok === true && body.migrationRoot === root;
+            });
+            return await Promise.race([request, timeout]);
+        } catch (_) { return false; }
+        finally { clearTimeout(timer); }
+    }
+
     // ====== 导出 ======
 
     global.Bridge = {
@@ -1804,6 +1902,7 @@
         // 无法区分「无缓存」与「缓存的正是默认端口」）
         getCachedBridgePort: function () { return _cachedPort; },
         getBridgeUrl: getBridgeUrl,
+        setMigrationUncRoot: setMigrationUncRoot,
         clearPortCache: clearPortCache,
         waitForReady: waitForReady,
         // 多实例冲突（不支持多实例）：鉴权不符/反复断线时读宿主标记并进冲突态；
@@ -1860,6 +1959,8 @@
         isFileAsync: isFileAsync,
         isLinkAsync: isLinkAsync,
         realpathAsync: realpathAsync,
+        swapDataDir: function (path, plan) { return _call('swap-data-dir', { path: path, plan: plan }); },
+        swapDataDirAsync: function (path, plan) { return _callAsync('swap-data-dir', { path: path, plan: plan }); },
         copyDir: copyDir,
         copyDirAsync: copyDirAsync,
         copyFile: copyFile,

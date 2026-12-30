@@ -280,6 +280,11 @@
             }, 200);
         }
 
+        function hasDraft() {
+            var input = _chatEl && _chatEl.querySelector('input');
+            return !!(input && input.value && input.value.trim());
+        }
+
         // 点击 _chatEl 外部时关闭聊天框（类 modal 行为）
         function _onDocClickOutside(e) {
             if (!_chatMode || !_chatEl) return;
@@ -343,7 +348,7 @@
             if (_bubbleEl) _bubbleEl.style.bottom = bottomPx + 'px';
         }
 
-        return { init: init, show: show, hide: hide, showChatInput: showChatInput, hideChatInput: hideChatInput, setPetSize: setPetSize, destroy: destroy };
+        return { init: init, show: show, hide: hide, showChatInput: showChatInput, hideChatInput: hideChatInput, hasDraft: hasDraft, setPetSize: setPetSize, destroy: destroy };
     }
 
     global.AEDeepseekPet = global.AEDeepseekPet || {};

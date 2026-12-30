@@ -3,168 +3,135 @@
     // _result 中的图片路径会持久化，结果图本身在 _comfyui_output 目录。
     // opts: { dir, graph }
 
-    // ── 原子写公共助手（对齐 ae-tools/effectsCache.js 的 .tmp → rename 模式）──
-    // 先写 <file>.tmp 再 rename 到正式名，写盘窗口内进程中断不再留下半截文件。
-    // renameFile 不可用（极端降级环境/仅 mock writeFile 的旧测试）时回退直写。
-    // 全失败返回 false（调用方保持 dirty 待重试）。
-    // rename 失败后的重试不再「删旧
-    // 正式文件」——旧文件先挪 .recovery-<ts> 旁路，rename 成功才删旁路；仍失败
-    // 则两份内容都留在盘上（tmp 改名 .recovery 留存、旁路旧文件尽力放回原位）。
-    // retryOk==false 时 _cleanupTmp() 会删掉唯一幸存的新内容副本（旧正式文件
-    // 已删）——graph.json 整块画布不可恢复丢失。
-    function atomicWriteFile(filePath, content) {
-        var AEFS = global.AEFS;
-        if (!AEFS || typeof AEFS.writeFile !== 'function') return Promise.resolve(false);
-        // 覆盖写前备份（typeof 守卫：本函数被测试单独抽取执行时助手不在
-        // 作用域 → 退化为不备份，与既有降级口径一致）
-        var backup = (typeof backupBeforeOverwrite === 'function')
-            ? backupBeforeOverwrite(filePath) : Promise.resolve(false);
-        if (typeof AEFS.renameFile !== 'function') {
-            return backup.then(function () { return AEFS.writeFile(filePath, content); });
-        }
-        var tmpPath = filePath + '.tmp';
-        var _inRetry = false;   // 重试阶段 tmp 可能成为新内容唯一副本，兜底不得清理
-        var _recoverySeq = 0;
-        function _nextRecoveryPath() {
-            _recoverySeq = (_recoverySeq + 1) % 1000000000;
-            return filePath + '.recovery-' + Date.now() + '-' + _recoverySeq;
-        }
-        function _cleanupTmp() {
-            try { if (AEFS.deleteFile) AEFS.deleteFile(tmpPath).catch(function () {}); } catch (_) {}
-        }
-        function _preserveBothCopies(asidePath, movedOk) {
-            var keepPath = _nextRecoveryPath();
-            var park = AEFS.renameFile(tmpPath, keepPath).catch(function () {});
-            var restore = movedOk ? AEFS.renameFile(asidePath, filePath).catch(function () {}) : null;
-            return Promise.all([park, restore || Promise.resolve()]).then(function () { return false; });
-        }
-        return backup.then(function () {
-            return AEFS.writeFile(tmpPath, content);
-        }).then(function (writeOk) {
-            if (!writeOk) return false;
-            return AEFS.renameFile(tmpPath, filePath).then(function (renameOk) {
-                if (renameOk) return true;
-                // rename 失败先复核 tmp 仍在——并发写交错时（前一次写的
-                // rename 恰在本调用 write 之后消费了同名 tmp），失败原因是 tmp 缺失
-                // 而非目标已存在，此时删掉正式文件会毁掉并发者刚落位的好数据。
-                // tmp 不在 → 放弃本次写入（调用方 dirty 保留自愈），绝不删正式文件。
-                var recheck = (typeof AEFS.exists === 'function')
-                    ? AEFS.exists(tmpPath) : Promise.resolve(true);
-                return recheck.then(function (tmpAlive) {
-                    if (!tmpAlive) return false;
-                    var asidePath = _nextRecoveryPath();
-                    _inRetry = true;
-                    var moveAside = AEFS.renameFile(filePath, asidePath).then(function (ok) { return ok; },
-                        function () { return false; });
-                    return moveAside.then(function (movedOk) {
-                        return AEFS.renameFile(tmpPath, filePath).then(function (retryOk) {
-                            if (!retryOk) return _preserveBothCopies(asidePath, movedOk);
-                            if (movedOk && AEFS.deleteFile) {
-                                try { AEFS.deleteFile(asidePath).catch(function () {}); } catch (_) {}
-                            }
-                            return true;
-                        });
-                    });
-                });
-            });
-        }).catch(function () {
-            if (!_inRetry) _cleanupTmp();   // 重试阶段 tmp 是唯一副本，绝不清理
-            return false;
-        });
-    }
-
-    // 同步版原子写（saveSync/flush 用）。与异步版的差异：rename 失败时不走
-    // "删旧重试"——同步 rename 通道（renameFileSync）仅 Bridge 可用，Bridge 挂掉时
-    // rename 恒 false，先删旧文件会把仅存的好数据删掉（异步版有 ExtendScript
-    // rename 兜底故无此风险）。此处回退直写正式文件，并清理 .tmp。
-    function atomicWriteFileSync(filePath, content) {
-        var AEFS = global.AEFS;
-        if (!AEFS || typeof AEFS.writeFileSync !== 'function') return false;
-        if (typeof backupBeforeOverwriteSync === 'function') backupBeforeOverwriteSync(filePath);
-        if (typeof AEFS.renameFileSync !== 'function') return AEFS.writeFileSync(filePath, content);
-        var tmpPath = filePath + '.tmp';
-        if (!AEFS.writeFileSync(tmpPath, content)) return false;
-        if (AEFS.renameFileSync(tmpPath, filePath)) return true;
-        var directOk = AEFS.writeFileSync(filePath, content);
-        try { if (AEFS.deleteFileSync) AEFS.deleteFileSync(tmpPath); } catch (_) {}
-        return directOk;
-    }
-
-    // ── 损坏文件保留为 <file>.corrupt.bak ──
-    // load 侧解析失败时先把损坏文件挪到 .bak（旧数据可手工恢复），再走空态；
-    // 后续用户操作落盘覆盖的是新数据，不影响 .bak。rename 失败（如 .bak 已存在，
-    // rename 通道对已存在目标可能失败）时删旧 .bak 重试一次；再失败回退 copyFile
-    // （原件留在原位，由下次原子写替换）；任何失败仅返回 false 不抛（空态流程不因
-    // 备份失败而中断）。
-    function backupCorruptFile(filePath) {
-        var AEFS = global.AEFS;
-        var bakPath = filePath + '.corrupt.bak';
-        if (!AEFS) return Promise.resolve(false);
-        if (typeof AEFS.renameFile === 'function') {
-            return AEFS.renameFile(filePath, bakPath).then(function (ok) {
-                if (ok) return true;
-                var del = (typeof AEFS.deleteFile === 'function')
-                    ? AEFS.deleteFile(bakPath) : Promise.resolve(true);
-                return del.then(function () {
-                    return AEFS.renameFile(filePath, bakPath);
-                }, function () { return false; }).then(function (ok2) {
-                    // rename 双失败（.bak 被占用/通道异常）回退 copyFile——
-                    // 损坏原件留在原位虽会被随后的空态重建覆盖，但 .bak 里已有副本可恢复
-                    if (ok2) return true;
-                    if (typeof AEFS.copyFile !== 'function') {
-                        console.warn('[ComfyUI Canvas] 损坏文件备份失败: ' + filePath);
-                        return false;
-                    }
-                    return AEFS.copyFile(filePath, bakPath).then(function (cpOk) {
-                        if (!cpOk) console.warn('[ComfyUI Canvas] 损坏文件备份失败: ' + filePath);
-                        return cpOk;
-                    });
-                });
-            }, function () {
-                console.warn('[ComfyUI Canvas] 损坏文件备份失败: ' + filePath);
-                return false;
-            });
-        }
-        if (typeof AEFS.copyFile === 'function') {
-            return AEFS.copyFile(filePath, bakPath).then(function (ok) {
-                if (!ok) console.warn('[ComfyUI Canvas] 损坏文件备份失败: ' + filePath);
-                return ok;
-            }, function () {
-                console.warn('[ComfyUI Canvas] 损坏文件备份失败: ' + filePath);
-                return false;
-            });
-        }
-        return Promise.resolve(false);
-    }
-
-    // ── 覆盖写前的正式文件备份（<file>.bak）──
-    // 读失败被折叠成「空」后，任何一次落盘都会把原文件覆盖成空/新内容。
-    // 覆盖前先把现存的正式文件复制为 <file>.bak（命名与兜底思路对齐会话索引的 .bak
-    // 写法），原内容至少可手工恢复。备份失败（源不存在/通道故障/备份通道不可用）
-    // 仅告警不阻塞写入。exists/copyFile 任一不可用（降级 mock/旧 AEFS）→ 跳过备份
-    //（对齐 renameFile 不可用回退直写的既有降级口径）。graph.json 与 canvases.json
-    // 的写盘共用本助手（注册表经 AEComfyUI.atomicWriteFile 复用）。
-    function backupBeforeOverwrite(filePath) {
-        var AEFS = global.AEFS;
-        if (!AEFS || typeof AEFS.copyFile !== 'function' || typeof AEFS.exists !== 'function') {
-            return Promise.resolve(false);
-        }
-        return AEFS.exists(filePath).then(function (there) {
-            if (!there) return false;
-            return AEFS.copyFile(filePath, filePath + '.bak').then(function (ok) {
-                if (!ok) console.warn('[ComfyUI Canvas] 覆盖写前备份失败（不阻塞写入）: ' + filePath);
-                return ok;
-            }, function () { return false; });
-        }, function () { return false; });
-    }
-
-    // 同步版（saveSync/flush 用）——copyFileSync/existsSync 不可用时跳过备份
-    function backupBeforeOverwriteSync(filePath) {
-        var AEFS = global.AEFS;
-        if (!AEFS || typeof AEFS.copyFileSync !== 'function' || typeof AEFS.existsSync !== 'function') return false;
+    // null 表示明确缺失，undefined 表示无法确认。只有写失败的文件需要在重试时复核。
+    var _failedOriginals = new Map();
+    var _lastAttempt = new Map();
+    var _damagedOriginals = new Map();
+    async function _readOriginal(path) {
         try {
-            if (!AEFS.existsSync(filePath)) return false;
-            return !!AEFS.copyFileSync(filePath, filePath + '.bak');
+            var r = await global.AEFS.readFileResult(path);
+            if (r && r.ok === true && typeof r.data === 'string') return r.data;
+            if (r && r.ok === false && r.error && r.error.code === 'NOT_FOUND') return null;
+            if (r && r.error && r.error.code === 'CHANNEL_FAILURE' && await _confirmedMissing(path)) return null;
+        } catch (_) {}
+        return undefined;
+    }
+
+    function _readOriginalSync(path) {
+        var disk = global.AEFS;
+        try {
+            var raw = disk.readFileSync && disk.readFileSync(path, { quietNotFound: true });
+            if (typeof raw === 'string') return raw;
+        } catch (_) {}
+        return undefined;
+    }
+
+    function _matchesOriginal(key, original, state) {
+        if (_lastAttempt.has(key) && original === _lastAttempt.get(key)) {
+            _recordWrite(key, original, true, state, original);
+        }
+        if (_damagedOriginals.has(key) && original !== _damagedOriginals.get(key)) return false;
+        if (_failedOriginals.has(key)) {
+            var failed = _failedOriginals.get(key);
+            if (failed == null ? original !== null : original !== failed) return false;
+        }
+        return !state || state.original === undefined || original === state.original || original === state.writing;
+    }
+
+    function _recordWrite(key, original, ok, state, content) {
+        if (ok) {
+            _failedOriginals.delete(key);
+            _lastAttempt.delete(key);
+            _damagedOriginals.delete(key);
+            if (state) state.original = content;
+        } else if (!_failedOriginals.has(key)) {
+            _failedOriginals.set(key, state && state.original !== undefined ? state.original : original);
+        }
+        return ok;
+    }
+
+    function _writeOptions(original) {
+        return original === null ? { atomic: true, exclusive: true } : { atomic: true, expectedContent: original };
+    }
+
+    async function atomicWriteFile(filePath, content, state) {
+        var disk = global.AEFS;
+        if (!disk || !disk.writeFile) return false;
+        var key = _graphKey(filePath);
+        var epoch = state && state.epoch;
+        function superseded() { return state && epoch !== state.epoch; }
+        var original = await _readOriginal(filePath);
+        if (superseded()) return true;
+        if (original === undefined) return _recordWrite(key, original, false, state);
+        if (_failedOriginals.has(key) && original === content) return _recordWrite(key, original, true, state, content);
+        if (!_matchesOriginal(key, original, state)) return _recordWrite(key, original, false, state);
+        var ok = false;
+        try {
+            if (original !== null && !_damagedOriginals.has(key)) await backupBeforeOverwrite(filePath);
+            if (superseded()) return true;
+            if (state) state.writing = content;
+            _lastAttempt.set(key, content);
+            var options = _writeOptions(original);
+            options.onPublished = function (version) { if (version) _publishedVersions.set(key, version); };
+            ok = await disk.writeFile(filePath, content, options) === true;
+        } catch (_) {}
+        if (superseded()) return true;
+        if (state) delete state.writing;
+        return _recordWrite(key, original, ok, state, content);
+    }
+
+    function atomicWriteFileSync(filePath, content, state) {
+        var disk = global.AEFS;
+        if (!disk || !disk.writeFileSync) return false;
+        var key = _graphKey(filePath);
+        var original = _readOriginalSync(filePath);
+        // 同步读无法区分文件缺失与通道故障。排他创建不会覆盖已存在的文件。
+        if (original === undefined) original = null;
+        if (_failedOriginals.has(key) && original === content) return _recordWrite(key, original, true, state, content);
+        if (!_matchesOriginal(key, original, state)) return _recordWrite(key, original, false, state);
+        var ok = false;
+        try {
+            if (original !== null && !_damagedOriginals.has(key)) backupBeforeOverwriteSync(filePath);
+            _lastAttempt.set(key, content);
+            var options = _writeOptions(original);
+            options.onPublished = function (version) { if (version) _publishedVersions.set(key, version); };
+            ok = disk.writeFileSync(filePath, content, options) === true;
+        } catch (_) {}
+        return _recordWrite(key, original, ok, state, content);
+    }
+
+    // 固定备份名只用于首次备份。重名时排他创建独立副本。
+    async function backupCorruptFile(filePath, details) {
+        var AEFS = global.AEFS;
+        if (!AEFS || typeof AEFS.copyFile !== 'function') return false;
+        try {
+            var backup = filePath + '.corrupt.bak';
+            if (await AEFS.copyFile(filePath, backup, { strict: true }) !== true) {
+                var suffix = Date.now() + '-' + Math.random().toString(36).slice(2);
+                backup = filePath + '.corrupt-' + suffix + '.bak';
+                if (await AEFS.copyFile(filePath, backup, { strict: true }) !== true) return false;
+            }
+            if (details) details.backupName = backup.split(/[\\/]/).pop();
+            return true;
+        } catch (_) { return false; }
+    }
+
+    // 画布和注册表的 .bak 只在路径空缺时排他创建，已有备份保留。
+    async function backupBeforeOverwrite(filePath) {
+        var disk = global.AEFS, backup = filePath + '.bak';
+        if (!disk || !disk.copyFile || !disk.exists) return false;
+        try {
+            if (await disk.exists(backup)) return false;
+            return await disk.copyFile(filePath, backup, { strict: true }) === true;
+        } catch (_) { return false; }
+    }
+
+    function backupBeforeOverwriteSync(filePath) {
+        var disk = global.AEFS, backup = filePath + '.bak';
+        if (!disk || !disk.copyFileSync || !disk.existsSync) return false;
+        try {
+            if (disk.existsSync(backup)) return false;
+            return disk.copyFileSync(filePath, backup, { strict: true }) === true;
         } catch (_) { return false; }
     }
 
@@ -195,23 +162,93 @@
     // 落盘形态存「数据根相对路径」（换目录后仍指向新根），加载时还原成绝对。
     // 单一实现源 = client/shared/dataDir.js（AEShared.toDataRelPath/fromDataRelPath）；
     // 未注入（旧测试沙箱/降级环境）时退化为恒等 → 行为与改造前一致。
-    function _mapParamPaths(obj, conv) {
-        if (typeof obj === 'string') return conv(obj);
-        if (!obj || typeof obj !== 'object') return obj;
-        if (Array.isArray(obj)) {
-            for (var i = 0; i < obj.length; i++) obj[i] = _mapParamPaths(obj[i], conv);
-            return obj;
+    // 只转换媒体字段。提示词、模板参数和连线 ID 都可以是看似路径的任意文本。
+    function _mapParamPaths(params, conv) {
+        function mapPath(obj, key) {
+            if (!obj || typeof obj[key] !== 'string' || /^(?:file|https?|data|blob):/i.test(obj[key])) return;
+            obj[key] = conv(obj[key]);
         }
-        for (var k in obj) {
-            if (!Object.prototype.hasOwnProperty.call(obj, k)) continue;
-            obj[k] = _mapParamPaths(obj[k], conv);
+        function mapList(list) {
+            if (!Array.isArray(list)) return;
+            for (var i = 0; i < list.length; i++) mapPath(list, i);
         }
-        return obj;
+        mapPath(params, 'path');
+        mapPath(params, 'editedPath');
+        mapList(params._multiImgs);
+        if (Array.isArray(params._placeholders)) {
+            params._placeholders.forEach(function (frame) { mapPath(frame, 'path'); });
+        }
+        var result = params._result;
+        if (result) {
+            mapPath(result, 'image');
+            mapPath(result, 'video');
+            mapPath(result, 'videoOut');
+            mapList(result.images);
+            mapList(result.videos);
+        }
+        return params;
     }
     function _relConv(root, toRel) {
         var f = global.AEShared && (toRel ? global.AEShared.toDataRelPath : global.AEShared.fromDataRelPath);
         if (typeof f !== 'function') return function (s) { return s; };
         return function (s) { return f(root, s); };
+    }
+
+    // 同一文件的保存和删除共用串行队列，跨画布切换与重新挂载。
+    var _graphWrites = new Map();
+    var _pendingDeletes = new Map();
+    var _publishedVersions = new Map();
+    // 清理失败跨画布实例保留，后续只能检查路径是否已空。
+    var _failedDeletes = new Map();
+    function _graphKey(path) { return path.replace(/\\/g, '/').toLowerCase(); }
+
+    async function _confirmedMissing(path) {
+        var disk = global.AEFS;
+        if (!disk || !disk.existsResult) return false;
+        try {
+            var result = await disk.existsResult(path);
+            return !!(result && result.ok === false && result.error && result.error.code === 'NOT_FOUND');
+        } catch (_) { return false; }
+    }
+
+    function _queueDelete(path, registrySaved, capture, pending) {
+        var key = _graphKey(path);
+        var disk = global.AEFS;
+        var previous = _graphWrites.get(key) || Promise.resolve();
+        var registered = Promise.resolve(registrySaved === undefined ? true : registrySaved).catch(function () { return false; });
+        _pendingDeletes.set(key, pending);
+        var removal = previous.then(async function () {
+            if (await registered !== true) return false;
+            pending.registered = true;
+            // 从未编辑的画布可能只有注册表项。删除回执不确定时只接受明确的文件不存在。
+            var version = await capture();
+            if (!version || typeof version !== 'string') return _confirmedMissing(path);
+            try { if (await disk.deleteFile(path, { strict: true, expectedVersion: version })) return true; } catch (_) {}
+            return _confirmedMissing(path);
+        }).catch(function () { return false; });
+        _graphWrites.set(key, removal);
+        removal.then(function (ok) {
+            if (_pendingDeletes.get(key) === pending) _pendingDeletes.delete(key);
+            if (_graphWrites.get(key) !== removal) return;
+            _graphWrites.delete(key);
+            if (!pending.registered) return;
+            _publishedVersions.delete(key);
+            if (ok) _failedDeletes.delete(key);
+            else {
+                _failedDeletes.set(key, path);
+                console.warn('[ComfyUI Canvas] 画布文件清理失败:', path);
+            }
+        });
+        return removal;
+    }
+
+    async function checkCanvasDeletes() {
+        for (var entry of _failedDeletes) {
+            var key = entry[0], path = entry[1];
+            if (_graphWrites.has(key) || !await _confirmedMissing(path)) return false;
+            if (!_graphWrites.has(key) && _failedDeletes.get(key) === path) _failedDeletes.delete(key);
+        }
+        return !_failedDeletes.size;
     }
 
     function createNodegenStore(opts) {
@@ -222,18 +259,18 @@
         var dirty = false;
         var _dirtySeq = 0;   // 单调版本号：save 完成回调只在期间无新修改时才清 dirty（防异步清脏竞态吞改动）
         var saveTimer = null;
-        // （petHistory._writeInFlight 姊妹位）：在途异步写计数。异步 save 与
-        // saveSync/flush 共用 <file>.tmp 路径——同步直写会与在途异步写的 writeFile/rename
-        // 交错，旧快照可后到 rename 覆盖新内容（见 flush 注释）。计数在写 Promise 落定
-        // （含失败）后递减；flush 在有在途写时改为排队异步写、不同步直写。
-        var _writeInFlight = 0;
+        var _writesInFlight = new Map();
+        var _removalsInFlight = new Set();
+        var _failedWrites = new Map();
+        var _loadRevision = 0;
+        var _source = { epoch: 0 };
         // 加载在途锁。store 是单实例 + setFile 换目标，
         // setFile 后到该 filePath 的 load 落定前，graph 是 _clearRuntime 清空的中间态；
         // beforeunload 的 flushSyncNow 不做 dirty 判断，会把空/上一画布快照同步原子写进
         // 目标画布文件（旧 flush 因 dirty=false 不写），原内容只剩 .bak。setFile 进入加载
         // 态，load 落定（成功 / NOT_FOUND 空态 / 损坏已备份后的 clearReadFailure）才允许
         // 卸载同步写；新建空画布经 setFile(path, {ready:true}) 直接就绪（文件全新，无内容可毁）。
-        var _loading = false;
+        var _loading = !!opts.loading;
         var _loadedFile = null;   // 最近一次加载落定/确认就绪的 filePath（诊断用）
         // 读失败态（三态读的失败支）/ 未就绪只读锁——一旦置位，save/saveSync/
         // flush 一律拒绝落盘（返回 false）。读取通道故障或解析失败时若把结果折叠成
@@ -255,16 +292,14 @@
             return true;
         }
         function isReadFailed() { return _readFailed || _readOnly; }
+        function canEdit() { return !_loading && !isReadFailed(); }
         function getReadError() { return _readError; }
         // 只读/未就绪置位（模块/会话级：成功 load 不解除；直到本次会话重启）
         function setReadOnly(reason) {
             _readOnly = true;
             if (!_readError) _readError = { code: 'READ_ONLY', message: String(reason || '画布未就绪'), channel: null };
         }
-        // 粒度修正：文件级读失败锁复位——canvasIndex 在确认「该画布文件损坏且
-        // 原文已成功备份为 .corrupt.bak（backupOk）」后调用，让坏文件按既有 .corrupt 惯例
-        // 让位给新内容（空画布继续可写）。只清 _readFailed；注册表级 _readOnly 时返回 false
-        // 且不复位（注册表未就绪则任何文件都不得写）。
+        // 损坏原件已留副本时只解除当前画布的写锁。注册表未就绪时仍拒绝写入。
         function clearReadFailure(reason) {
             if (_readOnly) return false;
             _readFailed = false;
@@ -413,7 +448,9 @@
         // opts.ready=true 表示调用方明确该文件无需加载即为当前内容（新建空画布）。
         // 其余调用进入加载态——直到 load 落定前 flushSyncNow/flush 不得把中间态空图写盘。
         function setFile(path, opts) {
+            _loadRevision++;
             filePath = path || filePath;
+            _source = { epoch: 0, original: opts && opts.ready ? null : undefined };
             if (!_readOnly) { _readFailed = false; _readError = null; }
             if (saveTimer) { clearTimeout(saveTimer); saveTimer = null; }
             if (opts && opts.ready) {
@@ -430,33 +467,9 @@
         // dirtySeq 版本守卫：写盘在途期间若有新修改（seq 已递增），完成回调不得清 dirty——
         // 否则新修改既不在本次快照里、防抖定时器到点见 dirty=false 又跳过 → 静默丢失
         function save(g) {
-            if (_writeBlocked()) return false;
-            if (!global.AEFS || !global.AEFS.writeFile) { console.warn('[ComfyUI Canvas] 存盘失败: AEFS 不可用'); noteSaveFailure(); return false; }
+            if (_loading || _writeBlocked()) return false;
             try {
-                var seq = _dirtySeq;
-                var snap = serializeForSave(g, _groupsRef);
-                var content = JSON.stringify(snap);
-                // 原子写（.tmp → rename）——写盘窗口内进程中断不再留下半截
-                // graph.json（损坏时会被空画布静默重置并覆盖，丢失全部画布数据）
-                var p;
-                try {
-                    p = atomicWriteFile(filePath, content);
-                } catch (e) {
-                    console.warn('[ComfyUI Canvas] 存盘异常:', (e && e.message) || e);
-                    noteSaveFailure();   // 写失败首次即用户可见（去重）
-                    return false;
-                }
-                _writeInFlight++;
-                Promise.resolve(p).then(function (ok) {
-                    _writeInFlight--;
-                    if (ok) { if (seq === _dirtySeq) dirty = false; clearSaveFailure(); }
-                    else { console.warn('[ComfyUI Canvas] 存盘失败(原子写), dirty 保持待重试'); noteSaveFailure(); }
-                }, function (e) {
-                    _writeInFlight--;
-                    console.warn('[ComfyUI Canvas] 存盘失败(原子写), dirty 保持待重试:', (e && e.message) || e);
-                    noteSaveFailure();
-                });
-                return true;
+                return _queueSnapshot(filePath, JSON.stringify(serializeForSave(g, _groupsRef)), _dirtySeq);
             } catch (e) {
                 console.warn('[ComfyUI Canvas] 存盘异常:', e.message);
                 noteSaveFailure();
@@ -464,17 +477,65 @@
             }
         }
 
-        function saveSync(g) {
-            if (_writeBlocked()) return false;
-            if (!global.AEFS || !global.AEFS.writeFileSync) { noteSaveFailure(); return false; }
+        // 失败快照跟随文件，切换画布不能把旧文件的重试写入新画布。
+        function _queueSnapshot(target, content, seq) {
+            var key = _graphKey(target);
             try {
-                // 同步路径同样原子写（.tmp → renameSync；rename 通道不可用回退直写）
-                var ok = atomicWriteFileSync(filePath, JSON.stringify(serializeForSave(g, _groupsRef)));
-                if (!ok) { console.warn('[ComfyUI Canvas] 同步存盘失败(原子写), dirty 保持'); noteSaveFailure(); return false; }
+                if (!global.AEFS || !global.AEFS.writeFile) throw new Error('AEFS 不可用');
+                var previous = _graphWrites.get(key);
+                var source = target === filePath ? _source : { epoch: 0 };
+                var epoch = source.epoch;
+                function persist() {
+                    return epoch === source.epoch ? atomicWriteFile(target, content, source) : true;
+                }
+                var p = previous ? previous.then(persist) : persist();
+                var write = Promise.resolve(p).then(function (ok) {
+                    if (ok) {
+                        if (target === filePath && seq === _dirtySeq && _writesInFlight.get(key) === write) dirty = false;
+                        clearSaveFailure();
+                    }
+                    else { console.warn('[ComfyUI Canvas] 存盘失败(原子写), dirty 保持待重试'); noteSaveFailure(); }
+                    return ok === true;
+                }, function (e) {
+                    console.warn('[ComfyUI Canvas] 存盘失败(原子写), dirty 保持待重试:', (e && e.message) || e);
+                    noteSaveFailure();
+                    return false;
+                });
+                _graphWrites.set(key, write);
+                _writesInFlight.set(key, write);
+                write.then(function (ok) {
+                    if (_graphWrites.get(key) === write) _graphWrites.delete(key);
+                    if (_writesInFlight.get(key) !== write) return;
+                    _writesInFlight.delete(key);
+                    if (ok) _failedWrites.delete(key);
+                    else _failedWrites.set(key, { target: target, content: content });
+                });
+                return true;
+            } catch (e) {
+                _failedWrites.set(key, { target: target, content: content });
+                console.warn('[ComfyUI Canvas] 存盘异常:', e.message);
+                noteSaveFailure();
+                return false;
+            }
+        }
+
+        function saveSync(g) {
+            if (_loading || _writeBlocked() || _graphWrites.has(_graphKey(filePath))) return false;
+            try {
+                var content = JSON.stringify(serializeForSave(g, _groupsRef));
+                var ok = atomicWriteFileSync(filePath, content, _source);
+                if (!ok) {
+                    _failedWrites.set(_graphKey(filePath), { target: filePath, content: content });
+                    console.warn('[ComfyUI Canvas] 同步存盘失败(原子写), dirty 保持');
+                    noteSaveFailure();
+                    return false;
+                }
+                _failedWrites.delete(_graphKey(filePath));
                 dirty = false;
                 clearSaveFailure();
                 return true;
             } catch (e) {
+                if (content) _failedWrites.set(_graphKey(filePath), { target: filePath, content: content });
                 console.warn('[ComfyUI Canvas] 同步存盘异常:', e.message);
                 noteSaveFailure();
                 return false;
@@ -486,11 +547,7 @@
         // err 非空表示本次加载失败（三态读的失败支），调用方须中止加载流程并保持只读。
         // 完成（含各失败分支的空态收尾）一律复位 dirty——setFile 不再清脏后，
         // 旧画布残留的脏标记须由加载终态收掉，否则新画布无修改也会被判脏触发空写
-        // 读取改三态——readFile 把 NOT_FOUND 与 CHANNEL_FAILURE 都折叠成
-        // null（据此走空画布，1.5s 后的防抖存盘把原 graph.json 覆盖成空，
-        // 画布内容不可恢复）。有 readFileResult 时：NOT_FOUND（真没有）→ 空画布
-        // 语义不变；CHANNEL_FAILURE/REJECTED（拿不到/不该读）→ 上抛 err 并置读失败态
-        // 禁止一切覆盖写。解析失败/applyToGraph 异常同样上抛（损坏原文先留 .corrupt.bak）。
+        // 只有明确缺失时按空画布加载。读取或解析失败会锁定写入，解析失败时另存损坏副本。
         function load(g, cb) {
             g = g || graph;
             var EMPTY = { ids: [], idMap: {}, groups: [] };
@@ -498,6 +555,14 @@
             // 加载态。快速切换时旧文件的迟到回调不得把新文件的在途加载误标成就绪
             //（否则 beforeunload 仍会把新画布中间态写进其文件）。
             var loadFile = filePath;
+            _loading = true;
+            var revision = ++_loadRevision;
+            function current() { return revision === _loadRevision && loadFile === filePath; }
+            var pending = _graphWrites.get(_graphKey(loadFile));
+            if (pending) {
+                pending.then(function () { if (current()) load(g, cb); });
+                return;
+            }
             // 本次 load 的落定只作用于**发起时捕获的
             // loadFile**。若只守卫 _loading/_loadedFile，_readFailed/_readError 与
             // dirty 无条件改写：setFile 切到 B 后 A 迟到失败 → B 被锁（save/flush/
@@ -506,7 +571,7 @@
             // 存盘。迟到落定一律不写任何状态、不回调（canvasIndex 各 load 回调均带
             // _loadToken 守卫，过期回调本就立即 return）。
             function done(result, err) {
-                if (loadFile !== filePath) return;
+                if (!current()) return;
                 if (err) {
                     _readFailed = true;
                     _readError = err;
@@ -531,23 +596,26 @@
                 done(EMPTY, err);
             }
             function consume(text) {
-                if (!text) { done(EMPTY, null); return; }   // 0 字节/空文件：数据已失，维持空画布旧语义
+                if (!current()) return;
+                if (!unsaved) _source.original = text;
                 var snap = null;
-                try { snap = JSON.parse(text); }
+                try {
+                    snap = JSON.parse(text);
+                    if (!snap || !Array.isArray(snap.nodes) || (snap.edges != null && !Array.isArray(snap.edges)) ||
+                        (snap.groups != null && !Array.isArray(snap.groups))) throw new Error('Invalid graph');
+                }
                 catch (e) {
-                    // 解析失败先把损坏文件保留为 .corrupt.bak（cb 等备份完成后再
-                    // 触发，避免与备份竞态）；随后按读失败上抛，不再落空画布——
-                    // 旧语义渲染空画布后任意编辑即覆盖，本次不写入，原文件保留在 .bak
-                    // 备份目标必须是本次 load 捕获的 loadFile——
-                    // 迟到落定时 filePath 已切到 B，会把 B 的文件挪成 B.corrupt.bak
-                    console.warn('[ComfyUI Canvas] graph.json 解析失败，已保留损坏文件为 ' + loadFile + '.corrupt.bak，中止本次加载:', e.message);
-                    backupCorruptFile(loadFile).then(function (backupOk) {
-                        // backupOk=false（rename/copyFile 全失败）时 canvasIndex 不得放行写入：
-                        // 否则原文件是损坏内容唯一副本，覆盖即不可恢复
-                        readFatal('PARSE_FAILED', 'graph.json 解析失败: ' + ((e && e.message) || e), null, { backupOk: !!backupOk });
+                    console.warn('[ComfyUI Canvas] 画布解析失败，尝试保留损坏副本:', loadFile, e.message);
+                    var details = {};
+                    backupCorruptFile(loadFile, details).then(function (backupOk) {
+                        if (!current()) return;
+                        details.backupOk = !!backupOk;
+                        if (backupOk) _damagedOriginals.set(_graphKey(loadFile), text);
+                        readFatal('PARSE_FAILED', 'graph.json 解析失败: ' + ((e && e.message) || e), null, details);
                     });
                     return;
                 }
+                if (!unsaved) _damagedOriginals.delete(_graphKey(loadFile));
                 var result;
                 try {
                     result = applyToGraph(snap, g);
@@ -559,6 +627,8 @@
                 }
                 done(result || EMPTY, null);
             }
+            var unsaved = _failedWrites.get(_graphKey(loadFile));
+            if (unsaved) { consume(unsaved.content); return; }
             if (!global.AEFS || (!global.AEFS.readFile && !global.AEFS.readFileResult)) { done(EMPTY, null); return; }
             if (typeof global.AEFS.readFileResult === 'function') {
                 var pr = global.AEFS.readFileResult(filePath);
@@ -567,7 +637,11 @@
                     if (!r || r.ok !== true) {
                         var e = r && r.error;
                         var code = (e && e.code) || 'CHANNEL_FAILURE';
-                        if (code === 'NOT_FOUND') { done(EMPTY, null); return; }   // 真不存在 → 空画布（旧语义）
+                        if (code === 'NOT_FOUND') {
+                            if (current()) _source.original = null;
+                            done(EMPTY, null);
+                            return;
+                        }   // 真不存在 → 空画布（旧语义）
                         readFatal(code, (e && e.message) || '读取通道失败', e && e.channel);
                         return;
                     }
@@ -614,32 +688,28 @@
             }, 1500);
         }
 
-        // ── 关面板同步兜底（收口，仅卸载路径调用）────────────────────
-        // 页面销毁（beforeunload/关窗）时在途异步链（backup→writeFile→rename，走 Bridge
-        // fetch）必被中断——flush() 在 _writeInFlight>0 时只排队一次异步写，该排队写同样
-        // 活不过卸载窗口，最后一次编辑仍丢。本入口无视在途计数，用同步原子写
-        // （atomicWriteFileSync → AEFS.writeFileSync/renameFileSync；AEFS.writeFileSync
-        // 内部已含 cep.fs 原生同步兜底，见 client/shared/aefs.js:552）把当前快照落盘。
-        // 与在途异步写共用 <file>.tmp 的竞态在本场景可接受：页面销毁会中断异步链，
-        // 不存在它随后落下旧快照的动作；若同步通道不可用（旧 mock/降级环境）则退回
-        // save() 异步排队（与既有降级口径一致，尽力而为）。
-        // 读失败/未就绪锁优先：拒绝任何覆盖写。不做 dirty 判断——卸载是
-        // 最后机会，直接落当前快照；无修改时同内容重写无副作用。
+        // 同步写成功后作废尚未派发的快照；已发出的写请求由 Bridge 校验原件版本。
         function flushSyncNow() {
             if (saveTimer) { clearTimeout(saveTimer); saveTimer = null; }
             if (_writeBlocked()) return false;
-            // （数据丢失）：该 filePath 尚未加载完成（setFile 后 load 落定前，
-            // graph 已被 _clearRuntime 清空/仍是上一画布中间态）→ 拒绝卸载同步写。
-            // 否则关面板会把空快照原子写进目标画布文件，原内容只剩 .bak 且 store 不
-            // 自动恢复。load 落定 / 新建就绪 / 损坏已备份重置后才放行。
+            var key = _graphKey(filePath);
             if (_loading) {
                 console.warn('[ComfyUI Canvas] 画布尚未加载完成，卸载同步写拒绝（防空快照覆盖原文件）: ' + filePath);
                 return false;
             }
             try {
                 if (global.AEFS && typeof global.AEFS.writeFileSync === 'function') {
-                    var ok = atomicWriteFileSync(filePath, JSON.stringify(serializeForSave(null, _groupsRef)));
-                    if (ok) { dirty = false; clearSaveFailure(); }
+                    if (!dirty && !_writesInFlight.has(key) && !_failedWrites.has(key) &&
+                        (_source.original !== undefined || _damagedOriginals.has(key))) return true;
+                    var content = JSON.stringify(serializeForSave(null, _groupsRef));
+                    var ok = atomicWriteFileSync(filePath, content, _source);
+                    if (ok) {
+                        _source.epoch++;
+                        delete _source.writing;
+                        dirty = false;
+                        _failedWrites.delete(key);
+                        clearSaveFailure();
+                    }
                     else { console.warn('[ComfyUI Canvas] 卸载同步存盘失败(原子写)'); noteSaveFailure(); }
                     return ok;
                 }
@@ -657,7 +727,7 @@
         // 已发起（结果由 seq 守卫回调处理），fire-and-forget 语义不变
         // 收口：卸载（关面板）不用本方法，用 flushSyncNow——有在途异步写时
         // 本方法只排队异步写，卸载窗口内必丢。
-        function flush() {
+        function flush(opts) {
             if (saveTimer) { clearTimeout(saveTimer); saveTimer = null; }
             if (dirty) {
                 if (_writeBlocked()) return false;   // 读失败/未就绪：拒绝覆盖写
@@ -667,18 +737,90 @@
                     console.warn('[ComfyUI Canvas] 画布尚未加载完成，同步存盘拒绝（防空快照覆盖原文件）: ' + filePath);
                     return false;
                 }
-                // 有在途异步写时不得同步直写——两者共用 <file>.tmp，交错时序可
-                // 为「saveSync 写 tmp+rename 落位新快照 → 在途旧快照的 writeFile 后到覆盖
-                // tmp、rename 再把旧内容盖回正式文件」，而 saveSync 又把 dirty 清成 false
-                // → 旧快照成为最终内容且不再重试（静默回退）。对齐 petHistory.flush 的
-                // _writeInFlight 守卫：排队一次异步写（同一原子通道，写序自愈由 seq/rename
-                // 复核兜底：失败不清 dirty，见 save 回调），返回 false 表示本次未同步确认
-                // 落盘——beforeunload 等卸载窗口内该排队写可能来不及完成，取舍见 canvasIndex 退出钩子。
-                if (_writeInFlight > 0) { save(); return false; }
+                // 模块卸载接受入队，随后用 waitForWrites 确认结果。切画布须返回同步落盘状态。
+                if (_graphWrites.has(_graphKey(filePath))) return save() && !!(opts && opts.allowQueued);
                 if (global.AEFS && global.AEFS.writeFileSync) { return saveSync(); }
                 return save();
             }
             return true;
+        }
+
+        async function waitForWrites() {
+            await Promise.all(Array.from(_writesInFlight.values()).concat(Array.from(_removalsInFlight)));
+            return !_writesInFlight.size && !_removalsInFlight.size && !_failedWrites.size;
+        }
+
+        async function retryFailedWrites() {
+            for (var entry of _failedWrites.values()) {
+                var key = _graphKey(entry.target);
+                if (_graphWrites.has(key)) continue;
+                if (entry.target === filePath && dirty) {
+                    if (!save()) return false;
+                } else if (!_queueSnapshot(entry.target, entry.content, null)) return false;
+            }
+            return waitForWrites();
+        }
+
+        // 删除接在同一文件的最后一次写入之后，卸载与迁移都会等待这次清理。
+        async function _loadedVersion(path) {
+            try {
+                var key = _graphKey(path);
+                if (_failedOriginals.has(key) && _failedOriginals.get(key) === undefined) return null;
+                var original = _failedOriginals.has(key) ? _failedOriginals.get(key)
+                    : key === _graphKey(filePath) ? _source.original : undefined;
+                var attempted = _lastAttempt.get(key);
+                var version = await global.AEFS.realpathAsync(path, { fileVersion: true });
+                if (version && (original !== undefined || attempted !== undefined)) {
+                    var current = await _readOriginal(path);
+                    if (typeof current !== 'string' || (current !== original && current !== attempted)) return null;
+                }
+                return version;
+            } catch (_) { return null; }
+        }
+
+        // 从确认框打开到登记落盘，只接受原件或这期间由本进程发布的后续版本。
+        function captureCanvasFile(path) {
+            var key = _graphKey(path);
+            var before = _publishedVersions.get(key), initial = _loadedVersion(path);
+            return function () {
+                var latest = _publishedVersions.get(key);
+                return latest && latest !== before ? latest : initial;
+            };
+        }
+
+        function deleteCanvasFile(path, registrySaved, capture) {
+            if (!path || !/[\\/]nodegen[\\/]canvas_[a-z0-9_-]+\.json$/i.test(path)) return Promise.resolve(false);
+            var key = _graphKey(path);
+            if (_pendingDeletes.has(key)) return Promise.resolve(false);
+            var pending = {};
+            var removal = _queueDelete(path, registrySaved, capture || captureCanvasFile(path), pending);
+            _removalsInFlight.add(removal);
+            removal.then(function () {
+                _removalsInFlight.delete(removal);
+                if (pending.registered) {
+                    _failedWrites.delete(key);
+                    _failedOriginals.delete(key);
+                    _lastAttempt.delete(key);
+                    _damagedOriginals.delete(key);
+                }
+            });
+            return removal;
+        }
+
+        async function flushForMigration() {
+            if (_loading || _writeBlocked()) return false;
+            var target = filePath;
+            var revision = _loadRevision;
+            if (saveTimer) { clearTimeout(saveTimer); saveTimer = null; }
+            if (_failedDeletes.size && !await checkCanvasDeletes()) return false;
+            if (!await retryFailedWrites() || revision !== _loadRevision || target !== filePath || _loading || _writeBlocked()) return false;
+            if (dirty && (!save() || !await waitForWrites())) return false;
+            var seq = _dirtySeq;
+            function unchanged() {
+                return target === filePath && revision === _loadRevision && seq === _dirtySeq
+                    && canEdit() && !dirty && !_writesInFlight.size && !_removalsInFlight.size && !_failedWrites.size && !_failedDeletes.size;
+            }
+            return unchanged() && unchanged;
         }
 
         return {
@@ -692,6 +834,11 @@
             markDirty: markDirty,
             markDirtySilent: markDirtySilent,
             flush: flush,
+            waitForWrites: waitForWrites,
+            retryFailedWrites: retryFailedWrites,
+            captureCanvasFile: captureCanvasFile,
+            deleteCanvasFile: deleteCanvasFile,
+            flushForMigration: flushForMigration,
             // 收口：卸载专用同步落盘（canvasIndex beforeunload 钩子调用）
             flushSyncNow: flushSyncNow,
             setGroupsRef: setGroupsRef,
@@ -700,6 +847,10 @@
             getFile: getFile,
             // 读失败态查询/未就绪置位——canvasIndex 据此中止渲染并保持只读
             isReadFailed: isReadFailed,
+            getCleanupRevision: function () {
+                return canEdit() && !dirty && !_writesInFlight.size && !_removalsInFlight.size && !_failedWrites.size && !_failedDeletes.size ? _dirtySeq : null;
+            },
+            canEdit: canEdit,
             getReadError: getReadError,
             setReadOnly: setReadOnly,
             // 粒度修正：损坏文件已备份后的文件级锁复位（模块级 _readOnly 下无效）
@@ -709,6 +860,7 @@
 
     global.AEComfyUI = global.AEComfyUI || {};
     global.AEComfyUI.createNodegenStore = createNodegenStore;
+    global.AEComfyUI.checkCanvasDeletes = checkCanvasDeletes;
     // 原子写/损坏备份助手导出——canvasIndex 的 canvases.json 注册表复用
     // （本文件先于 canvasIndex.js 加载，见 scripts.manifest.js 顺序）
     global.AEComfyUI.atomicWriteFile = atomicWriteFile;

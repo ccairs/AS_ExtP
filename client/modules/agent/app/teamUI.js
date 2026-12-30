@@ -2283,20 +2283,8 @@
     }
 
     // ── 交互动作 ────────────────────────────────────────────────────────
-    // 开关：先确认「运行时能落」（引擎装配面在不在），再落设置，最后落运行时。
-    // 顺序不能倒：引擎没装配就先把设置写成 enabled:true，会留下「设置说开着、运行时没开」
-    // 的半态——本次会话开关回弹、下次重载又自己开起来，用户完全看不懂。
-    // opts（**可选**）：
-    //   · targetMode        —— 关团队**马上要切到**的那一档（旋钮档位路径传进来的）。同步旋钮时用它，
-    //                          而不是回落 `_opts.getRuntimeMode() || 'script'`：后者在「底层档=外接」
-    //                          这类场景下会把旋钮先写成脚本、再被随后的切档改成真档（真机：旋钮 4→0→1 跳两下）。
-    //   · skipChromeRefresh —— 关团队之后**不再自己 refreshList 一次**。专给「关团队只为立刻切到别的档」
-    //                          的调用方（旋钮档位路径）：那一次 refreshList 画的是**底层档**的 chrome——
-    //                          底层档是外接时就把外接布局点亮了一瞬，紧接着的切档又把它摘掉，
-    //                          真机表现就是「团队 → 外接 → 回团队 → 转其他模式时闪一下外接面板」
-    //                          （`enter()` 由那次 refreshList 调起，
-    //                          152ms 后才被 exit 摘掉，中间 5–9 帧外接面板可见）。
-    //                          调用方随后必然自己 refreshList（切档成功路径），所以这里不画反而只剩一次绘制。
+    // 团队模式切换前须确认引擎可用，设置写入失败时保持当前运行状态。
+    // targetMode 指定退出团队后的模式。启用 skipChromeRefresh 时由调用方刷新列表。
     function _setTeamEnabled(on, opts) {
         var o = opts || {};
         var applier = (typeof _opts.setTeamMode === 'function')
@@ -2586,7 +2574,12 @@
         var running = _runningLaneCount();
         var res = orch.stopAll();
         if (res && res.ok === false) _status(AEI18n.t('全部停止：部分 Agent 未停下'), 'error');
-        else _status(_stopAllText(res, running), 'info');
+        else {
+            _status(_stopAllText(res, running), 'info');
+            if ((running > 0 || (res && res.subagentsStopped > 0)) && typeof global.aeBeep === 'function') {
+                global.aeBeep('stop');
+            }
+        }
         _renderBoardIfTeam();
         syncTopBar();
         _notifyTick();

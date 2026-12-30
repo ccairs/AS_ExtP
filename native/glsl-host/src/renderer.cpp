@@ -1544,6 +1544,19 @@ std::string buildFragmentSource(const char* glslSource, bool iteratePass) {
         "uniform vec3 uLightDir[8];\n"
         "uniform vec3 uLightColor[8];\n"
         "uniform vec4 uLightParams[8];\n"
+        "uniform sampler2D iMask;\n"
+        "uniform float uMaskCount;\n"
+        "uniform float uMaskTruncated;\n"
+        "uniform float uMaskMode[4];\n"
+        "uniform float uMaskInverted[4];\n"
+        "uniform float uMaskOpacity[4];\n"
+        "uniform vec2 uMaskFeather[4];\n"
+        "uniform float uMaskExpansion[4];\n"
+        "uniform float uMaskClosed[4];\n"
+        "uniform float uMaskVertexCount[4];\n"
+        "uniform vec2 uMaskVertices[128];\n"
+        "uniform vec2 uMaskInTangent[128];\n"
+        "uniform vec2 uMaskOutTangent[128];\n"
         "uniform sampler2D iPrev;\n"
         "uniform float uIter;\n"
         "uniform float uIterCount;\n"
@@ -1573,11 +1586,15 @@ std::string buildFragmentSource(const char* glslSource, bool iteratePass) {
         ? "\nvoid main() {\n"
           "    fragColor = iterateImage(vUv, uTime);\n"
           "}\n"
-        : "\nvoid main() {\n"
-          "    fragColor = mainImage(vUv, uTime);\n"
-          // 输出按输入 alpha 收口（预乘口径：RGB 与 A 同乘），覆盖度不超过输入。
-          "    fragColor *= texture(iChannel0, vUv).a;\n"
-          "}\n";
+        : (glsl::parseMaskSource(glslSource ? glslSource : "")
+               ? "\nvoid main() {\n"
+                 "    fragColor = mainImage(vUv, uTime);\n"
+                 "}\n"
+               : "\nvoid main() {\n"
+                 "    fragColor = mainImage(vUv, uTime);\n"
+                 // 输出按输入 alpha 收口（预乘口径：RGB 与 A 同乘），覆盖度不超过输入。
+                 "    fragColor *= texture(iChannel0, vUv).a;\n"
+                 "}\n");
     return fs;
 }
 
@@ -1665,7 +1682,8 @@ PF_Err renderFrame(PF_InData* in_data, PF_OutData* out_data,
                    int historyCount,
                    double solveGeneration,
                    uint64_t instanceInstanceId,
-                   bool inputSolid) {
+                   bool inputSolid,
+                   const MaskUniforms* masks) {
     (void)out_data;
     std::string err; // 本帧错误文本
     if (errorLogCap) errorLogOut[0] = 0;
@@ -1808,13 +1826,13 @@ PF_Err renderFrame(PF_InData* in_data, PF_OutData* out_data,
     // 早退路径仅还原该单元——单元 0-3 的变更只发生在末尾统一还原点之前）。
     // 迭代趟的 iPrev 占单元 4 → 快照/还原范围扩到 0-4
     //（kTexUnitsTracked）。iHistory0..3 占单元 5-8 →
-    // 再扩到 0-8。范围常量单点维护，勿再散落魔数。
-    constexpr int kTexUnitsTracked = 9;   // 单元 0..8：iChannel0 / iChannel1-3 / iPrev / iHistory0-3
+    // 再扩到 0-8。蒙版覆盖度 iMask 占单元 9 → 扩到 0-9。范围常量单点维护。
+    constexpr int kTexUnitsTracked = 10;  // 单元 0..9：iChannel0 / iChannel1-3 / iPrev / iHistory0-3 / iMask
     GLint prevActiveTexture = GL_TEXTURE0;
     glGetIntegerv(GL_ACTIVE_TEXTURE, &prevActiveTexture);
     GLint prevTexBindingEntry = 0;                       // 进入时活跃单元的绑定（早退路径还原用）
     glGetIntegerv(GL_TEXTURE_BINDING_2D, &prevTexBindingEntry);
-    GLint prevTexBinding2D[kTexUnitsTracked] = {0, 0, 0, 0, 0, 0, 0, 0, 0};   // 单元 0-8（末尾统一还原）
+    GLint prevTexBinding2D[kTexUnitsTracked] = {};   // 单元 0-9（末尾统一还原）
     for (int u = 0; u < kTexUnitsTracked; ++u) {
         glActiveTexture(GL_TEXTURE0 + u);
         glGetIntegerv(GL_TEXTURE_BINDING_2D, &prevTexBinding2D[u]);
@@ -1966,11 +1984,13 @@ PF_Err renderFrame(PF_InData* in_data, PF_OutData* out_data,
     // 在「shader 不采输入」时不为它上传整帧——那条路径由 CPU 侧按源帧 alpha 缩放读回
     //（needCpuAlpha），单元 0 绑 1×1 不透明白使 GL 收口成为恒等。
     const bool shaderReadsInput = glsl::inputLayerNeeded(srcForInput);
+    // @maskSource：输出不再被输入 alpha 收口（蒙版当数据源，可画到蒙版外）。
+    const bool maskSourced = glsl::parseMaskSource(srcForInput);
     const bool needInputTex = shaderReadsInput;
     // inputSolid 的覆盖范围由 SMART_PRE_RENDER 侧把关（检出范围必须覆盖整幅画面才采信），
     // 这里只决定「是否省掉 CPU 侧 alpha 收口」。
     const bool inputOpaque = inputSolid;
-    const bool needCpuAlpha = !needInputTex && !inputOpaque;
+    const bool needCpuAlpha = !needInputTex && !inputOpaque && !maskSourced;
 
     // —— 输入像素：AE ARGB(8/16/32bit) → RGBA float 上传 ——
     // PF_Pixel 内存序 A R G B；GL 需要 R G B A。
@@ -2021,6 +2041,20 @@ PF_Err renderFrame(PF_InData* in_data, PF_OutData* out_data,
         GLint uLightDir = -1;
         GLint uLightColor = -1;
         GLint uLightParams = -1;
+        // 蒙版本内置（数组查首元素；-1 = shader 未使用，整块跳过）
+        GLint iMask = -1;
+        GLint uMaskCount = -1;
+        GLint uMaskTruncated = -1;
+        GLint uMaskMode = -1;
+        GLint uMaskInverted = -1;
+        GLint uMaskOpacity = -1;
+        GLint uMaskFeather = -1;
+        GLint uMaskExpansion = -1;
+        GLint uMaskClosed = -1;
+        GLint uMaskVertexCount = -1;
+        GLint uMaskVertices = -1;
+        GLint uMaskInTangent = -1;
+        GLint uMaskOutTangent = -1;
         // 迭代趟内置：iPrev 采样上一趟输出（单元 4）；
         // uIter/uIterCount 供 shader 区分初始化趟与步进趟。两趟共用同一结构
         // （迭代趟与主趟各持一份，见 ProgEntry）。
@@ -2142,6 +2176,19 @@ PF_Err renderFrame(PF_InData* in_data, PF_OutData* out_data,
         locOut.uLightDir = glGetUniformLocation(prog, "uLightDir[0]");
         locOut.uLightColor = glGetUniformLocation(prog, "uLightColor[0]");
         locOut.uLightParams = glGetUniformLocation(prog, "uLightParams[0]");
+        locOut.iMask = glGetUniformLocation(prog, "iMask");
+        locOut.uMaskCount = glGetUniformLocation(prog, "uMaskCount");
+        locOut.uMaskTruncated = glGetUniformLocation(prog, "uMaskTruncated");
+        locOut.uMaskMode = glGetUniformLocation(prog, "uMaskMode[0]");
+        locOut.uMaskInverted = glGetUniformLocation(prog, "uMaskInverted[0]");
+        locOut.uMaskOpacity = glGetUniformLocation(prog, "uMaskOpacity[0]");
+        locOut.uMaskFeather = glGetUniformLocation(prog, "uMaskFeather[0]");
+        locOut.uMaskExpansion = glGetUniformLocation(prog, "uMaskExpansion[0]");
+        locOut.uMaskClosed = glGetUniformLocation(prog, "uMaskClosed[0]");
+        locOut.uMaskVertexCount = glGetUniformLocation(prog, "uMaskVertexCount[0]");
+        locOut.uMaskVertices = glGetUniformLocation(prog, "uMaskVertices[0]");
+        locOut.uMaskInTangent = glGetUniformLocation(prog, "uMaskInTangent[0]");
+        locOut.uMaskOutTangent = glGetUniformLocation(prog, "uMaskOutTangent[0]");
         // 用户 uniform：按传入的 uniforms 列表查询（若有）
         if (uniforms && !uniforms->empty()) {
             locOut.userSlots.resize(uniforms->size());
@@ -2429,6 +2476,8 @@ PF_Err renderFrame(PF_InData* in_data, PF_OutData* out_data,
     static MapTexState s_histTex[glsl::kMaxHistory];   // I2a 输入历史（单元 5..8）
     static GLuint s_blackTex = 0;          // 共享 1×1 黑透明兜底纹理
     static GLuint s_whiteTex = 0;          // 共享 1×1 不透明白（alpha = 1）兜底纹理
+    static GLuint s_maskTex = 0;           // iMask 覆盖度（单元 9，单通道 8bit 纹理）
+    static A_long s_maskTexW = 0, s_maskTexH = 0;
     // 兜底黑纹按需创建：不能只在**映射图层**的"声明了但无数据"
     // 分支里创建，而输入历史分支也依赖它（无数据 / 检出失败时绑黑）——那里写的是"黑纹已存在
     // 才绑"的条件分支。于是本进程若从未有过"声明了映射图层但用户选 <none>"的帧，s_blackTex
@@ -2457,6 +2506,10 @@ PF_Err renderFrame(PF_InData* in_data, PF_OutData* out_data,
         if (glCtxCacheReclaimOk(prevSeenGlCtxGen, glTextureIdentityOk(s_whiteTex, 1, 1)))
             glDeleteTextures(1, &s_whiteTex);
         s_whiteTex = 0;
+        if (glCtxCacheReclaimOk(prevSeenGlCtxGen, glTextureIdentityOk(s_maskTex, s_maskTexW, s_maskTexH)))
+            glDeleteTextures(1, &s_maskTex);
+        s_maskTex = 0;
+        s_maskTexW = 0; s_maskTexH = 0;
     }
     // 1×1 单色兜底纹理（黑透明 / 不透明白共用一份创建逻辑，别再各写一份）
     auto ensure1x1Tex = [&](GLuint& tex, float r, float g, float b, float a) {
@@ -2588,6 +2641,55 @@ PF_Err renderFrame(PF_InData* in_data, PF_OutData* out_data,
         }
     }
     rfLog("rf-hist-tex-done", 0);
+
+    // —— 蒙版覆盖度纹理（iMask，纹理单元 9）——
+    // 仅当两趟任一 link 后 location >= 0 才绑；覆盖度来自 aeMasks.cpp（仅当前层蒙版，
+    // top-down）。与 iChannel0 同款翻转：源第 0 行（顶行）→ 纹理 t=1。
+    // 无蒙版/无覆盖度（AEGP/流失败或无有效蒙版）→ 绑 1×1 不透明白，语义是“无蒙版覆盖”。
+    // 覆盖度是图层全分辨率（in_data 宽高）；vUv 是 0..1 归一坐标，非 1:1 渲染目标也按 UV 采样。
+    const bool needMaskTex = entry->uloc.iMask >= 0 || entry->ulocIter.iMask >= 0;
+    if (needMaskTex) {
+        glActiveTexture(GL_TEXTURE9);
+        glPixelStorei(GL_UNPACK_ALIGNMENT, 1);   // 单通道紧密行；不依赖输入纹理是否上传
+        const bool maskCoverageOk = masks && masks->hasCoverage();
+        if (maskCoverageOk) {
+            const int mw = masks->coverageW;
+            const int mh = masks->coverageH;
+            static std::vector<unsigned char> s_maskBytes;
+            s_maskBytes.resize((size_t)mw * (size_t)mh);
+            for (int y = 0; y < mh; ++y) {
+                const float* row = &masks->coverage[(size_t)(mh - 1 - y) * (size_t)mw];
+                unsigned char* dst = &s_maskBytes[(size_t)y * (size_t)mw];
+                for (int x = 0; x < mw; ++x) {
+                    float v = row[x];
+                    if (v < 0.0f) v = 0.0f;
+                    if (v > 1.0f) v = 1.0f;
+                    dst[x] = (unsigned char)(v * 255.0f + 0.5f);
+                }
+            }
+            if (!s_maskTex) {
+                glGenTextures(1, &s_maskTex);
+                glBindTexture(GL_TEXTURE_2D, s_maskTex);
+                glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MIN_FILTER, GL_LINEAR);
+                glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MAG_FILTER, GL_LINEAR);
+                glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_WRAP_S, GL_CLAMP_TO_EDGE);
+                glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_WRAP_T, GL_CLAMP_TO_EDGE);
+            }
+            glBindTexture(GL_TEXTURE_2D, s_maskTex);
+            if (s_maskTexW != mw || s_maskTexH != mh) {
+                glTexImage2D(GL_TEXTURE_2D, 0, GL_R8, mw, mh, 0,
+                             GL_RED, GL_UNSIGNED_BYTE, s_maskBytes.data());
+                s_maskTexW = mw; s_maskTexH = mh;
+            } else {
+                glTexSubImage2D(GL_TEXTURE_2D, 0, 0, 0, mw, mh,
+                                GL_RED, GL_UNSIGNED_BYTE, s_maskBytes.data());
+            }
+            rfLog("rf-mask-tex", 1);
+        } else {
+            ensureWhiteTex();
+            rfLog("rf-mask-tex", 0);
+        }
+    }
     perf.markMap();
 
     // —— quad 缓冲 ——
@@ -2676,6 +2778,7 @@ PF_Err renderFrame(PF_InData* in_data, PF_OutData* out_data,
         for (int hi = 0; hi < glsl::kMaxHistory; ++hi) {
             if (L.iHistoryN[hi] >= 0) glUniform1i(L.iHistoryN[hi], 5 + hi);
         }
+        if (L.iMask >= 0) glUniform1i(L.iMask, 9);
         if (L.uTime >= 0) {
             // 防除零：time_scale 可能为 0（某些 AE 状态下），NaN/Inf 传给 GL 驱动会崩溃
             float timeScale = (float)in_data->time_scale;
@@ -2758,6 +2861,25 @@ PF_Err renderFrame(PF_InData* in_data, PF_OutData* out_data,
             if (L.uLightParams >= 0) {
                 glUniform4fv(L.uLightParams, kMaxLights, lights ? lights->params : kZeroV4);
             }
+        }
+        // —— 蒙版数据（aeMasks.h）：蒙版数/截断 + 全数组连续上传 ——
+        // masks 为空时全零、iMask 绑白（见上方纹理段）；未使用的变量 location=-1 跳过。
+        if (L.uMaskCount >= 0) glUniform1f(L.uMaskCount, masks ? masks->count : 0.0f);
+        if (L.uMaskTruncated >= 0) glUniform1f(L.uMaskTruncated, masks ? masks->truncated : 0.0f);
+        {
+            static const float kZeroMask4[kMaxMasks] = {};
+            static const float kZeroMaskFeather[kMaxMasks * 2] = {};
+            static const float kZeroMaskVertices[kMaxMaskVerts * 2] = {};
+            if (L.uMaskMode >= 0) glUniform1fv(L.uMaskMode, kMaxMasks, masks ? masks->mode : kZeroMask4);
+            if (L.uMaskInverted >= 0) glUniform1fv(L.uMaskInverted, kMaxMasks, masks ? masks->inverted : kZeroMask4);
+            if (L.uMaskOpacity >= 0) glUniform1fv(L.uMaskOpacity, kMaxMasks, masks ? masks->opacity : kZeroMask4);
+            if (L.uMaskFeather >= 0) glUniform2fv(L.uMaskFeather, kMaxMasks, masks ? masks->feather : kZeroMaskFeather);
+            if (L.uMaskExpansion >= 0) glUniform1fv(L.uMaskExpansion, kMaxMasks, masks ? masks->expansion : kZeroMask4);
+            if (L.uMaskClosed >= 0) glUniform1fv(L.uMaskClosed, kMaxMasks, masks ? masks->closed : kZeroMask4);
+            if (L.uMaskVertexCount >= 0) glUniform1fv(L.uMaskVertexCount, kMaxMasks, masks ? masks->vertexCount : kZeroMask4);
+            if (L.uMaskVertices >= 0) glUniform2fv(L.uMaskVertices, kMaxMaskVerts, masks ? masks->vertices : kZeroMaskVertices);
+            if (L.uMaskInTangent >= 0) glUniform2fv(L.uMaskInTangent, kMaxMaskVerts, masks ? masks->inTangent : kZeroMaskVertices);
+            if (L.uMaskOutTangent >= 0) glUniform2fv(L.uMaskOutTangent, kMaxMaskVerts, masks ? masks->outTangent : kZeroMaskVertices);
         }
 
         // —— 用户槽位 uniform（实现见外层 uploadUserSlots，此处默认值上传）——

@@ -10,8 +10,7 @@
     // 语义（与 mediaReaders.js 面板侧链路口径一致）：
     //   · 输入 data URL，输出 JPEG data URL
     //   · 宽度 > MAX_W 或高度 > MAX_H 时按 min(MAX_W/w, MAX_H/h) 等比缩放
-    //   · **已是 JPEG 且未超尺寸 → 原样返回，不重编码**（避免二次有损；
-    //     用户上传图片链并入本单点，首发图片可能是 JPEG；工具链输入是 AE 截图 PNG，不受影响）
+    //   · 未请求网格且未超尺寸的 JPEG 直接透传，避免二次有损压缩。
     //   · 画布铺白底（PNG 可带 alpha，JPEG 不支持 → 与既有行为一致）
     //   · 任何失败（Image 加载失败 / canvas 不可用 / toDataURL 抛错）→ 原样返回输入，绝不阻断链路
     var MAX_W = 4096;
@@ -26,7 +25,7 @@
     // 单个 data URL → JPEG data URL。无 DOM（纯数据环境）时原样返回，不抛错。
     // 详细版返回 {url, width, height, converted}：width/height 是**转码后**的像素尺寸
     //（未转换时为 0），供调用方记账——外部 AI 需要据此知道图有没有被 4K 上限缩过。
-    function transcodeDetailed(dataUrl) {
+    function transcodeDetailed(dataUrl, gridSize) {
         return new Promise(function (resolve) {
             function passthrough() { resolve({ url: dataUrl, width: 0, height: 0, converted: false }); }
             if (typeof dataUrl !== 'string' || dataUrl.indexOf('data:image/') !== 0) { passthrough(); return; }
@@ -41,18 +40,15 @@
                     var w = img.naturalWidth || img.width || 0;
                     var h = img.naturalHeight || img.height || 0;
                     if (!w || !h) { passthrough(); return; }
-                    // 已是 JPEG 且未超尺寸：原样返回，不重编码（避免二次有损）。与
-                    // transcodeImageFields 的「只认 PNG、不重编码 JPEG」同一条纪律；
-                    // 用户上传图片链并入本单点（首发图片可能是 JPEG），需要它。
-                    // 超尺寸的 JPEG 仍走下面缩放（缩放本身就是重编码，无法避免）。
-                    if (/^data:image\/jpe?g/i.test(dataUrl) && w <= MAX_W && h <= MAX_H) {
+                    if (!gridSize && /^data:image\/jpe?g/i.test(dataUrl) && w <= MAX_W && h <= MAX_H) {
                         passthrough();
                         return;
                     }
+                    var sourceW = w, sourceH = h;
                     if (w > MAX_W || h > MAX_H) {
                         var scale = Math.min(MAX_W / w, MAX_H / h);
-                        w = Math.round(w * scale);
-                        h = Math.round(h * scale);
+                        w = Math.max(1, Math.round(w * scale));
+                        h = Math.max(1, Math.round(h * scale));
                     }
                     var c = global.document.createElement('canvas');
                     c.width = w; c.height = h;
@@ -60,7 +56,16 @@
                     ctx.fillStyle = '#FFFFFF';
                     ctx.fillRect(0, 0, w, h);
                     ctx.drawImage(img, 0, 0, w, h);
-                    resolve({ url: c.toDataURL('image/jpeg', QUALITY), width: w, height: h, converted: true });
+                    var annotated = gridSize && global.AECoordinateGrid.draw(ctx,
+                        { x: 0, y: 0, width: w, height: h }, { x: 0, y: 0, width: sourceW, height: sourceH }, gridSize);
+                    var url = c.toDataURL('image/jpeg', QUALITY);
+                    if (!url || url === 'data:,') { passthrough(); return; }
+                    var result = { url: url, width: w, height: h, converted: true };
+                    if (annotated) {
+                        result.sourceWidth = sourceW;
+                        result.sourceHeight = sourceH;
+                    }
+                    resolve(result);
                 } catch (e) {
                     passthrough();   // 转换失败，回退原始 data URL
                 }

@@ -46,8 +46,13 @@ if exist "!BUNDLED_NODE!" (
         set NEED_NODE=1
     ) else (
         for /f "delims=" %%i in ('""!BUNDLED_NODE!" -v 2^>nul"') do set NODE_VER=%%i
-        echo   [OK] Node.js ^(bundled^) -- !NODE_VER!
-        set /a PASS+=2
+        if "!NODE_VER!"=="v22.24.0" (
+            echo   [OK] Node.js ^(bundled^) -- !NODE_VER!
+            set /a PASS+=2
+        ) else (
+            echo   [WARN] Expected bundled Node.js v22.24.0, found !NODE_VER!
+            set NEED_NODE=1
+        )
     )
 ) else (
     where node >nul 2>nul
@@ -394,28 +399,29 @@ echo.
 
 :: --- Node.js (download to vendor\) ---
 if !NEED_NODE!==1 (
-    echo [Fix] Downloading Node.js v22.23.2 to vendor\node\...
+    echo [Fix] Downloading Node.js v22.24.0 to vendor\node\...
     rem Pin the zip SHA256: official nodejs.org value; npmmirror serves the same zip, so both sources share it
-    set "DL_EXPECTED_SHA256=1177b4137ba5adaa56354ae40f1080c7450e8ae09cecb47da459d1c52ac99f97"
-    set "DL_URL=https://nodejs.org/dist/v22.23.2/node-v22.23.2-win-x64.zip"
-    set "DL_FILE=%TEMP%\node-v22.23.2-win-x64.zip"
+    set "DL_EXPECTED_SHA256=4263b6f719b291ceec663d4416100e745429f3981e76eb97d362409e635e3366"
+    set "DL_URL=https://nodejs.org/dist/v22.24.0/node-v22.24.0-win-x64.zip"
+    set "DL_FILE=%TEMP%\node-v22.24.0-win-x64.zip"
     call :DownloadFile
     if !DL_OK!==0 (
         echo   [Mirror] Trying npmmirror.com...
-        set "DL_URL=https://npmmirror.com/mirrors/node/v22.23.2/node-v22.23.2-win-x64.zip"
-        set "DL_FILE=%TEMP%\node-v22.23.2-win-x64.zip"
+        set "DL_URL=https://npmmirror.com/mirrors/node/v22.24.0/node-v22.24.0-win-x64.zip"
+        set "DL_FILE=%TEMP%\node-v22.24.0-win-x64.zip"
         call :DownloadFile
     )
     if !DL_OK!==1 (
         echo   Extracting...
         powershell -Command "Expand-Archive -Path '!DL_FILE!' -DestinationPath '%TEMP%\node-tmp' -Force"
         if not exist "!REPO_ROOT!\vendor\node" mkdir "!REPO_ROOT!\vendor\node"
-        copy /Y "%TEMP%\node-tmp\node-v22.23.2-win-x64\node.exe" "!REPO_ROOT!\vendor\node\node.exe" >nul
-        if exist "%TEMP%\node-tmp\node-v22.23.2-win-x64\LICENSE" copy /Y "%TEMP%\node-tmp\node-v22.23.2-win-x64\LICENSE" "!REPO_ROOT!\vendor\node\LICENSE" >nul
+        copy /Y "%TEMP%\node-tmp\node-v22.24.0-win-x64\node.exe" "!REPO_ROOT!\vendor\node\node.exe" >nul
+        if exist "%TEMP%\node-tmp\node-v22.24.0-win-x64\LICENSE" copy /Y "%TEMP%\node-tmp\node-v22.24.0-win-x64\LICENSE" "!REPO_ROOT!\vendor\node\LICENSE" >nul
         del "!DL_FILE!" 2>nul
         rmdir /S /Q "%TEMP%\node-tmp" 2>nul
-        if exist "!REPO_ROOT!\vendor\node\node.exe" (
-            echo   [OK] Node.js v22.23.2 installed to vendor\node\
+        powershell -NoProfile -Command "if ((Get-FileHash -LiteralPath $env:BUNDLED_NODE -Algorithm SHA256 -ErrorAction Stop).Hash -ne 'f691be7921d1e32d13307f3ed4ef16958d2ea36b69586c5a51043cbd220ca825') { exit 1 }"
+        if not errorlevel 1 (
+            echo   [OK] Node.js v22.24.0 installed to vendor\node\
             set NEED_NODE=0
         ) else (
             echo   [FAIL] Extraction failed
@@ -449,7 +455,7 @@ if !NEED_NODE_UPGRADE!==1 (
             )
         )
     ) else (
-        start "" "https://nodejs.org/dist/v22.23.2/node-v22.23.2-x64.msi"
+        start "" "https://nodejs.org/dist/v22.24.0/node-v22.24.0-x64.msi"
         echo   Download page opened. Please install manually.
     )
     echo.

@@ -18,7 +18,11 @@
     var _entered = false;
     var _previewStageOriginalParent = null;
     var _logInitialized = false;
-    var _settingsInitialized = false;
+    var _toolGroups = [];
+    var _collapsedGroups = Object.create(null);
+    var _toolCountNode = null;
+    var _watchedRegistry = null;
+    var _unwatchRegistry = null;
 
     function el(id) { return document.getElementById(id); }
 
@@ -78,6 +82,8 @@
     function exit() {
         if (!_entered) return;
         _entered = false;
+        stopWatchingToolRegistry();
+        _toolCountNode = null;
 
         var agentPanel = el('agentPanel');
         if (agentPanel) agentPanel.classList.remove('ext-mode-active');
@@ -159,6 +165,15 @@
 
     // ── 管理台初始化（tab 切换一次性绑定）──
     function initConsole() {
+        var consolePanel = el('extConsole');
+        if (consolePanel && !consolePanel._extResize && typeof ResizeObserver === 'function') {
+            consolePanel._extResize = new ResizeObserver(function (entries) {
+                var width = entries[0].contentRect.width;
+                consolePanel.classList.toggle('is-compact', width < 500);
+                consolePanel.classList.toggle('is-narrow', width < 392);
+            });
+            consolePanel._extResize.observe(consolePanel);
+        }
         var tabs = el('extTabs');
         if (tabs && !tabs._extBound) {
             tabs._extBound = true;
@@ -169,7 +184,10 @@
                 var btns = tabs.querySelectorAll('.ext-tab');
                 for (var i = 0; i < btns.length; i++) {
                     btns[i].classList.toggle('active', btns[i] === btn);
+                    btns[i].setAttribute('aria-pressed', btns[i] === btn ? 'true' : 'false');
                 }
+                var filter = el('extToolFilter');
+                if (filter) filter.hidden = tab !== 'settings';
                 var panes = { log: el('extTabLog'), review: el('extTabReview'), settings: el('extTabSettings') };
                 var keys = Object.keys(panes);
                 for (var j = 0; j < keys.length; j++) {
@@ -188,22 +206,60 @@
             }
         }
         renderLogTab();
+        if (el('extTabSettings') && !el('extTabSettings').hidden) renderSettingsTab();
+        if (el('extTabReview') && !el('extTabReview').hidden) renderReviewTab();
     }
 
     // ── 状态卡 ──
+    function countExternalTools() {
+        try {
+            if (global.AEExternal && global.AEExternal.tools) {
+                return global.AEExternal.tools.buildExternalToolDefs().length;
+            }
+        } catch (_) {}
+        return 0;
+    }
+
+    function refreshToolCount() {
+        if (!_toolCountNode) return;
+        _toolCountNode.textContent = AEI18n.t('对外工具: ') + countExternalTools();
+    }
+
+    function watchToolRegistry() {
+        var registry = global.AE_LLM && global.AE_LLM.toolRegistry;
+        if (!registry || typeof registry.onChange !== 'function' || registry === _watchedRegistry) return;
+        stopWatchingToolRegistry();
+        var off;
+        try {
+            off = registry.onChange(refreshToolCount);
+        } catch (e) {
+            console.warn('[ext-view] 工具注册表订阅失败: ' + (e && e.message));
+            return;
+        }
+        _watchedRegistry = registry;
+        _unwatchRegistry = (typeof off === 'function') ? off : null;
+    }
+
+    function stopWatchingToolRegistry() {
+        if (typeof _unwatchRegistry === 'function') {
+            try { _unwatchRegistry(); } catch (_) {}
+        }
+        _unwatchRegistry = null;
+        _watchedRegistry = null;
+    }
+
     function renderStatusCard() {
         var card = el('extStatusCard');
         if (!card) return;
+        _toolCountNode = null;
         var policy = global.AEExternal && global.AEExternal.policy;
         var bc = global.AEExternal && global.AEExternal.bridgeClient;
         if (!policy || !bc) return;
+        watchToolRegistry();
 
         var active = policy.isActive();
         var connected = bc.isConnected();
-        var toolsCount = 0;
-        try {
-            if (global.AEExternal.tools) toolsCount = global.AEExternal.tools.buildExternalToolDefs().length;
-        } catch (_) {}
+        var toolsCount = countExternalTools();
 
         card.innerHTML = '';
         var doc = document;
@@ -216,8 +272,10 @@
         cb.className = 'switch-input';
         cb.checked = active;
         cb.addEventListener('change', function () {
+            var focused = document.activeElement === cb;
             policy.setActive(cb.checked);
             renderStatusCard();
+            if (focused) card.querySelector('.ext-master-toggle input').focus({ preventScroll: true });
         });
         var slider = doc.createElement('span');
         slider.className = 'switch-slider';
@@ -229,13 +287,21 @@
         card.appendChild(toggleLabel);
 
         // Bridge 状态
-        card.appendChild(makeDot(connected, 'Bridge'));
+        var summary = doc.createElement('div');
+        summary.className = 'ext-status-summary';
+        var bridge = makeDot(connected, 'Bridge');
+        bridge.title = connected ? AEI18n.t('已连接') : AEI18n.t('未连接');
+        bridge.setAttribute('aria-label', 'Bridge ' + bridge.title);
+        summary.appendChild(bridge);
         // 授权状态
-        card.appendChild(makeDot(active, active ? AEI18n.t('已授权') : AEI18n.t('未授权')));
+        summary.appendChild(makeDot(active, active ? AEI18n.t('已授权') : AEI18n.t('未授权')));
         // 工具数
         var toolSpan = doc.createElement('span');
+        toolSpan.className = 'ext-tool-count';
         toolSpan.textContent = AEI18n.t('对外工具: ') + toolsCount;
-        card.appendChild(toolSpan);
+        _toolCountNode = toolSpan;
+        summary.appendChild(toolSpan);
+        card.appendChild(summary);
         // 档位滚轮（靠右，CSS margin-left:auto 顶到行尾）：显示与调整收成同一个控件，
         // 显示与调整都在同一控件内，无需「状态卡文字回显 + 设置页下拉」两处维护
         card.appendChild(makeTierSlider(policy));
@@ -262,9 +328,10 @@
         var label = doc.createElement('span');
         label.className = 'perm-slider-label';
         label.textContent = AEI18n.t('权限');
-        var slot = doc.createElement('div');
+        var slot = doc.createElement('button');
+        slot.type = 'button';
         slot.className = 'thinking-slot';
-        var strip = doc.createElement('div');
+        var strip = doc.createElement('span');
         strip.className = 'thinking-strip';
         for (var i = 0; i < TIER_LEVELS.length; i++) {
             var item = doc.createElement('span');
@@ -275,6 +342,7 @@
         }
         slot.appendChild(strip);   // slot 里必须挂 strip，否则滚轮窗口是空白（单测曾抓住这行漏写）
         function paint(tier) {
+            slot.setAttribute('aria-label', label.textContent + ' ' + TIER_LABELS[TIER_LEVELS[tierIndexOf(tier)]]);
             strip.style.transform = 'translateY(' + (-tierIndexOf(tier) * TIER_ITEM_H) + 'px)';
         }
         paint(policy.getTier());
@@ -294,9 +362,7 @@
 
     function makeDot(on, label) {
         var wrap = document.createElement('span');
-        wrap.style.display = 'inline-flex';
-        wrap.style.alignItems = 'center';
-        wrap.style.gap = '4px';
+        wrap.className = 'ext-status-signal';
         var dot = document.createElement('span');
         dot.className = 'ext-dot ' + (on ? 'on' : 'off');
         var text = document.createElement('span');
@@ -324,6 +390,7 @@
     }
 
     var _logList = null;      // 日志滚动列表容器（增量渲染挂点）
+    var _logResize = null;
     var _logCount = null;     // 底栏计数标签
     var _logEmptyEl = null;   // 空态占位符引用（O(1) 移除——勿在增量路径 querySelector 全树扫描）
     var _logDirty = false;    // 非当前 tab 期间有新日志 → 切回时全量重建
@@ -353,7 +420,23 @@
         return b;
     }
 
+    function logSource(e) {
+        var channel = e.transport === 'http' ? 'HTTP' : (e.transport === 'stdio' ? 'stdio' : '');
+        var name = e.clientName || AEI18n.t('未知来源');
+        return channel ? name + ' · ' + channel : name;
+    }
+
+    function logOrigin(e) {
+        var sep = AEI18n.punct('：', ': ');
+        return AEI18n.t('来源') + sep + logSource(e) +
+            (e.clientId ? ' · ' + AEI18n.t('客户端 ID') + sep + e.clientId : '');
+    }
+
     function buildLogDetail(detail, e) {
+        var origin = document.createElement('div');
+        origin.className = 'ext-log-origin';
+        origin.textContent = logOrigin(e);
+        detail.appendChild(origin);
         detail.appendChild(ioBlock(AEI18n.t('输入'), e.input));
         detail.appendChild(ioBlock(AEI18n.t('输出'), e.output));
         if (e.error) detail.appendChild(ioBlock(AEI18n.t('错误'), e.error));
@@ -364,16 +447,31 @@
         var item = document.createElement('div');
         item.className = 'ext-log-item';
 
-        var row = document.createElement('div');
+        var row = document.createElement('button');
+        row.type = 'button';
         row.className = 'ext-log-row';
+        row.setAttribute('aria-expanded', 'false');
         row.title = AEI18n.t('点击展开/收起输入输出详情');
         var caret = document.createElement('span');
         caret.className = 'ext-log-caret';
         caret.textContent = '▶';
         var time = document.createElement('span'); time.className = 'ext-log-time'; time.textContent = fmtTime(e.ts);
-        var tool = document.createElement('span'); tool.className = 'ext-log-tool'; tool.textContent = e.tool || '?';
-        var client = document.createElement('span'); client.className = 'ext-log-client'; client.textContent = e.clientId || '';
-        row.appendChild(caret); row.appendChild(time); row.appendChild(tool); row.appendChild(client);
+        var tool = document.createElement('span');
+        tool.className = 'ext-log-tool';
+        tool.textContent = e.tool === 'executeExtendScript' ? (e.action || 'Action') : (e.tool || '?');
+        tool.title = tool.textContent;
+        var source = document.createElement('span');
+        source.className = 'ext-log-source';
+        source.textContent = logSource(e);
+        source.title = logOrigin(e);
+        row.appendChild(caret); row.appendChild(time); row.appendChild(tool); row.appendChild(source);
+        if (e.clientId) {
+            var client = document.createElement('span');
+            client.className = 'ext-log-client';
+            client.textContent = e.clientId;
+            client.title = e.clientId;
+            row.appendChild(client);
+        }
         // 确认留痕标记：granted=已确认 / skipped=客户端不支持确认但放行
         if (e.confirm === 'skipped' || e.confirm === 'granted') {
             var cm = document.createElement('span');
@@ -397,6 +495,7 @@
         var built = false;
         row.addEventListener('click', function () {
             var open = item.classList.toggle('open');
+            row.setAttribute('aria-expanded', String(open));
             detail.hidden = !open;
             if (open && !built) {
                 built = true;
@@ -436,7 +535,7 @@
         if (dl && typeof dl.redact === 'function') {
             try { return dl.redact(text); } catch (_) {}
         }
-        return '⚠ 脱敏未启用（redact 不可用），以下内容未过滤敏感信息\n' + text;
+        return '⚠ ' + AEI18n.t('脱敏未启用（redact 不可用），以下内容未过滤敏感信息') + '\n' + text;
     }
 
     // 复制全部日志（含输入输出详情；外发文本先脱敏）
@@ -448,24 +547,37 @@
             if (global.AEToast) global.AEToast.show(AEI18n.t('暂无日志可复制'), 'warn');
             return;
         }
-        var lines = ['=== AS_ExtP 外部调用日志（' + log.length + ' 条）==='];
+        var lines = ['=== ' + AEI18n.t('AS_ExtP 外部调用日志（{n} 条）', { n: log.length }) + '==='];
         for (var i = 0; i < log.length; i++) {
             var e = log[i];
             var head = '[' + fmtDateTime(e.ts) + '] ' + (e.tool || '?') +
-                (e.clientId ? ' — ' + e.clientId : '') +
+                ' — ' + logOrigin(e) +
                 ' — ' + (e.ok ? 'OK' : 'ERR') + ' — ' + (e.durationMs || 0) + 'ms';
-            if (e.confirm === 'skipped') head += ' — [放行]';
-            else if (e.confirm === 'granted') head += ' — [已确认]';
+            if (e.confirm === 'skipped') head += ' — [' + AEI18n.t('放行') + ']';
+            else if (e.confirm === 'granted') head += ' — [' + AEI18n.t('已确认') + ']';
             lines.push(head);
-            lines.push('  输入: ' + (e.input || '（空）'));
-            lines.push('  输出: ' + (e.output || '（空）'));
-            if (e.error) lines.push('  错误: ' + e.error);
+            lines.push('  ' + AEI18n.t('输入') + ': ' + (e.input || AEI18n.t('（空）')));
+            lines.push('  ' + AEI18n.t('输出') + ': ' + (e.output || AEI18n.t('（空）')));
+            if (e.error) lines.push('  ' + AEI18n.t('错误') + ': ' + e.error);
         }
         if (copyTextToClipboard(redactForCopy(lines.join('\n')))) {
             if (global.AEToast) global.AEToast.success(AEI18n.t('已复制 ') + log.length + AEI18n.t(' 条日志（含详情）'));
         } else {
             if (global.AEToast) global.AEToast.error(AEI18n.t('复制失败（剪贴板不可用）'));
         }
+    }
+
+    function logIconButton(action, label) {
+        var button = document.createElement('button');
+        button.type = 'button';
+        button.className = 'ext-log-action ext-log-' + action;
+        button.setAttribute('aria-label', label);
+        button.title = label;
+        var shape = action === 'copy'
+            ? '<rect x="8" y="8" width="12" height="13" rx="2"/><path d="M15 5V4a1 1 0 0 0-1-1H5a2 2 0 0 0-2 2v9a1 1 0 0 0 1 1h1"/>'
+            : '<path d="M3 6h18M9 6V3h6v3M5 6l1 13a2 2 0 0 0 2 2h8a2 2 0 0 0 2-2l1-13M10 10v7m4-7v7"/>';
+        button.innerHTML = '<svg aria-hidden="true" width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linecap="round" stroke-linejoin="round">' + shape + '</svg>';
+        return button;
     }
 
     // 全量重建（进入外接模式 / 切回日志 tab / 清空后）
@@ -483,23 +595,27 @@
             _logList = document.createElement('div');
             _logList.className = 'ext-log-list';
             pane.appendChild(_logList);
+            if (typeof ResizeObserver === 'function') {
+                if (_logResize) _logResize.disconnect();
+                _logResize = new ResizeObserver(function (entries) {
+                    var list = entries[0].target;
+                    var width = entries[0].contentRect.width;
+                    list.classList.toggle('is-compact', width < 475);
+                    list.classList.toggle('is-narrow', width < 345);
+                });
+                _logResize.observe(_logList);
+            }
 
             var bar = document.createElement('div');
             bar.className = 'ext-log-toolbar';
             _logCount = document.createElement('span');
             _logCount.className = 'ext-log-count';
             bar.appendChild(_logCount);
-            var copyBtn = document.createElement('button');
-            copyBtn.type = 'button';
-            copyBtn.className = 'btn secondary';
-            copyBtn.textContent = AEI18n.t('复制日志');
+            var copyBtn = logIconButton('copy', AEI18n.t('复制日志'));
             copyBtn.title = AEI18n.t('复制全部日志（含输入输出详情）');
             copyBtn.addEventListener('click', copyAllLogs);
             bar.appendChild(copyBtn);
-            var clearBtn = document.createElement('button');
-            clearBtn.type = 'button';
-            clearBtn.className = 'btn secondary';
-            clearBtn.textContent = AEI18n.t('清空日志');
+            var clearBtn = logIconButton('clear', AEI18n.t('清空日志'));
             clearBtn.addEventListener('click', function () {
                 bc.clearCallLog();
                 renderLogTab();
@@ -557,7 +673,8 @@
         var records = [];
         for (var i = log.length - 1; i >= 0; i--) {
             var e = log[i];
-            var meta = fmtTime(e.ts) + ' ' + (e.clientId || '') + (e.ok ? '' : AEI18n.t(' · 失败'));
+            var meta = fmtTime(e.ts) + ' ' + logSource(e) + (e.clientId ? ' · ' + e.clientId : '') +
+                (e.ok ? '' : AEI18n.t(' · 失败'));
             if (SUBMIT_TOOLS[e.tool]) {
                 records.push({ title: AEI18n.t('外部提交 → ') + e.tool, meta: meta });
             } else if (e.ok && (e.tool === 'script_manager' || e.tool === 'shader_library')
@@ -586,7 +703,65 @@
         return card;
     }
 
+    // 自定义工具保留原文。固定工具的中文模型说明仅在源语言或有译文时展示。
+    function toolHint(tool, group) {
+        if (!tool) return AEI18n.t('（未注册）');
+        var text = String(tool.shortDescription || tool.description || '');
+        if (group.dynamic || !/[\u3400-\u4dbf\u4e00-\u9fff]/.test(text)
+            || AEI18n.getLocale() === (AEI18n.SOURCE_LOCALE || 'zh-CN')) return text;
+        var translated = AEI18n.t(text);
+        return translated === text ? '' : translated;
+    }
+
     // ── 设置 tab ──
+    function setGroupFolded(item, folded) {
+        item.folded = folded;
+        item.card.classList.toggle('is-folded', folded);
+        item.button.setAttribute('aria-expanded', String(!folded));
+        item.button.title = folded ? AEI18n.t('展开分组') : AEI18n.t('收起分组');
+    }
+
+    function filterSettings() {
+        var pane = el('extTabSettings');
+        if (!pane) return;
+        var input = el('extToolSearch');
+        var query = (input && input.value || '').trim().toLowerCase();
+        var words = query ? query.split(/\s+/) : [];
+        var any = false;
+        _toolGroups.forEach(function (item) {
+            var groupMatch = words.every(word => item.label.includes(word));
+            var matches = 0;
+            item.rows.forEach(function (row) {
+                row.node.hidden = !groupMatch && !words.every(word => item.label.includes(word) || row.text.includes(word));
+                if (!row.node.hidden) matches++;
+            });
+            item.card.hidden = !groupMatch && !matches;
+            if (!item.card.hidden) any = true;
+            if (item.count) item.count.textContent = (query && matches < item.total ? matches + ' / ' : '') +
+                item.total + AEI18n.t(' 个工具');
+            setGroupFolded(item, !query && !!_collapsedGroups[item.id]);
+        });
+        pane._extEmpty.hidden = any;
+    }
+
+    function bindToolSearch(pane) {
+        var input = el('extToolSearch');
+        if (!input || input._extBound) return;
+        input._extBound = true;
+        function apply() {
+            filterSettings();
+            pane.scrollTop = 0;
+        }
+        input.addEventListener('input', apply);
+        input.addEventListener('keydown', function (e) {
+            if (e.key !== 'Escape' || e.isComposing || !input.value) return;
+            e.preventDefault();
+            e.stopPropagation();
+            input.value = '';
+            apply();
+        });
+    }
+
     function renderSettingsTab() {
         var pane = el('extTabSettings');
         if (!pane) return;
@@ -596,10 +771,8 @@
         if (!policy) return;
         pane.innerHTML = '';
 
-        // 档位原在本页顶部的基础卡里（下拉选择）——已收进状态卡右端的权限滚轮
-        //（与其他模式同款，显示与调整同点），本页只剩模块组卡片，不再自建基础卡
-
-        // ── 模块组卡片列表：组开关 + per-server + per-tool（三层）──
+        bindToolSearch(pane);
+        _toolGroups = [];
         var groupIds = Object.keys(policy.TOOL_GROUPS);
         for (var i = 0; i < groupIds.length; i++) {
             var gid = groupIds[i];
@@ -608,19 +781,31 @@
             var groupCard = document.createElement('div');
             groupCard.className = 'ext-settings-group' + (policy.isGroupEnabled(gid) ? '' : ' group-off');
 
-            // 组头：开关 + 组名 + 右侧说明 tag（开关复用 .toggle-wrap / .switch-slider 胶囊视觉）
+            // 分组展开状态与对外授权相互独立。
             var head = document.createElement('div');
             head.className = 'ext-settings-group-head';
+            var fold = document.createElement('button');
+            fold.type = 'button';
+            fold.className = 'ext-group-fold';
+            const item = { id: gid, label: group.label.toLowerCase(), card: groupCard, button: fold, rows: [] };
+            _toolGroups.push(item);
+            fold.addEventListener('click', function () {
+                setGroupFolded(item, !item.folded);
+                var input = el('extToolSearch');
+                if (!input || !input.value.trim()) _collapsedGroups[item.id] = item.folded;
+            });
             var headToggle = document.createElement('label');
             headToggle.className = 'ext-group-toggle toggle-wrap';
             var gcb = document.createElement('input');
             gcb.type = 'checkbox';
             gcb.className = 'switch-input';
+            gcb.setAttribute('aria-label', group.label);
             gcb.checked = policy.isGroupEnabled(gid);
             (function (groupId, card, chk) {
                 chk.addEventListener('change', function () {
                     policy.setGroupEnabled(groupId, chk.checked);
                     card.classList.toggle('group-off', !chk.checked);
+                    item.rows.forEach(row => { row.input.disabled = !chk.checked; });
                     renderStatusCard();
                 });
             })(gid, groupCard, gcb);
@@ -631,16 +816,18 @@
             gname.textContent = group.label;
             headToggle.appendChild(gcb);
             headToggle.appendChild(gslider);
-            headToggle.appendChild(gname);
-            head.appendChild(headToggle);
+            fold.appendChild(gname);
             var gtag = document.createElement('span');
             gtag.className = 'ext-group-tag';
-            // 动态组的 fixed 恒为空数组，按 fixed.length 会恒显示「0 个工具」（误导），故
-            // 两个分支都经 groupMemberNames 取实际成员数
-            gtag.textContent = group.gateway
-                ? AEI18n.t('网关默认关 · 服务器需逐个开启')
-                : groupMemberNames(gid, group).length + AEI18n.t(' 个工具');
-            head.appendChild(gtag);
+            var memberNames = group.gateway ? [] : groupMemberNames(gid, group);
+            if (group.gateway) gtag.textContent = AEI18n.t('网关默认关 · 服务器需逐个开启');
+            else {
+                item.count = gtag;
+                item.total = memberNames.length;
+            }
+            fold.appendChild(gtag);
+            head.appendChild(fold);
+            head.appendChild(headToggle);
             groupCard.appendChild(head);
 
             // 网关组：per-server 开关（三级第二层——组开后仍需逐 server 显式开启，双默认关）
@@ -661,11 +848,13 @@
                         var cfgCmd = String((serverCfgs[sid] && serverCfgs[sid].command) || '');
                         var schip = document.createElement('label');
                         schip.className = 'ext-tool-chip';
-                        schip.title = sid + (cfgCmd ? '：' + cfgCmd : '');
+                        schip.title = sid + (cfgCmd ? AEI18n.punct('：', ': ') + cfgCmd : '');
                         var scb = document.createElement('input');
                         scb.type = 'checkbox';
                         scb.className = 'switch-input';
                         scb.checked = policy.isServerEnabled(sid);
+                        scb.disabled = !gcb.checked;
+                        item.rows.push({ node: schip, input: scb, text: sid.toLowerCase() });
                         (function (serverId, chk) {
                             chk.addEventListener('change', function () {
                                 policy.setServerEnabled(serverId, chk.checked);
@@ -687,7 +876,6 @@
             // 组内 per-tool 开关（gateway 组为动态 mcp_*，走 per-server 开关不列 per-tool）——
             // 成员名单按组类型解析（见 groupMemberNames），循环体对三类组完全一致，流式自适应排布
             if (!group.gateway && registry) {
-                var memberNames = groupMemberNames(gid, group);
                 var toolList = document.createElement('div');
                 toolList.className = 'ext-tool-list';
                 if (memberNames.length === 0 && group.dynamic) {
@@ -701,7 +889,7 @@
                 for (var k = 0; k < memberNames.length; k++) {
                     var name = memberNames[k];
                     var tool = registry.get(name);
-                    var desc = tool ? String(tool.shortDescription || tool.description || '') : AEI18n.t('（未注册）');
+                    var desc = toolHint(tool, group);
                     var chip = document.createElement('label');
                     chip.className = 'ext-tool-chip';
                     // 默认关的工具（记忆写四件）勾选框天然是未勾态：在 title 里点明来由与恢复
@@ -709,10 +897,12 @@
                     var defaultOff = (typeof policy.isToolDisabled === 'function'
                         && policy.TOOL_DEFAULT_DISABLED && policy.TOOL_DEFAULT_DISABLED[name] === true
                         && policy.isToolDisabled(name)) ? AEI18n.t('（默认关：不对外提供，勾开即恢复）') : '';
-                    chip.title = name + (desc ? '：' + desc : '') + defaultOff;
+                    chip.title = name + (desc ? AEI18n.punct('：', ': ') + desc : '') + defaultOff;
                     var tcb = document.createElement('input');
                     tcb.type = 'checkbox';
                     tcb.className = 'switch-input';
+                    tcb.disabled = !gcb.checked;
+                    item.rows.push({ node: chip, input: tcb, text: (name + ' ' + desc).toLowerCase() });
                     // 初值读策略层（与档位/组/per-server 同一持久化真相源）；
                     // 策略层不可用时回退注册表现状（旧行为）
                     tcb.checked = (policy && typeof policy.isToolDisabled === 'function')
@@ -744,6 +934,13 @@
             }
             pane.appendChild(groupCard);
         }
+        var empty = document.createElement('div');
+        empty.className = 'ext-search-empty';
+        empty.setAttribute('role', 'status');
+        empty.textContent = AEI18n.t('没有匹配的工具');
+        pane._extEmpty = empty;
+        pane.appendChild(empty);
+        filterSettings();
     }
 
     global.AEExternal = global.AEExternal || {};

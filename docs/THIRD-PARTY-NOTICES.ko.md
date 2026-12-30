@@ -22,13 +22,13 @@ AS_ExtP는 MIT 라이선스로 배포됩니다([LICENSE](../LICENSE) 참조). �
 
 > 이 프로젝트는 해당 바이너리 배포에 참여하지 않으며 그 GPL 배포 의무를 지지 않습니다. 설치 스크립트가 성공하면 GPL 안내를 한 줄 출력하고 업스트림 라이선스 텍스트를 `vendor/ffmpeg/`에 보존합니다. ffmpeg가 포함된 디렉터리를 재배포하는 경우에는 GPL-3.0-or-later 의무(라이선스 첨부, 대응 소스 코드 제공)를 직접 충족해야 합니다.
 
-### Node.js 22.23.2 — MIT
+### Node.js 22.24.0 — MIT
 
 | 항목 | 설명 |
 | --- | --- |
 | 배포 방식 | Release 전체 패키지와 함께 배포합니다(소스 저장소에는 없음. 소스 클론 시에는 Node ≥ 20.18을 직접 설치하십시오) |
 | 위치 | `vendor/node/node.exe` |
-| 라이선스 전문 | `vendor/node/LICENSE` — 공식 `node-v22.23.2-win-x64.zip` 내의 원본으로, Node에 내장된 각 구성 요소의 라이선스 고지를 포함합니다. 설치 스크립트는 고정된 SHA-256 `1177b413…`으로 해당 배포 패키지를 검증하며(`tools/install.bat`, `tools/check-env.bat`), 이 값은 업스트림 `SHASUMS256.txt`와 일치합니다. 패키지 내 `node.exe`와 이 디렉터리의 `node.exe` 해시도 일치합니다(`0d0f5e39…`) |
+| 라이선스 전문 | `vendor/node/LICENSE` — 공식 `node-v22.24.0-win-x64.zip` 내의 원본으로, Node에 내장된 각 구성 요소의 라이선스 고지를 포함합니다. 설치 스크립트는 고정된 SHA-256 `4263b6f7…`으로 해당 배포 패키지를 검증하며(`tools/install.bat`, `tools/check-env.bat`), 이 값은 업스트림 `SHASUMS256.txt`와 일치합니다. 패키지 내 `node.exe`와 이 디렉터리의 `node.exe` 해시도 일치합니다(`f691be79…`) |
 | 용도 | 로컬 Bridge와 stdio MCP 서버의 런타임 |
 
 ## 2. npm 의존성 (`vendor/node_modules/`, Release 전체 패키지와 함께 배포)
@@ -51,7 +51,7 @@ AS_ExtP는 MIT 라이선스로 배포됩니다([LICENSE](../LICENSE) 참조). �
 | jszip | 3.10.1 | MIT OR GPL-3.0-or-later (이 프로젝트는 MIT로 사용) |
 | lie | 3.3.0 | MIT |
 | lop | 0.4.2 | BSD-2-Clause |
-| mammoth | 1.12.1 | BSD-2-Clause |
+| mammoth | 1.12.3 | BSD-2-Clause |
 | option | 0.2.4 | BSD-2-Clause |
 | pako | 1.0.11 | MIT AND Zlib ※ (패키지에는 MIT 텍스트만 첨부되어 있으며 Zlib 전문은 부록 참조) |
 | path-is-absolute | 1.0.1 | MIT |

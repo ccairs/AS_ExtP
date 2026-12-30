@@ -50,7 +50,7 @@
         var _view = null;          // canvasView
         var _graph = null;         // nodeSystem graph
         var _ctrl = null;          // canvasController（交互）
-        var _gridOrphanSet = {};   // path -> Date.now()，节点删除时标记的 grid 临时文件
+
         var _gridCleanTimer = null;
         var _store = null;         // nodegenStore
         var _executor = null;      // graphExecutor
@@ -59,6 +59,13 @@
         var _panelCtx = null;      // contextManager（nodegen_panel_session_v1）
         var _panelStore = null;    // 文件 sessionStore（替代 localStorage 持久化面板历史）
         var _panelSaveTimer = null; // 面板历史防抖写盘定时器
+        var _panelWrite = Promise.resolve(true);
+        var _panelNeedsRetry = false;
+        var _reloadPanelHistory = null;
+        var _retryUnmount = null;
+        var _pendingCanvasDialogs = 0;
+        var _pendingInputWrites = 0;
+        var _inputChanges = new WeakMap();
         // 画布模块未就绪锁——**仅注册表（canvases.json）级**读取/解析失败时置位：
         // 此时无法确定该画哪些画布，故中止加载流程并禁止一切注册表落盘，直到本次会话重启。
         // 粒度修正：单个画布文件（graph.json / canvas_<id>.json）的解析失败或通道故障
@@ -98,12 +105,21 @@
                 return;
             }
             if (_panelStore && _panelCtx && typeof _panelCtx.list === 'function') {
-                var _msgs = _panelCtx.list();
-                // 确保 store 索引已初始化（_doSave 迭代 _index.sessions），避免首写竞态抛错
-                _panelStore.whenReady().then(function () {
-                    _panelStore.save('nodegen_panel', _msgs);
-                });
+                _writePanel(_panelCtx.list());
             }
+        }
+        function _writePanel(messages) {
+            _panelNeedsRetry = false;
+            var write = _panelStore.whenReady().then(function () {
+                return _panelStore.saveNow('nodegen_panel', messages);
+            }).catch(function (e) {
+                console.warn('[ComfyUI Canvas] 浮聊保存失败:', (e && e.message) || e);
+                return false;
+            });
+            _panelWrite = write;
+            write.then(function (ok) {
+                if (write === _panelWrite && ok !== true) _panelNeedsRetry = true;
+            });
         }
         var _streamingMsg = null;  // 流式占位 DOM
         var _panelOnModel = null;  // ae:default-llm-changed 回调（unmount 摘除）
@@ -347,6 +363,7 @@
                 graph: _graph,
                 nodeDefs: global.AEComfyUI.getNodeDefs ? global.AEComfyUI.getNodeDefs() : [],
                 callbacks: {
+                    canEdit: _canEditCanvas,
                     onAddNode: _onAddNode,
                     onRemove: _onRemove,
                     onConnect: _onConnect,
@@ -424,7 +441,8 @@
             // 初始化存储
             _store = global.AEComfyUI.createNodegenStore({
                 dir: _dataDir,
-                graph: _graph
+                graph: _graph,
+                loading: true
             });
             _store.setGroupsRef(_groups);
 
@@ -454,6 +472,8 @@
             self.getNode = function (nid) { return _graph.getNode(nid); };
             self.renderNode = _renderNode;
             self.invalidateCache = _invalidateCache;
+            self.beginInputChange = _beginInputChange;
+            self.trackInputWrite = _trackInputWrite;
             self.setInputNodePath = _setInputNodePath;
             self.refreshActiveGenInput = _refreshActiveGenInput;
             self.writeBlobToInputNode = _writeBlobToInputNode;
@@ -572,19 +592,22 @@
             _ensureOutputDir().then(function () {
                 if (!_mounted) return;
                 _initExecutor();
-                // 清理定时器：挂载即启动（首次清理等 graph 加载完成后进行，见下）
-                if (_gridCleanTimer) clearInterval(_gridCleanTimer);
-                _gridCleanTimer = setInterval(function () {
-                    if (!_mounted) return;
-                    _cleanGridTemp().catch(function (_) {});
-                    _cleanNodegenTemp().catch(function (_) {});
-                }, 30 * 60 * 1000);
             });
 
             // 加载画布注册表 → 激活当前画布 → 渲染
+            var registryToken = ++_loadToken;
+            _canvasReadFailed = true;
             _loadRegistry(function (regErr) {
-                if (!_mounted) return;   // 异步回调：unmount 后不得再写注册表/触达已清空的 _store
+                if (!_mounted || registryToken !== _loadToken) return;
+                _canvasReadFailed = !!regErr;
                 _bootstrapAfterRegistry(regErr);
+                if (regErr) return;
+                if (_gridCleanTimer) clearInterval(_gridCleanTimer);
+                _gridCleanTimer = setInterval(function () {
+                    if (!_mounted || _canvasReadFailed) return;
+                    _cleanGridTemp().catch(function (_) {});
+                    _cleanNodegenTemp().catch(function (_) {});
+                }, 30 * 60 * 1000);
             });
 
             // 初始化浮动面板
@@ -633,6 +656,49 @@
             _mounted = true;
         }
 
+        function _canFlushForMigration() {
+            return _mounted && _store && _activeCanvasId && !_canvasReadFailed && !_activeEditor && !_pendingCanvasDialogs && !_pendingInputWrites
+                && !Object.keys(_runningNodes).length && !(_panel && _panel.isBusy && _panel.isBusy())
+                && !(_panel && _panel.getInput && _panel.getInput().trim())
+                && (!_panelStore || (_panelHistoryLoaded && !_panelHistoryReadFailed && _panelCtx));
+        }
+
+        async function _waitPanelWrites() {
+            if (!_panelStore || _panelHistoryReadFailed || !_panelHistoryLoaded) return true;
+            if (await _panelWrite !== true) return false;
+            var ok = await _panelStore.flushForMigration();
+            if (!ok) _panelNeedsRetry = true;
+            return ok;
+        }
+
+        // 画布注册表、图和浮聊各有独立写入队列。等待期间有新编辑或切换画布则取消迁移。
+        async function flushForMigration() {
+            if (!_mounted) return true;
+            if (_panelHistoryReadFailed && _reloadPanelHistory) await _reloadPanelHistory();
+            if (!_canFlushForMigration()) return false;
+            var token = _loadToken;
+            if (_panelSaveTimer || _panelNeedsRetry) {
+                clearTimeout(_panelSaveTimer);
+                _panelSaveTimer = null;
+                _persistPanel();
+            }
+            if (_registryRetry) _saveRegistry();
+            var registry = _registrySaveChain;
+            var panelWrite = _panelWrite;
+            if (await registry !== true || await _waitPanelWrites() !== true || !_canFlushForMigration()) return false;
+            var graphUnchanged = await _store.flushForMigration();
+            function unchanged() {
+                return !!_canFlushForMigration() && token === _loadToken && registry === _registrySaveChain
+                    && panelWrite === _panelWrite && !_panelSaveTimer && graphUnchanged();
+            }
+            return typeof graphUnchanged === 'function' && unchanged() && unchanged;
+        }
+
+        async function retryUnmount() {
+            if (!_retryUnmount) return false;
+            try { return await _retryUnmount(); } catch (_) { return false; }
+        }
+
         function unmount() {
             if (!_mounted) return;
             // 使 mount 的异步加载链（_loadRegistry/_store.load 回调）全部失效，
@@ -640,7 +706,7 @@
             ++_loadToken;
             // 落盘未保存改动（先恢复队列处理中临时修改的 batch_size，避免持久化错误值）
             _restoreBatchSizesBeforeFlush();
-            if (_store) _store.flush();
+            var graphFlushed = !_store || _store.flush({ allowQueued: true });
             // 关掉可能开着的预览放大 lightbox（document.body 级，不随画布卸载消失）
             if (global.AEComfyUI && global.AEComfyUI.closeLightbox) global.AEComfyUI.closeLightbox();
             // 官方模板库 overlay 同样挂在 document.body：画布卸载时兜底关闭
@@ -667,11 +733,25 @@
             // 仅解除引用：不调 _panelCtx.clear()——clear() 会 persist 空数组到 localStorage，
             // 导致切模块后再切回 comfyui 时历史对话丢失。聊天记录由 createPanelChat 流程持久化，
             // 用户主动「清空对话」按钮走 onClearChat 单独调用 _panelCtx.clear()。
-            // 文件持久化：卸载前落盘挂起的防抖写入，避免切走丢尾（_panelStore 跨挂载复用）。
-            if (_panelSaveTimer) { clearTimeout(_panelSaveTimer); _panelSaveTimer = null; }
-            if (_panelCtx && _panelStore) _persistPanel();
+            // 卸载只保存未确认的浮聊修改，避免空闲实例重写历史。
+            if (_panelSaveTimer || _panelNeedsRetry) {
+                clearTimeout(_panelSaveTimer);
+                _panelSaveTimer = null;
+                if (_panelCtx && _panelStore) _persistPanel();
+            }
             // 历史读取失败时不得 flush——挂起的防抖写会整包覆盖读不出的原历史
-            if (_panelStore && !_panelHistoryReadFailed) _panelStore.flush();
+            var panelFlushed = !_panelStore || _panelHistoryReadFailed || !_panelHistoryLoaded || _panelStore.flush();
+            var writes = Promise.all([graphFlushed, !_store || _store.waitForWrites(),
+                _registrySaveChain, panelFlushed, _waitPanelWrites()]);
+            var graphStore = _store;
+            var messages = _panelCtx && _panelCtx.list();
+            _retryUnmount = async function () {
+                if (graphStore && !await graphStore.retryFailedWrites()) return false;
+                if (!graphFlushed && graphStore && (!graphStore.flush({ allowQueued: true }) || !await graphStore.waitForWrites())) return false;
+                if (_registryRetry && !await _registryRetry()) return false;
+                if (_panelNeedsRetry && messages) _writePanel(messages);
+                return _waitPanelWrites();
+            };
             _panelCtx = null; _streamingMsg = null;
             // 清理浮动面板
             if (_panel && typeof _panel.destroy === 'function') _panel.destroy();
@@ -718,6 +798,7 @@
             if (_genSessionMgr) _genSessionMgr.detachAll();
             _canvasContainer = null; _worldEl = null; _canvasEl = null; _topbarEl = null;
             _mounted = false;
+            return writes.then(function (results) { return results.every(function (ok) { return ok === true; }); });
         }
 
         // ============ Topbar ============
@@ -961,6 +1042,13 @@
             if (mime.indexOf('video/') === 0 || _DROP_VIDEO_EXT[ext]) return 'videoInput';
             return null;
         }
+        // 注册表和图加载成功前不接受编辑。画布切换器仍可用于重试或换图。
+        function _canEditCanvas() {
+            if (_store && (!_store.canEdit || _store.canEdit())) return true;
+            if (global.AEToast) AEToast.warn(AEI18n.t('正在执行操作，请等待'));
+            return false;
+        }
+
         function _bindCanvasDrag(bindEl, positionEl) {
             _onCanvasDragOver = function (e) {
                 // 内部拖拽（缩略图排序等）不触发画布高亮
@@ -987,6 +1075,7 @@
                 e.preventDefault();
                 _dragEnterCount = 0;
                 bindEl.classList.remove('ng-canvas-dragover');
+                if (!_canEditCanvas()) return;
                 var file = e.dataTransfer.files[0];
                 if (!file) return;
                 // CEF Chrome 88 dropped File 暴露 .path（绝对路径）
@@ -1054,6 +1143,7 @@
         // ── Del 键删除选中节点（拾取右键菜单最后操作的节点） ──
         function _bindKeyboard() {
             _onKeyDown = function (e) {
+                if (!_store || (_store.canEdit && !_store.canEdit())) return;
                 // 图片编辑器全屏模态激活时，画布快捷键全部让位（editor 有自有 document 级处理，
                 // 且从不 stopPropagation——不拦截会在模态背后静默删节点/复制/撤销）
                 if (document.querySelector('.ng-edit-mask')) return;
@@ -1720,10 +1810,27 @@
             return true;
         }
 
-        // ── 输入节点路径改写的公共链路：设 path → 重渲染 → markDirty → 清缓存 ──
+        // 切换画布、撤销重建节点或新输入会作废原节点上的异步回调。
+        function _beginInputChange(node) {
+            if (!_mounted || !_graph || !node || _graph.getNode(node.id) !== node || !_canEditCanvas()) return null;
+            var token = _loadToken, original = node.params && node.params.path;
+            function current() {
+                return _mounted && token === _loadToken && _graph && _graph.getNode(node.id) === node
+                    && _inputChanges.get(node) === current && (node.params && node.params.path) === original;
+            }
+            _inputChanges.set(node, current);
+            return current;
+        }
+
+        async function _trackInputWrite(work) {
+            _pendingInputWrites++;
+            try { return await work; }
+            finally { _pendingInputWrites--; }
+        }
+
         function _setInputNodePath(nid, path) {
-            var node = _graph.getNode(nid);
-            if (!node) return;
+            var node = _graph && _graph.getNode(nid);
+            if (!_beginInputChange(node)) return false;
             node.params = node.params || {};
             node.params.path = path;
             _renderNode(nid, { appear: false });
@@ -1733,6 +1840,7 @@
             if (path) _fitNodeToMedia(nid, path, node.type);
             // 若活跃 gen 节点连了此输入 → 刷新容器缩略图（image 端口刷新图行，video 端口刷新视频行）
             _refreshActiveGenInput(nid);
+            return true;
         }
 
         // 刷新活跃 gen 节点输入容器中、与 inputNodeId 相连端口的缩略图行。
@@ -1760,7 +1868,14 @@
         // 异步探针竞态防护：每节点维护递增 token，晚触发的旧探针丢弃，避免旧媒体尺寸覆盖当前节点。
         // unmount 后 _graph=null，_applyMediaFit 入口守卫挡住晚触发探针的 null 解引用。
         var _fitTokens = {};
-        function _nextFitToken(nid) { _fitTokens[nid] = (_fitTokens[nid] || 0) + 1; return _fitTokens[nid]; }
+        function _nextFitToken(nid) {
+            var node = _graph && _graph.getNode(nid), token = _loadToken;
+            var fit = _fitTokens[nid] = {};
+            return function () {
+                return _mounted && token === _loadToken && _fitTokens[nid] === fit
+                    && node && _graph && _graph.getNode(nid) === node;
+            };
+        }
         var _toFileUrl = function (p) {
             return (global.AEComfyUI.toFileUrl)
                 ? global.AEComfyUI.toFileUrl(p)
@@ -1782,17 +1897,18 @@
             if (!node || !path) return;
             var t = nodeType || node.type;
             if (t !== 'imageInput' && t !== 'videoInput') return;
-            var tok = _nextFitToken(nid);
+            var valid = _nextFitToken(nid);
+            function current() { return valid() && node.params && node.params.path === path; }
             var url = _toFileUrl(path);
             if (t === 'imageInput') {
                 var img = new Image();
-                img.onload = function () { if (_fitTokens[nid] !== tok) return; _applyMediaFit(nid, img.naturalWidth, img.naturalHeight); };
+                img.onload = function () { if (!current()) return; _applyMediaFit(nid, img.naturalWidth, img.naturalHeight); };
                 img.onerror = function () {};
                 img.src = url;
             } else {
                 var v = document.createElement('video');
                 v.preload = 'metadata';
-                v.onloadedmetadata = function () { if (_fitTokens[nid] !== tok) return; _applyMediaFit(nid, v.videoWidth, v.videoHeight); };
+                v.onloadedmetadata = function () { if (!current()) return; _applyMediaFit(nid, v.videoWidth, v.videoHeight); };
                 v.onerror = function () {};
                 v.src = url;
             }
@@ -2067,213 +2183,154 @@
             var name = prefix + '_' + new Date().getTime() + (index !== undefined ? '_' + index : '') + '.png';
             return dir ? dir + '/' + name : name;
         }
-        function _isGridTempFile(p) {
-            if (!p) return false;
-            var dir = _gridTempDir();
-            if (!dir) return false;
-            var norm = p.replace(/\\/g, '/');
-            if (norm.indexOf(dir) !== 0) return false;
-            var base = norm.slice(dir.length + 1);
-            return /^(grid|gridcell)_\d+.*\.png$/i.test(base);
-        }
-
-        // 清理 grid 临时文件：只删「未被任何存活节点引用 且 (孤儿标记超龄 或 mtime 超 24h)」的 grid_*/gridcell_*.png。
-        async function _cleanGridTemp() {
-            var dir = _gridTempDir();
-            if (!dir) return;
-            var exists = false;
-            try { exists = await AEFS.exists(dir); } catch (_) {}
-            if (exists !== true) return;
-            var names = [];
-            try { names = await AEFS.listFiles(dir); } catch (_) { return; }
-            if (!Array.isArray(names)) return;
-            // 收集存活节点引用
-            var referenced = {};
-            var nodes = _graph.nodes ? _graph.nodes() : [];
-            for (var i = 0; i < nodes.length; i++) {
-                var p = _resolveNodeImage(nodes[i].id);
-                if (p) referenced[p.replace(/\\/g, '/')] = true;
-            }
-            // 其余画布磁盘快照 + running session 的 grid 引用同样收集，
-            // 防止当前画布的清理误删其他画布引用的 grid 临时文件
-            // 任一快照读/解析失败 → refs 不完整，整轮跳过删除（fail-closed）
-            var _refsOk = await _collectDiskCanvasRefs(_normPath(dir), referenced);
-            if (!_refsOk) {
-                console.warn('[ComfyUI Canvas] 画布快照引用收集失败，跳过本轮 grid 临时清理（防误删其他画布产物）');
-                return;
-            }
-            _collectRunningSessionRefs(_normPath(dir), referenced);
-            var now = Date.now();
-            for (var k = 0; k < names.length; k++) {
-                var full = dir + '/' + names[k];
-                var fullNorm = full.replace(/\\/g, '/');
-                if (!_isGridTempFile(full)) continue;
-                if (referenced[fullNorm]) continue;   // 被引用 → 绝不删
-                var orphanTs = _gridOrphanSet[fullNorm];
-                var deletable = false;
-                if (orphanTs && (now - orphanTs) >= 60 * 60 * 1000) deletable = true;   // 孤儿标记超 1h
-                if (!deletable) {
-                    try {
-                        var st = await AEFS.stat(full);
-                        if (st && st.mtimeMs && (now - st.mtimeMs) >= 24 * 60 * 60 * 1000) deletable = true;
-                    } catch (_) {}
-                }
-                if (!deletable) continue;
-                try { await AEFS.deleteFile(full); } catch (_) {}
-                delete _gridOrphanSet[fullNorm];
-            }
-        }
-
-        // 归一化路径（\\ → /，去尾斜杠）
         function _normPath(p) {
             return p ? String(p).replace(/\\/g, '/').replace(/\/+$/, '') : '';
         }
 
-        // 持久化形态是数据根相对路径（见 nodegenStore.serializeForSave）——
-        // 磁盘快照里的相对路径先还原成绝对再比对前缀，否则引用收集会漏收 → 24h 清理误删。
-        function _absFromStored(p) {
-            return (global.AEShared && typeof global.AEShared.fromDataRelPath === 'function')
-                ? global.AEShared.fromDataRelPath(_dataDir, p)
-                : p;
+        // 引用键忽略大小写，实际 I/O 仍使用枚举出的路径。
+        function _pathKey(p) {
+            return _normPath(p).toLowerCase().replace(/\/+(?:\.\/+)*/g, '/');
         }
 
-        // 深搜对象，收集所有指向 nodegen 输出目录的字符串路径（图片/视频/任意产物）。
         function _collectParamsRefs(obj, dirNorm, refs) {
             if (!obj) return;
-            // 数组元素直存路径字符串（_result.images / results.videos 均为 string[]），
-            // 顶层守卫只放行 object → 数组递归进来的字符串被丢弃 → gen 产物（含画布快照/
-            // session 里的 images/videos）全部漏收，被 24h 清理误删
             if (typeof obj === 'string') {
-                var s = _normPath(_absFromStored(obj));
-                if (s.indexOf(dirNorm + '/') === 0) refs[s] = true;
+                var path = _pathKey(global.AEShared.fromDataRelPath(_dataDir, obj));
+                var prefix = _pathKey(dirNorm) + '/';
+                if (path.indexOf(prefix) === 0) refs[path] = true;
+                // 迁移前的绝对路径也保护新根下的同名副本。
+                var tail = path.match(/\/temp\/(nodegen|grid)\/([^/]+)$/);
+                if (tail && prefix.endsWith('/temp/' + tail[1] + '/')) refs[prefix + tail[2]] = true;
                 return;
             }
             if (typeof obj !== 'object') return;
-            if (Array.isArray(obj)) {
-                for (var a = 0; a < obj.length; a++) _collectParamsRefs(obj[a], dirNorm, refs);
-                return;
-            }
-            for (var k in obj) {
-                var v = obj[k];
-                if (typeof v === 'string') {
-                    var norm = _normPath(_absFromStored(v));
-                    if (norm.indexOf(dirNorm + '/') === 0) refs[norm] = true;
-                } else if (v && typeof v === 'object') {
-                    _collectParamsRefs(v, dirNorm, refs);
-                }
-            }
+            for (var k of Object.keys(obj)) _collectParamsRefs(obj[k], dirNorm, refs);
         }
 
-        // 收集所有存活节点 params 中引用到 nodegen 目录的文件路径（规范化键）。
-        function _collectNodegenRefs() {
-            var dirNorm = _normPath(_outputDir);
-            var refs = {};
-            if (!dirNorm) return refs;
-            var nodes = _graph && _graph.nodes ? _graph.nodes() : [];
-            for (var i = 0; i < nodes.length; i++) {
-                _collectParamsRefs(nodes[i].params, dirNorm, refs);
-            }
-            return refs;
-        }
-
-        // 磁盘画布引用收集——所有画布共享同一 temp/nodegen 输出目录，
-        // 引用只看当前 _graph 时，其他画布的 nodegen/grid 产物不在当前画布 refs 中，
-        // 当前画布活跃超 24h 后会被清理物理删除（不可恢复）。扫注册表全部画布快照
-        // （graph.json / canvas_*.json）深搜引用。
-        // 返回值 = 快照是否全部可读（true=refs 完整）。若单文件读/解析
-        // 失败静默跳过该画布（视同「零引用」）→ _cleanGridTemp/_cleanNodegenTemp 把该
-        // 画布的产物当孤儿删除（不可恢复）。改为 fail-closed：任一失败返回 false，
-        // 调用方整轮跳过删除（与 refs 收集抛错时调用方 .catch 中止清理同口径）。
-        // AEFS 无 readFile 通道（降级环境）维持原语义返回 true（不阻塞清理）。
-        async function _collectDiskCanvasRefs(dirNorm, refs) {
-            if (!dirNorm || !_dataDir || !global.AEFS || !AEFS.readFile) return true;
-            for (var i = 0; i < _canvases.length; i++) {
-                var entry = _canvases[i];
-                if (!entry || !entry.file) continue;
-                try {
-                    var text = await AEFS.readFile(_dataDir + '/nodegen/' + entry.file);
-                    if (!text) return false;   // 空内容无法验证引用 → fail-closed
-                    _collectParamsRefs(JSON.parse(text), dirNorm, refs);
-                } catch (_) {
-                    return false;   // 读/解析失败：该画布引用未知 → 整轮跳过删除
-                }
+        // 离开当前画布的会话仍可能持有尚未写入快照的结果。
+        function _collectRunningSessionRefs(dirNorm, refs) {
+            if (!_genSessionMgr) return true;
+            if (typeof _genSessionMgr.getAllSessions !== 'function') return false;
+            var sessions = _genSessionMgr.getAllSessions();
+            if (!Array.isArray(sessions)) return false;
+            for (var session of sessions) {
+                _collectParamsRefs(session.results, dirNorm, refs);
+                _collectParamsRefs(session.batch, dirNorm, refs);
             }
             return true;
         }
 
-        // running session 的在途产物引用——存 genSessionManager（不在
-        // _graph 也不在磁盘快照：detached 画布上的 writeResult 只进 session.results）。
-        // getActiveSessions() 不带画布参数 → 收集全部画布的 running session。
-        function _collectRunningSessionRefs(dirNorm, refs) {
-            if (!dirNorm || !_genSessionMgr) return;
-            // ③：改用全部 session（含 done 未销毁的）——done session 的产物同受
-            // 保护；getActiveSessions 只含 running 时，生成完成后产物即失去引用，
-            // 24h 被 _cleanNodegenTemp 误删（graph.json 未落盘的窗口期内不可恢复）
-            var actives = (typeof _genSessionMgr.getAllSessions === 'function')
-                ? _genSessionMgr.getAllSessions()
-                : (typeof _genSessionMgr.getActiveSessions === 'function' ? _genSessionMgr.getActiveSessions() : null);
-            if (!actives) return;
-            for (var i = 0; i < actives.length; i++) {
-                _collectParamsRefs(actives[i].results, dirNorm, refs);   // images/videos/finalResult
-                _collectParamsRefs(actives[i].batch, dirNorm, refs);     // 批次在途帧 placeholders[].path
+        function _collectLiveCanvasRefs(dir, refs) {
+            var nodes = _graph.nodes();
+            if (!Array.isArray(nodes)) return false;
+            for (var node of nodes) {
+                _collectParamsRefs(node.params, dir, refs);
+                if (_executor && _executor.getResult) _collectParamsRefs(_executor.getResult(node.id), dir, refs);
+            }
+            return _collectRunningSessionRefs(dir, refs);
+        }
+
+        // 已登记画布必须可读，另外扫描目录内未登记的快照和恢复副本。
+        async function _collectDiskCanvasRefs(dir, refs) {
+            var base = _dataDir + '/nodegen';
+            var reg = await AEFS.readFileResult(base + '/canvases.json');
+            if (!reg || reg.ok !== true) return false;
+            var saved = JSON.parse(reg.data);
+            if (!saved || !_validRegistry(saved.canvases, saved.activeId) ||
+                (saved.activeId || saved.canvases[0].id) !== _activeCanvasId ||
+                saved.canvases.length !== _canvases.length) return false;
+            var files = new Set();
+            for (var i = 0; i < _canvases.length; i++) {
+                var entry = saved.canvases[i];
+                if (_canvases[i].id !== entry.id || _canvases[i].file !== entry.file) return false;
+                files.add(entry.file);
+            }
+            var list = await AEFS.listFilesResult(base);
+            if (!list || list.ok !== true || !Array.isArray(list.data)) return false;
+            for (var name of list.data) {
+                if (typeof name !== 'string' || /[\\/:]/.test(name)) return false;
+                if (/^(?:graph|canvas_[^\\/]+)\.json(?:\..+)?$/i.test(name)) files.add(name);
+            }
+            for (var file of files) {
+                var read = await AEFS.readFileResult(base + '/' + file);
+                if (!read || read.ok !== true) return false;
+                var snapshot = JSON.parse(read.data);
+                if (!snapshot || !Array.isArray(snapshot.nodes)) return false;
+                _collectParamsRefs(snapshot, dir, refs);
+            }
+            return true;
+        }
+
+        // 只回收当前数据根内格式明确、超过一天且没有引用的画布缓存。
+        async function _cleanCanvasTemp(type, pattern) {
+            if (!_dataDir || !_store || !_graph || !global.AEFS || !AEFS.readFileResult || !AEFS.listFilesResult ||
+                !AEFS.listFilesWithSize || !global.AEShared || !global.AEShared.getDataDir || !global.AEShared.fromDataRelPath) return;
+            var io = global.AEFS;
+            var root = _normPath(_dataDir);
+            var dir = root + '/temp/' + type;
+            var token = _loadToken, active = _activeCanvasId, registry = _registrySaveChain;
+            var store = _store, revision = store.getCleanupRevision();
+            function current() {
+                return io === global.AEFS && _mounted && !_canvasReadFailed && !_registryRetry && _registrySaveChain === registry &&
+                    _loadToken === token && active && _activeCanvasId === active && _store === store &&
+                    revision != null && store.canEdit() && store.getCleanupRevision() === revision &&
+                    !Object.keys(_unusableCanvases).length && _normPath(_dataDir) === root &&
+                    _normPath(global.AEShared.getDataDir().dir) === root &&
+                    (type !== 'nodegen' || _pathKey(_outputDir) === _pathKey(dir));
+            }
+            try {
+                if (!current() || await registry !== true || !current() || !_validRegistry(_canvases, active)) return;
+                var cutoff = Date.now() - 24 * 60 * 60 * 1000;
+                var list = await io.listFilesWithSize(dir, { fileVersion: true });
+                if (!current() || !Array.isArray(list)) return;
+                var candidates = list.filter(function (item) {
+                    return item && typeof item.name === 'string' && pattern.test(item.name) &&
+                        typeof item.fileVersion === 'string' && item.fileVersion &&
+                        Number.isFinite(item.size) && item.size >= 0 && Number.isFinite(item.mtimeMs) &&
+                        item.mtimeMs > 0 && item.mtimeMs <= cutoff;
+                });
+                if (!candidates.length) return;
+                var refs = Object.create(null);
+                if (!await _collectDiskCanvasRefs(dir, refs) || !current() || !_collectLiveCanvasRefs(dir, refs)) return;
+                if (_history) _history.forEachSnapshot(function (snap) { _collectParamsRefs(snap, dir, refs); });
+                for (var item of candidates) {
+                    var path = dir + '/' + item.name, key = _pathKey(path);
+                    if (refs[key]) continue;
+                    if (!current() || !_collectLiveCanvasRefs(dir, refs)) return;
+                    if (!refs[key]) await io.deleteFile(path, {
+                        strict: true, olderThan: cutoff, expectedSize: item.size,
+                        expectedMtime: item.mtimeMs, expectedVersion: item.fileVersion
+                    });
+                }
+            } catch (e) {
+                console.warn('[ComfyUI Canvas] 无法核实临时文件状态，停止清理:', e && e.message);
             }
         }
 
-        // 全量 nodegen 引用 = 当前画布内存图 + 磁盘全部画布快照 + running session。
-        // 任一快照不可读 → 返回 null（refs 不完整，调用方跳过当前轮删除）
-        async function _collectNodegenRefsAll() {
-            var dirNorm = _normPath(_outputDir);
-            var refs = _collectNodegenRefs();
-            if (!dirNorm) return refs;
-            if (!(await _collectDiskCanvasRefs(dirNorm, refs))) return null;
-            _collectRunningSessionRefs(dirNorm, refs);
-            return refs;
+        function _cleanGridTemp() {
+            return _cleanCanvasTemp('grid', /^(?:grid_\d{13}|gridcell_\d{13}_\d+)\.png$/i);
         }
 
-        // 清理 nodegen 临时文件：只删「未被任何存活节点引用 且 mtime 超 24h」的文件。
-        async function _cleanNodegenTemp() {
-            var dir = _normPath(_outputDir);
-            if (!dir) return;
-            var exists = false;
-            try { exists = await AEFS.exists(dir); } catch (_) {}
-            if (exists !== true) return;
-            var names = [];
-            try { names = await AEFS.listFiles(dir); } catch (_) { return; }
-            if (!Array.isArray(names)) return;
-            var refs = await _collectNodegenRefsAll();   // 全部画布 + running session 引用
-            // refs 不完整（任一快照读/解析失败）→ 整轮跳过删除（fail-closed）
-            if (!refs) {
-                console.warn('[ComfyUI Canvas] 画布快照引用收集失败，跳过本轮 nodegen 临时清理（防误删其他画布产物）');
-                return;
-            }
-            var now = Date.now();
-            for (var k = 0; k < names.length; k++) {
-                var fullNorm = _normPath(dir + '/' + names[k]);
-                if (refs[fullNorm]) continue;   // 被引用 → 绝不删
-                var deletable = false;
-                try {
-                    var st = await AEFS.stat(dir + '/' + names[k]);
-                    if (st && st.mtimeMs && (now - st.mtimeMs) >= 24 * 60 * 60 * 1000) deletable = true;
-                } catch (_) {}
-                if (!deletable) continue;
-                try { await AEFS.deleteFile(dir + '/' + names[k]); } catch (_) {}
-            }
+        function _cleanNodegenTemp() {
+            return _cleanCanvasTemp('nodegen', /^(?:imageEdit_\d{13}\.png|(?:in_\d{13}|nodegen_n\d+_\d+(?:_\d+)?)\.(?:png|jpe?g|webp|gif|bmp|mp4|mov|webm))$/i);
         }
 
         // File/Blob 无 .path 时 → writeBlobToFile → 设 path → 重渲染
         function _writeBlobToInputNode(nid, file) {
+            var current = _beginInputChange(_graph && _graph.getNode(nid));
+            if (!current) return;
             if (!_checkOutputReady()) return;
             if (!_comfyController) { if (global.AEToast) AEToast.warn(AEI18n.t('AE IO 未就绪')); return; }
             var ext = (file.type && file.type.split('/')[1]) || 'bin';
             ext = ext.replace(/[^a-zA-Z0-9]/g, '') || 'bin';
             var path = _saveBlobToInputPath(file, ext);
-            _comfyController.writeBlobToFile(file, path).then(function () {
-                if (!_mounted) return;
-                _setInputNodePath(nid, path);
+            return _trackInputWrite(_comfyController.writeBlobToFile(file, path).then(function () {
+                if (current()) _setInputNodePath(nid, path);
             }).catch(function (e) {
+                if (!current()) return;
                 console.warn('[ComfyUI Canvas] 落盘失败:', e && e.message);
                 if (global.AEToast) AEToast.error(AEI18n.t('加载失败: ') + (e && e.message || ''));
-            });
+            }));
         }
 
         function _editNode(nodeId) {
@@ -2476,11 +2533,6 @@
             // 从所有分组中清除此节点
             for (var gi = 0; gi < _groups.length; gi++) {
                 _groups[gi].childIds = _groups[gi].childIds.filter(function (c) { return c !== nid; });
-            }
-            // 标记 grid 临时文件为孤儿（不立即删，交给 _cleanGridTemp 定时兜底，避免撤销后指向空文件）
-            var orphanPath = _resolveNodeImage(nid);
-            if (orphanPath && _isGridTempFile(orphanPath)) {
-                _gridOrphanSet[orphanPath.replace(/\\/g, '/')] = Date.now();
             }
             // removeNode 会隐式删除该节点的所有边：先收集下游邻居，删后对其级联失效缓存
             // （与 _onDeleteEdge 的 _invalidateCache 一致），否则下游仍复用已删节点的旧结果
@@ -2961,7 +3013,7 @@
                     var fitTok = _nextFitToken(nodeId);
                     var fitImg = genPreview.querySelector('img');
                     if (fitImg) {
-                        var fit = function () { if (_fitTokens[nodeId] !== fitTok) return; _applyMediaFit(nodeId, fitImg.naturalWidth, fitImg.naturalHeight); };
+                        var fit = function () { if (!fitTok()) return; _applyMediaFit(nodeId, fitImg.naturalWidth, fitImg.naturalHeight); };
                         if (fitImg.complete && fitImg.naturalWidth) fit();
                         else fitImg.addEventListener('load', fit);
                         fitImg.addEventListener('click', function (e) {
@@ -2994,7 +3046,7 @@
                 var fitVid = genPreview.querySelector('video');
                 if (fitVid) {
                     fitVid.addEventListener('loadedmetadata', function () {
-                        if (_fitTokens[nodeId] !== vidTok) return;
+                        if (!vidTok()) return;
                         _applyMediaFit(nodeId, fitVid.videoWidth, fitVid.videoHeight);
                     });
                     fitVid.addEventListener('click', function (e) {
@@ -3079,6 +3131,20 @@
         function _registryPath() { return _dataDir + '/nodegen/canvases.json'; }
         function _canvasFilePath(entry) { return _dataDir + '/nodegen/' + entry.file; }
 
+        function _validRegistry(entries, activeId) {
+            if (!Array.isArray(entries) || !entries.length) return false;
+            var files = new Set(), ids = new Set();
+            for (var entry of entries) {
+                if (!entry || typeof entry.id !== 'string' || !/^[a-z0-9_-]+$/i.test(entry.id) ||
+                    typeof entry.file !== 'string' || !/^(?:graph|canvas_[a-z0-9_-]+)\.json$/i.test(entry.file)) return false;
+                var key = entry.file.toLowerCase();
+                if (ids.has(entry.id) || files.has(key)) return false;
+                ids.add(entry.id);
+                files.add(key);
+            }
+            return !activeId || ids.has(activeId);
+        }
+
         function _createCanvasEntry(name, file) {
             var id = 'c' + Date.now() + Math.floor(Math.random() * 1000);
             var now = Date.now();
@@ -3101,16 +3167,22 @@
         // 不该读）→ 上抛错误；JSON 解析失败 → 先留 .corrupt.bak 再上抛（不覆盖）。
         function _loadRegistry(cb) {
             var reg = null;
+            var token = _loadToken;
             function done(err) { if (cb) cb(err || null); }
-            function applyReg() {
+            function applyReg(original) {
+                if (token !== _loadToken) return;
+                _registrySource = { original: original };
                 if (reg && Array.isArray(reg.canvases)) {
                     _canvases = reg.canvases;
                     _activeCanvasId = reg.activeId || (_canvases[0] ? _canvases[0].id : null);
+                } else {
+                    _canvases = [];
+                    _activeCanvasId = null;
                 }
                 done(null);
             }
             function parseFailed(e) {
-                console.warn('[ComfyUI Canvas] canvases.json 解析失败，已保留损坏文件为 ' + _registryPath() + '.corrupt.bak，中止本次加载:', e.message);
+                console.warn('[ComfyUI Canvas] canvases.json 解析失败，保留原件并中止加载:', e.message);
                 global.AEComfyUI.backupCorruptFile(_registryPath()).then(function () {
                     done({ code: 'PARSE_FAILED', message: 'canvases.json 解析失败: ' + ((e && e.message) || e), channel: null });
                 }, function () {
@@ -3118,19 +3190,23 @@
                 });
             }
             function consume(text) {
-                if (!text) { applyReg(); return; }   // 空文件/真不存在 → 空注册表（旧语义，建默认画布）
-                try { reg = JSON.parse(text); applyReg(); }
-                catch (e) { parseFailed(e); }
+                if (token !== _loadToken) return;
+                try {
+                    reg = JSON.parse(text);
+                    if (!reg || !_validRegistry(reg.canvases, reg.activeId)) throw new Error('Invalid canvas registry');
+                } catch (e) { parseFailed(e); return; }
+                applyReg(text);
             }
-            if (!global.AEFS || (!AEFS.readFile && !AEFS.readFileResult)) { done(null); return; }
+            function unavailable() { done({ code: 'CHANNEL_FAILURE', message: '注册表读取通道不可用' }); }
+            if (!global.AEFS || (!AEFS.readFile && !AEFS.readFileResult)) { unavailable(); return; }
             if (typeof AEFS.readFileResult === 'function') {
                 var pr = AEFS.readFileResult(_registryPath());
-                if (!pr || typeof pr.then !== 'function') { done(null); return; }
+                if (!pr || typeof pr.then !== 'function') { unavailable(); return; }
                 pr.then(function (r) {
                     if (!r || r.ok !== true) {
                         var e = r && r.error;
                         var code = (e && e.code) || 'CHANNEL_FAILURE';
-                        if (code === 'NOT_FOUND') { applyReg(); return; }   // 真不存在 → 空注册表（旧语义）
+                        if (code === 'NOT_FOUND') { applyReg(null); return; }
                         done({ code: code, message: (e && e.message) || '注册表读取通道失败', channel: (e && e.channel) || null });
                         return;
                     }
@@ -3140,45 +3216,43 @@
                 });
                 return;
             }
-            // 旧式折叠路径（无 readFileResult 的降级 AEFS/mock）：reject 按读失败上抛；
-            // null 维持旧「空注册表」语义（该路径无法区分 NOT_FOUND 与通道故障）
+            // 折叠通道无法区分缺失与读取异常，不用空结果重建注册表。
             var p = AEFS.readFile(_registryPath());
-            if (!p || typeof p.then !== 'function') { done(null); return; }
-            p.then(function (text) { consume(text); }, function () { done(null); });
+            if (!p || typeof p.then !== 'function') { unavailable(); return; }
+            p.then(function (text) { if (text == null) unavailable(); else consume(text); }, unavailable);
         }
 
-        // 注册表写串行链——两次调用（建/切/删画布连续操作）的原子写会共用
-        // 同一 <file>.tmp 交错（前者 rename 消费 tmp 后者的 rename 因 tmp 缺失失败）。
-        // canvases.json 无 dirty 自愈机制，串行化从源头消除交错；快照在入链时同步捕获，
-        // 后写者携带最新数据。
-        // 返回本次写入的 Promise<boolean>（成功 true）——只 console.warn 时，
-        // create/rename/delete 调用点无条件 toast success：写失败时重启后新建画布消失/
-        // 删除的画布复活，回执撒谎。透传后由调用点给可见失败提示（成功语义不变）。
-        var _registrySaveChain = Promise.resolve();
+        // 注册表按操作顺序保存调用时的快照。只有登记已落盘才允许回收画布文件。
+        var _registrySaveChain = Promise.resolve(true);
+        var _registrySource = {};
+        var _registryRetry = null;
         function _saveRegistry() {
             // 画布读取失败后注册表进入只读（未就绪）——任何写回都是基于
             // 「读不出的空注册表」覆盖 canvases.json，用户画布列表不可恢复
             if (_canvasReadFailed) { console.warn('[ComfyUI Canvas] 画布未就绪（读取失败），跳过注册表写入'); return Promise.resolve(false); }
-            if (!global.AEFS || !AEFS.writeFile) return Promise.resolve(false);
             try {
-                // 原子写（.tmp → rename，助手来自 nodegenStore.js）——写盘窗口内
-                // 进程中断不再截断 canvases.json（否则损坏 → 空注册表 → 覆盖，画布列表全丢）
                 var payload = JSON.stringify({
                     activeId: _activeCanvasId,
                     canvases: _canvases
                 });
                 var target = _registryPath();
-                _registrySaveChain = _registrySaveChain.then(function () {
-                    return global.AEComfyUI.atomicWriteFile(target, payload);
-                }).then(function (ok) {
-                    if (!ok) console.warn('[ComfyUI Canvas] 注册表存盘失败(原子写), 保留旧文件');
-                    return ok === true;
-                }, function () {
-                    console.warn('[ComfyUI Canvas] 注册表存盘失败(原子写), 保留旧文件');
-                    return false;
-                });
+                var source = _registrySource;
+                function saveSnapshot() {
+                    _registryRetry = null;
+                    var saving = _registrySaveChain.then(function () {
+                        return global.AEComfyUI.atomicWriteFile(target, payload, source);
+                    }).catch(function () { return false; }).then(function (ok) {
+                        if (!ok) {
+                            console.warn('[ComfyUI Canvas] 注册表存盘失败(原子写), 保留旧文件');
+                            if (saving === _registrySaveChain) _registryRetry = saveSnapshot;
+                        }
+                        return ok === true;
+                    });
+                    _registrySaveChain = saving;
+                    return saving;
+                }
+                return saveSnapshot();
             } catch (e) { console.warn('[ComfyUI Canvas] 注册表存盘失败:', e.message); return Promise.resolve(false); }
-            return _registrySaveChain;
         }
 
         // 注册表加载完成后的画布引导（挂载链与回归测试共用）。
@@ -3236,21 +3310,17 @@
         //        false = 该画布本次不可用（未渲染、未覆盖；已标记 + 如实 toast）。
         function _handleCanvasFileFailure(entry, loadErr, renderEmpty) {
             var code = (loadErr && loadErr.code) || 'CHANNEL_FAILURE';
-            // 恢复出口选型：沿用仓库既有 .corrupt 惯例（nodegenStore.backupCorruptFile →
-            // <file>.corrupt.bak，恢复指引已固定为该名）——损坏原文已被 load 侧
-            // 备份，且 backupOk（备份成功）才放行：rename 成功时原名已让给新内容，按空画布
-            // 继续，新编辑正常落盘、原文可手工从 .corrupt.bak 恢复。
-            // 不另立 .corrupt-<ts> 新命名（避免同一致命场景两套恢复路径分叉）。
-            // 备份失败（backupOk=false）时原文件是损坏内容唯一副本，绝不覆盖 → 走不可用分支。
+            // 只有成功备份损坏原文后才开放空画布编辑，并提示实际的备份名称。
             if (code === 'PARSE_FAILED' && loadErr && loadErr.backupOk) {
                 delete _unusableCanvases[entry.id];
+                var backupName = loadErr.backupName || (entry.file + '.corrupt.bak');
                 if (_store && typeof _store.clearReadFailure === 'function') {
-                    _store.clearReadFailure('画布文件损坏，原文已备份为 .corrupt.bak，按空画布重置');
+                    _store.clearReadFailure('画布文件损坏，原文已备份为 ' + backupName);
                 }
                 if (renderEmpty) _renderLoadedCanvas({ ids: [], idMap: {}, groups: [] }, true);
-                console.warn('[ComfyUI Canvas] 画布「' + entry.name + '」文件损坏，已重置为空画布（原文保留在 ' + entry.file + '.corrupt.bak）');
+                console.warn('[ComfyUI Canvas] 画布「' + entry.name + '」文件损坏，已重置为空画布（原文保留在 ' + backupName + '）');
                 if (global.AEToast) {
-                    AEToast.warn(AEI18n.t('画布「') + entry.name + AEI18n.t('」文件损坏，已备份为 ') + entry.file + AEI18n.t('.corrupt.bak 并重置为空画布'));
+                    AEToast.warn(AEI18n.t('画布「{canvas}」文件损坏，已备份为 {file} 并重置为空画布', { canvas: entry.name, file: backupName }));
                 }
                 // 统一在出口回渲菜单栏——bootstrap 失败路径的 _renderCanvasBar 在
                 // 异步 load 回调之前就执行完了，此处不补渲则菜单不会出现 ⚠；本分支还会清掉
@@ -3340,6 +3410,7 @@
         // 不回退用户会停在空白画布且注册表 activeId 指向坏画布。回退本身再失败时只标记
         // 该画布（不再二次回退，防递归）。
         function _revertCanvasLoad(entry, failedEntry) {
+            if (!_canvases.includes(entry)) return;
             console.warn('[ComfyUI Canvas] 目标画布「' + (failedEntry && failedEntry.name) + '」不可用，回退到「' + entry.name + '」');
             var fromKey = _store ? _store.getFile() : '__default__';
             _store.setFile(_canvasFilePath(entry));
@@ -3408,7 +3479,7 @@
             _renderCanvasBar();
         }
 
-        function _deleteCanvas(id) {
+        function _deleteCanvas(id, capture) {
             if (_canvasReadFailed) { _notifyCanvasUnavailable(); return; }   // 注册表级未就绪 → 只读
             if (_canvases.length <= 1) {
                 if (global.AEToast) AEToast.warn(AEI18n.t('至少保留一个画布'));
@@ -3417,9 +3488,16 @@
             var entry = null, idx = -1;
             for (var i = 0; i < _canvases.length; i++) { if (_canvases[i].id === id) { entry = _canvases[i]; idx = i; break; } }
             if (!entry) return;
-            // 删画布文件（默认画布 graph.json 不删——保留作下次默认）
-            if (entry.file !== 'graph.json' && global.AEFS && AEFS.deleteFile) {
-                try { AEFS.deleteFile(_canvasFilePath(entry)); } catch (e) {}
+            if (!_validRegistry(_canvases, _activeCanvasId)) { _notifyCanvasUnavailable(); return; }
+            // 默认画布和文件名与登记 ID 不一致的历史画布只移除登记。
+            var owned = !_unusableCanvases[id] && entry.file.toLowerCase() === 'canvas_' + id.toLowerCase() + '.json';
+            var path = _canvasFilePath(entry);
+            if (owned && !capture && _store && _store.captureCanvasFile) capture = _store.captureCanvasFile(path);
+            var sessions = global.AEComfyUI._genSessionManager;
+            if (sessions && sessions.getAllSessions) {
+                sessions.getAllSessions().forEach(function (session) {
+                    if (session.canvasFile === _canvasFilePath(entry)) sessions.removeSession(session.nodeId, session.canvasFile);
+                });
             }
             delete _unusableCanvases[id];   // 文件级不可用标记随画布删除一并清理
             _canvases.splice(idx, 1);
@@ -3443,10 +3521,16 @@
                     _renderLoadedCanvas(result, true);
                 });
             }
-            // 回执等落盘结果——写失败时如实提示（无条件 success 会让重启后删除的画布复活）
-            _saveRegistry().then(function (ok) {
-                if (!ok) {
+            var saved = _saveRegistry();
+            var removal = owned && _store && _store.deleteCanvasFile
+                ? _store.deleteCanvasFile(path, saved, capture) : true;
+            Promise.all([saved, removal]).then(function (results) {
+                if (!results[0]) {
                     if (global.AEToast) AEToast.error(AEI18n.t('画布注册表保存失败，已删除的「') + entry.name + AEI18n.t('」可能在重启面板后恢复'));
+                    return;
+                }
+                if (!results[1]) {
+                    if (global.AEToast) AEToast.error(AEI18n.t('删除失败：') + path);
                     return;
                 }
                 if (global.AEToast) AEToast.success(AEI18n.t('已删除画布「') + entry.name + AEI18n.punct('」', '"', '」', '“', '”', ' »', '»'));
@@ -3543,12 +3627,24 @@
             document.addEventListener('click', _onCanvasMenuOutside);
         }
 
+        // 弹窗挂在画布外。只允许发起操作时的画布实例处理确认结果。
+        async function _handleCanvasDialog(dialog, apply) {
+            var store = _store, token = _loadToken;
+            _pendingCanvasDialogs++;
+            try {
+                var result = await dialog;
+                if (_mounted && store && store === _store && token === _loadToken) apply(result);
+            } finally {
+                _pendingCanvasDialogs--;
+            }
+        }
+
         function _promptRename(id) {
             if (typeof global.showPrompt !== 'function') return;
             var cur = null;
             for (var i = 0; i < _canvases.length; i++) { if (_canvases[i].id === id) { cur = _canvases[i]; break; } }
             if (!cur) return;
-            global.showPrompt(AEI18n.t('重命名画布'), cur.name).then(function (name) {
+            _handleCanvasDialog(global.showPrompt(AEI18n.t('重命名画布'), cur.name), function (name) {
                 if (name == null) return;
                 _renameCanvas(id, name);
                 _renderCanvasBar();
@@ -3563,7 +3659,7 @@
                 var m = /^画布\s*(\d+)$/.exec(_canvases[i].name);
                 if (m) maxN = Math.max(maxN, parseInt(m[1]));
             }
-            global.showPrompt(AEI18n.t('新建画布'), AEI18n.t('画布 ') + (maxN + 1)).then(function (name) {
+            _handleCanvasDialog(global.showPrompt(AEI18n.t('新建画布'), AEI18n.t('画布 ') + (maxN + 1)), function (name) {
                 if (name == null) return;
                 _createCanvas(name);
             });
@@ -3573,9 +3669,11 @@
             var cur = null;
             for (var i = 0; i < _canvases.length; i++) { if (_canvases[i].id === id) { cur = _canvases[i]; break; } }
             if (!cur) return;
-            if (typeof global.showConfirm !== 'function') { _deleteCanvas(id); return; }
-            global.showConfirm(AEI18n.t('删除画布'), AEI18n.t('确定删除画布「{name}」吗？该画布的节点和连线将丢失，不可恢复。', { name: cur.name }), 'confirm').then(function (ok) {
-                if (ok) _deleteCanvas(id);
+            if (typeof global.showConfirm !== 'function') return;
+            var capture = _store && _store.captureCanvasFile && _store.captureCanvasFile(_canvasFilePath(cur));
+            var dialog = global.showConfirm(AEI18n.t('删除画布'), AEI18n.t('确定删除画布「{name}」吗？该画布的节点和连线将丢失，不可恢复。', { name: cur.name }), 'confirm');
+            _handleCanvasDialog(dialog, function (ok) {
+                if (ok === true && _canvases.indexOf(cur) !== -1) _deleteCanvas(id, capture);
             });
         }
 
@@ -3780,14 +3878,9 @@
                 try {
                     await _comfyController.writeBlobToFile(blobs[i], outPath);
                 } catch (e) {
-                    // 半截落盘**补偿清理**——已写出的 gridcell_*.png 此时没有任何节点
-                    // 引用（节点循环在全部写盘成功后才跑），不删就只能等 mtime 超 24h 被
-                    // _cleanGridTemp 回收。删除失败仍由该清理流程兜底（不阻塞错误回执）
-                    for (var ci = 0; ci <= i; ci++) {
-                        try { await AEFS.deleteFile(_gridTempDir() + '/gridcell_' + ts + '_' + ci + '.png'); } catch (_) {}
-                    }
+                    // 写入失败无法确认文件归属，已落盘的子图留给周期清理复核。
                     if (global.AEToast) AEToast.error(AEI18n.t('拆分落盘失败: ') + (e && e.message || e));
-                    return;   // 未建任何节点：画布/历史/磁盘三方一致（本次已落盘文件已就地回收）
+                    return;
                 }
                 outPaths.push(outPath);
             }
@@ -4467,7 +4560,7 @@
             var fitTok = _nextFitToken(nodeId);
             var fitImg = genPreview.querySelector('img');
             if (fitImg) {
-                var fit = function () { if (_fitTokens[nodeId] !== fitTok) return; _applyMediaFit(nodeId, fitImg.naturalWidth, fitImg.naturalHeight); };
+                var fit = function () { if (!fitTok()) return; _applyMediaFit(nodeId, fitImg.naturalWidth, fitImg.naturalHeight); };
                 if (fitImg.complete && fitImg.naturalWidth) fit();
                 else fitImg.addEventListener('load', fit);
                 fitImg.addEventListener('click', function (e) {
@@ -4743,11 +4836,6 @@
                     if (myToken !== _genTokens[myKey]) return;
                     if (result) {
                         session.writeResult(result);
-                        // 副作用仅作用于当前画布，避免切画布后误刷新旧画布节点
-                        if (session.canvasFile === (_store ? _store.getFile() : '__default__')) {
-                            _refreshDownstreamThumbnails(nodeId);
-                            if (_store) _store.markDirty();
-                        }
                         if (global.AEToast) {
                             if (session.hasQueued()) AEToast.info(AEI18n.t('本批完成，继续生成队列'));
                             else AEToast.success(AEI18n.t('生成完成'));
@@ -4821,11 +4909,6 @@
                     if (myToken !== _genTokens[myKey]) break;
                     if (result2) {
                         session.writeResult(result2);
-                        // 副作用仅作用于当前画布
-                        if (session.canvasFile === (_store ? _store.getFile() : '__default__')) {
-                            _refreshDownstreamThumbnails(nodeId);
-                            if (_store) _store.markDirty();
-                        }
                     } else {
                         // 队列批次同款终态反馈——批间参数变更被写回防护拦截时不再静默
                         session.writeError(AEI18n.t('参数已变更，本批次生成结果已丢弃，请重新生成'));
@@ -5038,6 +5121,11 @@
                 showPreviewGenerating: showPreviewGenerating,
                 showPreviewError: showPreviewError,
                 refreshDownstreamPreviews: _refreshDownstreamPreviews,
+                // 生成期间画布可能重新挂载，结果由接收回填的实例保存。
+                onResultApplied: function (nodeId) {
+                    if (_store) _store.markDirty();
+                    _refreshDownstreamThumbnails(nodeId);
+                },
                 setExecutorResult: function (nodeId, result) {
                     if (_executor) _executor.setResult(nodeId, result);
                 }
@@ -5114,7 +5202,7 @@
                             var fitVid = genPreview.querySelector('video');
                             if (fitVid) {
                                 fitVid.addEventListener('loadedmetadata', function () {
-                                    if (_fitTokens[fromNodeId] !== vidTok) return;
+                                    if (!vidTok()) return;
                                     _applyMediaFit(fromNodeId, fitVid.videoWidth, fitVid.videoHeight);
                                 });
                                 // 点预览视频 → 放大查看（带 controls 播放控件，与输入节点 lightbox 一致）
@@ -5147,7 +5235,7 @@
                 maxContextTokens: 60000
             });
 
-            // 文件持久化：首次进入时创建 comfyui 专属 sessionStore（模块级变量，跨挂载复用）。
+            // 浮聊使用画布实例自己的 sessionStore。
             // 消息写入走 sessionStore 的防抖落盘，卸载时 flush 兜底。
             if (!_panelStore) {
                 var _panelDataDir = 'comfyui';
@@ -5269,6 +5357,7 @@
                 panelRoot: container,
                 getModelLabel: getModelLabel,
                 onClearChat: function () {
+                    if (!_panelHistoryLoaded || _panelHistoryReadFailed) return;
                     if (_panelCtx && typeof _panelCtx.clear === 'function') _panelCtx.clear();
                     var msgs = _panel._expandedEl && _panel._expandedEl.querySelector('.ng-float-msgs');
                     if (msgs) msgs.innerHTML = '';
@@ -5292,20 +5381,18 @@
                     // 渲染历史失败不影响后续新对话流程
                 }
             }
-            // 每次挂载重新走 load 前复位「加载落定」标记——重挂载的加载窗口内
-            // 旧 true 值会让空/未加载快照通过守卫（_panelStore 跨挂载复用）。
-            _panelHistoryLoaded = false;
-            if (_panelStore) {
-                _panelStore.init().then(function () {
+            // 载入期间禁止提交和清空，避免导入历史时覆盖新消息。
+            _reloadPanelHistory = function () {
+                _panelHistoryLoaded = false;
+                _panelHistoryReadFailed = false;
+                return _panelStore.init().then(function () {
                     return _panelStore.load('nodegen_panel');
                 }).then(function (msgs) {
+                    if (!_panelCtx) return;
                     // 落定即置位（含哨兵分支）：守卫只看「load 是否已有结论」，读失败由
                     // _panelHistoryReadFailed 另行拦截，二者叠加保证窗口内零覆盖写。
                     _panelHistoryLoaded = true;
-                    // sessionStore.load 读失败时返回 {__readFailed:true} 哨兵
-                    //（文件在但读不出）——认不出哨兵就按空历史渲染，下一条消息的
-                    // 防抖 save 即整包覆盖原历史文件（聊天记录不可恢复）。此处按失败处理：
-                    // 不导入、不按空渲染可写状态，并禁止后续覆盖写直到重启。
+                    // 读失败时禁止覆盖写，重读成功后才允许提交新消息。
                     if (msgs && msgs.__readFailed) {
                         _panelHistoryReadFailed = true;
                         console.error('[ComfyUI Canvas] 面板历史读取失败，本次未加载，已禁止覆盖写');
@@ -5323,7 +5410,11 @@
                     console.error('[ComfyUI Canvas] 面板历史读取异常，本次未加载，已禁止覆盖写');
                     if (global.AEToast) AEToast.warn(AEI18n.t('面板历史读取失败，本次未加载，不会覆盖原历史'));
                 });
+            };
+            if (_panelStore) {
+                _reloadPanelHistory();
             } else {
+                _panelHistoryLoaded = true;
                 _renderPanelHistory();
             }
 
@@ -5383,6 +5474,8 @@
 
         function _sendPanelChat() {
             if (!_panel || !_panelChat) return;
+            if (!_panelHistoryLoaded) return;
+            if (_panelHistoryReadFailed) { _reloadPanelHistory(); return; }
             // 生成中（busy）拦截第二个 chat 循环——Enter 与发送按钮两条入口
             // 都汇聚到这里，一处守卫即可全覆盖。busy 时 textarea 仍可输入，Enter 仍会
             // 触发本函数，不拦则两路 onToken 共享同一条流式消息节点、双流交错写入。
@@ -5397,6 +5490,8 @@
 
         return {
             mount: mount,
+            flushForMigration: flushForMigration,
+            retryUnmount: retryUnmount,
             unmount: unmount
         };
     }

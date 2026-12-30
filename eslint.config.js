@@ -96,7 +96,7 @@ module.exports = [
     },
     // ② Node 侧
     {
-        files: ['client/shared/bridge-server.js', 'tools/**/*.js'],
+        files: ['client/shared/bridge-server.js', 'client/shared/sheet-worker.js', 'tools/**/*.js'],
         languageOptions: {
             ecmaVersion: 2021,
             sourceType: 'commonjs',

@@ -22,13 +22,13 @@ AS_ExtP is released under the MIT license (see [LICENSE](../LICENSE)). This docu
 
 > This project takes no part in distributing that binary and bears no GPL distribution obligation for it; on a successful install the script prints one GPL notice and keeps the upstream license texts in `vendor/ffmpeg/`. If you redistribute a directory containing ffmpeg, you must satisfy the GPL-3.0-or-later obligations yourself (include the licenses and provide the corresponding source).
 
-### Node.js 22.23.2 — MIT
+### Node.js 22.24.0 — MIT
 
 | Item | Description |
 | --- | --- |
 | Distribution | Distributed with the full Release package (absent from the source repository; for a source clone, install Node ≥ 20.18 yourself) |
 | Location | `vendor/node/node.exe` |
-| Full license text | `vendor/node/LICENSE` — the original from the official `node-v22.23.2-win-x64.zip`, containing the license notices of the components bundled with Node. The install script verifies that distribution package against the pinned SHA-256 `1177b413…` (`tools/install.bat`, `tools/check-env.bat`); the value matches the upstream `SHASUMS256.txt`; the `node.exe` inside the package has the same hash as the `node.exe` in this directory (`0d0f5e39…`) |
+| Full license text | `vendor/node/LICENSE` — the original from the official `node-v22.24.0-win-x64.zip`, containing the license notices of the components bundled with Node. The install script verifies that distribution package against the pinned SHA-256 `4263b6f7…` (`tools/install.bat`, `tools/check-env.bat`); the value matches the upstream `SHASUMS256.txt`; the `node.exe` inside the package has the same hash as the `node.exe` in this directory (`f691be79…`) |
 | Purpose | Runtime for the local Bridge and the stdio MCP server |
 
 ## 2. npm dependencies (`vendor/node_modules/`, distributed with the full Release package)
@@ -51,7 +51,7 @@ Except for the packages marked ※ in the table below, every package directory c
 | jszip | 3.10.1 | MIT OR GPL-3.0-or-later (used under MIT here) |
 | lie | 3.3.0 | MIT |
 | lop | 0.4.2 | BSD-2-Clause |
-| mammoth | 1.12.1 | BSD-2-Clause |
+| mammoth | 1.12.3 | BSD-2-Clause |
 | option | 0.2.4 | BSD-2-Clause |
 | pako | 1.0.11 | MIT AND Zlib ※ (the package contains only the MIT text; the full Zlib text is in the appendix) |
 | path-is-absolute | 1.0.1 | MIT |

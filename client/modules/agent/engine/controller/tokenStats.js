@@ -15,6 +15,8 @@
         var SAVE_DEBOUNCE_MS = (typeof opts.saveDebounceMs === 'number' && opts.saveDebounceMs >= 0)
             ? opts.saveDebounceMs : 1000;
         var _saveTimer = null;
+        var _lastSnapshot = null;
+        var _restoreSeq = 0;
 
         function _clearSaveTimer() {
             if (_saveTimer) {
@@ -107,7 +109,16 @@
                     + '，当前会话为 ' + targetId + '（防写错会话文件）');
                 return false;
             }
-            return store.saveTokenStats(targetId, records);
+            // 非流式调用也能追加统计，工具耗时可在同一条记录上更新。
+            var content = JSON.stringify(records);
+            if (_lastSnapshot && _lastSnapshot.store === store && _lastSnapshot.id === targetId &&
+                _lastSnapshot.content === content) return _lastSnapshot.result;
+            var result = store.saveTokenStats(targetId, records);
+            var snapshot = { store: store, id: targetId, content: content, result: result };
+            _lastSnapshot = snapshot;
+            function failed() { if (_lastSnapshot === snapshot) _lastSnapshot = null; }
+            Promise.resolve(result).then(function (ok) { if (ok !== true) failed(); }, failed);
+            return result;
         }
 
         // 取消待触发的防抖保存并立即落盘。面板关闭/模块卸载时调用——这是最后一个
@@ -125,7 +136,13 @@
             var store = opts.getActiveStore();
             var stats = _resolveStats();
             if (!store || !stats || typeof store.loadTokenStats !== 'function') return Promise.resolve();
+            var seq = ++_restoreSeq;
+            var original = stats.records;
+            var before = JSON.stringify(original);
             return store.loadTokenStats(sessionId).then(function (records) {
+                var cm = opts.getActiveCm();
+                if (seq !== _restoreSeq || store !== opts.getActiveStore() || !cm || cm.getSessionId() !== sessionId ||
+                    original !== stats.records || before !== JSON.stringify(stats.records)) return;
                 if (records && records.__readFailed) {
                     console.warn('[TokenStats] 会话 ' + sessionId + ' 的统计文件读取失败，保留内存记录且不覆盖原文件');
                     // 仍刷新一次显示：调用方（switchSession/switchMode）在恢复前已 reset()，
@@ -137,6 +154,7 @@
                 }
                 stats.records = Array.isArray(records) ? records : [];
                 stats.sessionId = sessionId;
+                _lastSnapshot = { store: store, id: sessionId, content: JSON.stringify(stats.records), result: true };
                 if (typeof opts.view.updateTokenStats === 'function') {
                     opts.view.updateTokenStats(stats.getTotal());
                 }

@@ -4,13 +4,23 @@
 
 > 一个把 AI 接入 After Effects 的多模块扩展平台（CEP）。
 >
-> 版本：v1.0.7
+> 版本：v1.1.0
 
 AS_ExtP 是面向 After Effects 的 AI 扩展平台——一个 CEP 面板加两个原生 AE 插件（GLSL 效果宿主与 AE 热盒）。面板由多个模块构成：**Agent**（基于大语言模型的对话式操作）、**ComfyUI**（AI 图像 / 视频生成）、**素材库**（工程素材与预设管理），以及 **MCP / Skill / 记忆 / 模型管理**（能力扩展与配置）。
 
 其中 **Agent 模块**是核心：用一句中文描述需求，AI 就能自主调用内置的 AE 自动化工具完成操作——创建合成、加图层、打关键帧、应用效果、渲染输出，全程无需手写代码；也支持让 AI 直接生成并校验执行 ExtendScript 脚本，甚至生成可在 AE 中实时运行的 GLSL / 线性 JS 像素效果。
 
 此外，Agent 模块的**外接模式**能把整套 AE 操作能力以标准 **MCP Server** 形式供给外部 Agent 软件调用——在 Claude Code / Cursor 里直接说「帮我在 AE 里建个合成」，无需切换到扩展面板。接入方式见 [外接模式接入](#外接模式接入)。
+
+## 1.1.0 新功能与用法
+
+[下载 Windows x64 完整包](https://github.com/ccairs/AS_ExtP/releases/download/v1.1.0/AS_ExtP-1.1.0-win64.zip) · [查看更新说明和校验值](https://github.com/ccairs/AS_ExtP/releases/tag/v1.1.0)
+
+- 在 **全局设置 → 界面与声音 → 转场样式** 中选择「卡片展开」或「分区滑入」。要关闭动效，将「模块转场」设为「关闭动画」。
+- 在单 Agent 模式下打开右侧的 **执行历史**，按对话轮次查看工具调用和工程操作，区分已执行与尚未确认完成的操作。悬浮输入栏支持跨平台切换模型。
+- 在 **素材库** 中启用「只显示丢失素材」，多选条目后右键选择「重新定位丢失素材…」，再指定素材所在文件夹。导出工程后，请核对报告中仍引用原路径的素材。
+- `queryDetails` 支持将多种查询合并为一次调用。用 `read_image` 定位画面元素时，传入 `"grid": true, "gridSize": 100` 即可叠加像素坐标网格，原图保持不变。
+- GLSL 着色器可以读取图层蒙版。启用 `@maskSource` 后，若输入非空且 AE 以全分辨率请求整层，绘制范围可扩展到整个图层。
 
 ---
 
@@ -191,7 +201,7 @@ C:\Program Files (x86)\Common Files\Adobe\CEP\extensions\AS_ExtP
 | 症状 / 错误码 | 原因与处置 |
 | --- | --- |
 | `PANEL_OFFLINE` | Bridge 在运行但面板连接已断开——打开 AS_ExtP 面板 |
-| `BRIDGE_OFFLINE` | Bridge 没起来（AE 未启动 / 面板从未打开）——先打开面板让宿主拉起 Bridge，或手动 `node client/shared/ae-bridge.js` |
+| `BRIDGE_OFFLINE` | Bridge 没起来（AE 未启动 / 面板从未打开）——先打开面板让宿主拉起 Bridge |
 | `EXTERNAL_MODE_OFF` | 「外部访问授权」总开关未开（切到外接档不代表已授权，需在状态卡手动拨开）；只拦工具执行，工具清单仍可列出 |
 | `CONFIRM_REQUIRED` | 该操作需确认，但当前客户端不支持确认交互——换客户端或切「自动」档 |
 | `CONFIRM_TIMEOUT` | 确认弹窗 60 秒内无应答，本次未执行 |
@@ -200,7 +210,7 @@ C:\Program Files (x86)\Common Files\Adobe\CEP\extensions\AS_ExtP
 | `QUEUE_FULL` | 排队上限 32，稍后重试 |
 | `RELAY_TIMEOUT` / `EXT_TIMEOUT` | 面板回包超时——相对闸门 90 秒（stdio 侧 100 秒），面板的 `ext_progress` 心跳会持续续期；调用可能仍在执行，先查调用日志再决定是否重试 |
 | `EXT_TASK_PENDING` | 面板执行超过 30 分钟（固定上限，心跳不延长）——回包错误文本带 `taskId`，底层调用继续执行，用 `ext_task_get` 按 `taskId` 查询结果（面板重载后任务表清空） |
-| HTTP 端点返回 503 | Bridge 未挂载该端点——确认 Bridge 由面板（或 `node client/shared/ae-bridge.js`）拉起 |
+| HTTP 端点返回 503 | Bridge 未挂载该端点——确认 Bridge 由面板拉起 |
 | 连不上 9877 | 端口被占用已顺延——逐个探测 `http://127.0.0.1:9877-9886/health` |
 
 ---

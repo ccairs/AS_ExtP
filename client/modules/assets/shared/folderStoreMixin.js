@@ -3,130 +3,19 @@
 
     function _norm(f) { return String(f || '').replace(/^\/+|\/+$/g, ''); }
 
-    // ── 清单原子写 + 损坏备份公共助手（对齐 ae-tools/effectsCache.js 的 .tmp → rename 模式）──
-    // 三个 store（refStore/presetStore/projectAssetStore）与 folderStoreMixin 的清单
-    // 落盘统一走这里。先写 <file>.tmp 再 rename 到正式名，写盘窗口内进程中断不再
-    // 留下半截文件；rename 通道对已存在的目标文件可能失败（Bridge 的 fs.renameSync
-    // 可覆盖，ExtendScript File.rename 回退不能），此时把旧正式文件挪到 .recovery-<时间戳>
-    // 旁路后重试一次（旧文件删除的前置条件从「重试前」改为「rename 已
-    // 验证成功」），重试成功才删旁路旧文件。全失败返回 false（调用方按写入失败处理），
-    // 且绝不清理 tmp——改名 .recovery-<时间戳> 留存、旁路旧文件尽力放回原位，新/旧
-    // 内容至少各有一份在盘上（若旧文件先删 + tmp 清理 → 两份同毁，下次 load
-    // 按空态处理，refs.json 全部条目 / index.json 用户元数据不可恢复丢失）。
-    // renameFile 不可用（极端降级环境/仅 mock writeFile 的旧测试）时回退直写，
-    // 无原子写保护。
-
-    // recovery 留存名生成——同毫秒多次尝试需互不相同（追加自增序号），
-    // 旧文件旁路名与 tmp 留存名共用
-    var _recoverySeq = 0;
-    function _nextRecoveryPath(filePath) {
-        _recoverySeq = (_recoverySeq + 1) % 1000000000;
-        return filePath + '.recovery-' + Date.now() + '-' + _recoverySeq;
+    async function atomicWriteJson(AEFS, filePath, content, options) {
+        try { return await AEFS.writeFile(filePath, content, options || { atomic: true }) === true; }
+        catch (_) { return false; }
     }
 
-    function atomicWriteJson(AEFS, filePath, content) {
-        if (!AEFS || typeof AEFS.writeFile !== 'function') return Promise.resolve(false);
-        if (typeof AEFS.renameFile !== 'function') return AEFS.writeFile(filePath, content);
-        var tmpPath = filePath + '.tmp';
-        // rename 失败后的重试一旦启动，tmp 就可能成为新内容的唯一副本
-        // （旧正式文件已挪旁路）——此后任何异常兜底都不得再清理 tmp
-        var _inRetry = false;
-        function _cleanupTmp() {
-            try { if (AEFS.deleteFile) AEFS.deleteFile(tmpPath).catch(function () {}); } catch (_) {}
-        }
-        // rename 失败兜底——tmp 是新内容唯一副本，绝不清理：改名
-        // .recovery-<时间戳> 留存；挪到旁路的旧正式文件尽力放回原位（放回失败则
-        // 旧内容留在旁路名下）。两步均 best-effort，只影响留痕形态，不改变结论。
-        function _preserveBothCopies(asidePath, movedOk) {
-            var keepPath = _nextRecoveryPath(filePath);
-            var park = AEFS.renameFile(tmpPath, keepPath).catch(function () {});
-            var restore = movedOk ? AEFS.renameFile(asidePath, filePath).catch(function () {}) : null;
-            return Promise.all([park, restore || Promise.resolve()]).then(function () { return false; });
-        }
-        return AEFS.writeFile(tmpPath, content).then(function (writeOk) {
-            if (!writeOk) return false;
-            return AEFS.renameFile(tmpPath, filePath).then(function (renameOk) {
-                if (renameOk) return true;
-                // rename 失败先复核 tmp 仍在——并发写交错时（另一路写恰好
-                // 消费了同名 tmp），失败原因是 tmp 缺失而非目标已存在，动正式文件会
-                // 毁掉并发者刚落位的好数据。tmp 不在 → 放弃本次写入，绝不动正式文件。
-                // （三 store 的写入已被 _serialized 队列串行保护，此处复核为纵深防御）
-                var recheck = (typeof AEFS.exists === 'function')
-                    ? AEFS.exists(tmpPath) : Promise.resolve(true);
-                return recheck.then(function (tmpAlive) {
-                    if (!tmpAlive) return false;
-                    // 旧正式文件先挪到 .recovery-<时间戳> 旁路（而非直接删除），
-                    // rename 成功后才删旁路旧文件；仍失败则两份内容都留在盘上
-                    var asidePath = _nextRecoveryPath(filePath);
-                    _inRetry = true;
-                    // 旁路挪移失败/被拒都归一为 movedOk=false：旧正式文件原位未动，重试照常进行
-                    var moveAside = AEFS.renameFile(filePath, asidePath).then(function (ok) { return ok; },
-                        function () { return false; });
-                    return moveAside.then(function (movedOk) {
-                        return AEFS.renameFile(tmpPath, filePath).then(function (retryOk) {
-                            if (!retryOk) return _preserveBothCopies(asidePath, movedOk);
-                            if (movedOk && AEFS.deleteFile) {
-                                // rename 已验证成功：旁路旧文件确认可删（fire-and-forget，对齐 _cleanupTmp）
-                                try { AEFS.deleteFile(asidePath).catch(function () {}); } catch (_) {}
-                            }
-                            return true;
-                        }, function () {
-                            return _preserveBothCopies(asidePath, movedOk);
-                        });
-                    });
-                });
-            });
-        }).catch(function () {
-            // 重试已启动后 tmp 可能是唯一幸存副本，绝不在此清理（注意：
-            // 此处会把 rename 失败现场的 tmp 一并删除，两份内容同毁）
-            if (!_inRetry) _cleanupTmp();
-            return false;
-        });
-    }
-
-    // ── 损坏清单保留为 <file>.corrupt.bak ──
-    // load 侧解析失败时先把损坏文件挪到 .bak（用户元数据可手工恢复），再走空态；
-    // 随后的重建/覆盖落盘不影响 .bak。rename 失败（如 .bak 已存在，rename 通道对
-    // 已存在目标可能失败）时删旧 .bak 重试一次；再失败回退 copyFile（原件留在原位，
-    // 由下次原子写替换）；任何失败仅返回 false 不抛（空态流程不因备份失败而中断）。
-    function backupCorruptFile(AEFS, filePath) {
-        var bakPath = filePath + '.corrupt.bak';
-        if (!AEFS) return Promise.resolve(false);
-        if (typeof AEFS.renameFile === 'function') {
-            return AEFS.renameFile(filePath, bakPath).then(function (ok) {
-                if (ok) return true;
-                var del = (typeof AEFS.deleteFile === 'function')
-                    ? AEFS.deleteFile(bakPath) : Promise.resolve(true);
-                return del.then(function () {
-                    return AEFS.renameFile(filePath, bakPath);
-                }, function () { return false; }).then(function (ok2) {
-                    // rename 双失败（.bak 被占用/通道异常）回退 copyFile——
-                    // 损坏原件留在原位虽会被随后的空态重建覆盖，但 .bak 里已有副本可恢复
-                    if (ok2) return true;
-                    if (typeof AEFS.copyFile !== 'function') {
-                        console.warn('[AEAssetsShared] 损坏文件备份失败: ' + filePath);
-                        return false;
-                    }
-                    return AEFS.copyFile(filePath, bakPath).then(function (cpOk) {
-                        if (!cpOk) console.warn('[AEAssetsShared] 损坏文件备份失败: ' + filePath);
-                        return cpOk;
-                    });
-                });
-            }, function () {
-                console.warn('[AEAssetsShared] 损坏文件备份失败: ' + filePath);
-                return false;
-            });
-        }
-        if (typeof AEFS.copyFile === 'function') {
-            return AEFS.copyFile(filePath, bakPath).then(function (ok) {
-                if (!ok) console.warn('[AEAssetsShared] 损坏文件备份失败: ' + filePath);
-                return ok;
-            }, function () {
-                console.warn('[AEAssetsShared] 损坏文件备份失败: ' + filePath);
-                return false;
-            });
-        }
-        return Promise.resolve(false);
+    // 固定备份名只用于首次备份。重名时排他创建独立副本。
+    async function backupCorruptFile(AEFS, filePath) {
+        if (!AEFS || typeof AEFS.copyFile !== 'function') return false;
+        try {
+            if (await AEFS.copyFile(filePath, filePath + '.corrupt.bak', { strict: true }) === true) return true;
+            var suffix = Date.now() + '-' + Math.random().toString(36).slice(2);
+            return await AEFS.copyFile(filePath, filePath + '.corrupt-' + suffix + '.bak', { strict: true }) === true;
+        } catch (_) { return false; }
     }
 
     // ── 清单三态读取（readFileResult 消费方单点）──
@@ -217,6 +106,239 @@
         return f.indexOf(b + '/' + ARCHIVE_DIR_NAME + '/') === 0;
     }
 
+    // 各清单独立串行，目录迁移统一等待所有清单及文件夹的写入。
+    var pendingWrites = new Set();
+    var writeRevision = 0;
+    var activeTransfers = 0;
+
+    // 文件探测、批量复制、宿主对话框均可能先于索引入队，切换视图后仍要保护整个操作。
+    function trackAssetTransfer(operation) {
+        activeTransfers++;
+        writeRevision++;
+        operation.then(function () { activeTransfers--; }, function (err) {
+            activeTransfers--;
+            console.warn('[Assets] 操作失败:', err);
+            if (global.AEToast) global.AEToast.error(AEI18n.t('操作失败'));
+        });
+    }
+
+    function assetCleanupActive(io, dataDir) {
+        if (!io || !dataDir || (global.AEFS !== undefined && global.AEFS !== io)) return false;
+        var shared = global.AEShared;
+        if (!shared || typeof shared.getDataDir !== 'function') return !global.AEFS && !!io;
+        function key(p) { return String(p || '').replace(/\\/g, '/').replace(/\/+$/, '').toLowerCase(); }
+        try {
+            var info = shared.getDataDir();
+            return !!(info && info.dir && !info.fallback && key(info.dir) === key(dataDir));
+        } catch (_) { return false; }
+    }
+
+    function archiveKey(p) {
+        return typeof p === 'string' ? p.replace(/\\/g, '/').toLowerCase() : '';
+    }
+
+    // 归档件是归档区的直接子项。工程包只认自身目录中的主工程，不能和其他登记共用路径。
+    function ownsArchive(base, items, it) {
+        if (!it || it.archived !== true || !Number.isFinite(Date.parse(it.archivedAt)) ||
+            typeof it.id !== 'string' || !/^[\w-]+$/.test(it.id)) return false;
+        var preset = /\/presets$/i.test(base);
+        if (preset ? (it.aepPath || it.targetFolder) : it.ffxPath) return false;
+        var path = archiveKey(preset ? it.ffxPath : it.targetFolder || it.aepPath);
+        var parent = archiveKey(base) + '/' + ARCHIVE_DIR_NAME + '/';
+        if (!path.startsWith(parent) || !/^\d{8}-\d{6}_[^/\\:]+$/.test(path.slice(parent.length)) || /[. ]$/.test(path)) return false;
+        if (preset ? !/\.ffx$/.test(path) : !it.targetFolder && !/\.aep$/.test(path)) return false;
+        if (!preset && it.targetFolder) {
+            var aep = archiveKey(it.aepPath);
+            if (!aep.startsWith(path + '/') || !/^[^/\\:]+\.aep$/.test(aep.slice(path.length + 1))) return false;
+        }
+        return !items.some(function (other) {
+            if (other === it) return false;
+            if (!other || typeof other.id !== 'string' || other.id.toLowerCase() === it.id.toLowerCase()) return true;
+            return [other.ffxPath, other.targetFolder, other.aepPath].some(function (p) {
+                var key = archiveKey(p).replace(/\/+$/, '');
+                return key && (key === path || key.startsWith(path + '/') || path.startsWith(key + '/'));
+            });
+        });
+    }
+
+    async function assetVersion(io, file) {
+        try {
+            var v = await io.realpathAsync(file, { fileVersion: true });
+            return typeof v === 'string' && v ? v : null;
+        } catch (_) { return null; }
+    }
+
+    // 单个文件按版本核对，工程包按相对路径和文件版本清单的摘要核对。
+    async function archiveSnapshot(io, file, folder) {
+        try {
+            if (!folder) {
+                var version = await assetVersion(io, file);
+                return version && { version: version, files: [{ path: file, version: version }], dirs: [] };
+            }
+            var dirs = [folder], files = [], entries = [], seen = new Set();
+            var primary = null;
+            for (var i = 0; i < dirs.length; i++) {
+                var dir = dirs[i];
+                var list = await io.listFilesWithSize(dir, { fileVersion: true });
+                var children = await io.listDirsResult(dir, { quiet: true });
+                if (!Array.isArray(list) || !children || children.ok !== true || !Array.isArray(children.data)) return null;
+                for (var child of children.data) {
+                    if (typeof child !== 'string' || !child || /[\\/:]|[. ]$/.test(child)) return null;
+                    var sub = dir + '/' + child;
+                    if (seen.has(archiveKey(sub))) return null;
+                    seen.add(archiveKey(sub));
+                    entries.push(JSON.stringify([sub.slice(folder.length)]));
+                    dirs.push(sub);
+                }
+                for (var f of list) {
+                    if (!f || typeof f.name !== 'string' || !f.name || /[\\/:]|[. ]$/.test(f.name) ||
+                        typeof f.fileVersion !== 'string' || !f.fileVersion) return null;
+                    var path = dir + '/' + f.name;
+                    if (seen.has(archiveKey(path))) return null;
+                    seen.add(archiveKey(path));
+                    entries.push(JSON.stringify([path.slice(folder.length), f.fileVersion]));
+                    var target = { path: path, version: f.fileVersion };
+                    if (archiveKey(path) === archiveKey(file)) primary = target;
+                    else files.push(target);
+                }
+            }
+            if (!primary && (file !== null || !files.length)) {
+                return files.length ? null : { version: 'empty:' + JSON.stringify(entries.sort()), files: [], dirs: dirs.reverse() };
+            }
+            if (primary) files.push(primary);
+            var bytes = new TextEncoder().encode(JSON.stringify(entries.sort()));
+            var digest = await global.crypto.subtle.digest('SHA-256', bytes);
+            var stamp = Array.from(new Uint8Array(digest), function (b) { return b.toString(16).padStart(2, '0'); }).join('');
+            return { version: stamp, files: files, dirs: dirs.reverse() };
+        } catch (_) { return null; }
+    }
+
+    async function archiveVersion(io, file, folder) {
+        var snapshot = await archiveSnapshot(io, file, folder);
+        return snapshot && snapshot.files.length ? snapshot.version : null;
+    }
+
+    async function prepareManifestCleanup(io, dataDir, manifest, items) {
+        var panelIo = global.AEFS;
+        function active() { return global.AEFS === panelIo && assetCleanupActive(io, dataDir); }
+        if (!active() || !await canCleanPreviews(io, manifest)) return null;
+        var version = await assetVersion(io, manifest);
+        if (!version) return null;
+        var read;
+        try {
+            read = await readManifestThreeState(io, manifest);
+            if (read.state !== 'ok' || JSON.stringify(JSON.parse(read.raw).items) !== JSON.stringify(items)) return null;
+        } catch (_) { return null; }
+        async function current() {
+            return active() && await assetVersion(io, manifest) === version && active();
+        }
+        return {
+            current: current, active: active,
+            writeOptions: { atomic: true, expectedVersion: version, expectedContent: read.raw }
+        };
+    }
+
+    // 手动清理把确认范围限定在弹窗前已经核实的版本。
+    async function prepareArchivePurge(io, dataDir, base, items, ids) {
+        var scope = await prepareManifestCleanup(io, dataDir, base + '/index.json', items);
+        if (!scope) return null;
+        var versions = new Map(), unverified = 0;
+        for (var it of items) {
+            if (!it.archived || (ids && !ids.includes(it.id)) || !ownsArchive(base, items, it)) continue;
+            var snapshot = await archiveSnapshot(io, it.ffxPath || it.aepPath, it.targetFolder);
+            if (snapshot && snapshot.files.length && snapshot.version !== it.archiveVersion) unverified++;
+            versions.set(it.id, snapshot && snapshot.version);
+        }
+        if (!await scope.current()) return null;
+        return { versions: versions, current: scope.current, unverified: unverified };
+    }
+
+    async function prepareArchiveCleanup(io, dataDir, base, items, prepared) {
+        var scope = await prepareManifestCleanup(io, dataDir, base + '/index.json', items);
+        if (!scope || (prepared && !await prepared.current())) return null;
+        scope.owns = function (it) {
+            return ownsArchive(base, items, it) && (!prepared || prepared.versions.has(it.id));
+        };
+        scope.remove = async function (it, automatic) {
+            var snapshot = await archiveSnapshot(io, it.ffxPath || it.aepPath, it.targetFolder);
+            if (!snapshot) return false;
+            // 自动清理要求归档时的版本与当前文件一致。没有版本的旧归档保留供手动核对。
+            if (automatic && (!it.archiveVersion || snapshot.version !== it.archiveVersion)) return false;
+            if (prepared && snapshot.version !== prepared.versions.get(it.id)) return false;
+            for (var f of snapshot.files) {
+                if (!await scope.current() ||
+                    await io.deleteFile(f.path, { strict: true, expectedVersion: f.version }) !== true) return false;
+            }
+            for (var dir of snapshot.dirs) {
+                if (!await scope.current() || await io.rmdir(dir, { strict: true }) !== true) return false;
+            }
+            return true;
+        };
+        return scope;
+    }
+
+    // 索引旁有损坏备份时可以发现并复制工程，所有来源与预览都需保留。
+    async function manifestState(AEFS, manifest) {
+        var pos = manifest.lastIndexOf('/');
+        var dir = manifest.slice(0, pos), prefix = manifest.slice(pos + 1).toLowerCase() + '.';
+        try {
+            var names;
+            if (AEFS.listFilesResult) {
+                var list = await AEFS.listFilesResult(dir);
+                if (!list || list.ok !== true) return 'unknown';
+                names = list.data;
+            } else names = await AEFS.listFiles(dir);
+            if (!Array.isArray(names)) return 'unknown';
+            var state = 'clean';
+            for (var n of names) {
+                if (typeof n !== 'string') return 'unknown';
+                if (!n.toLowerCase().startsWith(prefix)) continue;
+                if (!/^corrupt(?:-\d+-[a-z0-9]+)?\.bak$/i.test(n.slice(prefix.length))) return 'unknown';
+                state = 'backup';
+            }
+            return state;
+        } catch (_) { return 'unknown'; }
+    }
+
+    async function canCleanPreviews(AEFS, manifest) {
+        return await manifestState(AEFS, manifest) === 'clean';
+    }
+
+    function createWriteQueue() {
+        var tail = Promise.resolve();
+        var loadError = null;
+        function enqueue(fn, loading) {
+            var operation = tail.then(function () {
+                if (!loading && loadError) throw loadError;
+                return fn();
+            });
+            pendingWrites.add(operation);
+            writeRevision++;
+            function settled() { pendingWrites.delete(operation); }
+            tail = operation.then(function () {
+                if (loading) loadError = null;
+                settled();
+            }, function (err) {
+                if (loading) loadError = err || new Error('Manifest load failed');
+                settled();
+            });
+            return operation;
+        }
+        // 读失败后仅允许重新加载，成功后再处理后续写入。
+        enqueue.load = function (fn) { return enqueue(fn, true); };
+        return enqueue;
+    }
+
+    async function flushForMigration() {
+        if (activeTransfers) return false;
+        try {
+            while (pendingWrites.size) await Promise.all(pendingWrites);
+        } catch (_) { return false; }
+        if (activeTransfers) return false;
+        var revision = writeRevision;
+        return function () { return writeRevision === revision; };
+    }
+
     // opts: { AEFS, foldersPath, logTag }
     function createFolderStoreMixin(opts) {
         opts = opts || {};
@@ -235,21 +357,15 @@
         var _listEntries = typeof opts.listEntries === 'function' ? opts.listEntries : null;
 
         // 串行化：.folders.json 全局共享，并发写会互相覆盖丢数据
-        var _fmQueue = Promise.resolve();
-        function _serialized(fn) {
-            var p = _fmQueue.then(fn, fn);
-            _fmQueue = p.then(function () {}, function () {});
-            return p;
-        }
+        var _serialized = createWriteQueue();
 
         async function _saveFolders() {
-            // 原子写（.tmp → rename）——写盘窗口中断不再截断 .folders.json
             var ok = await global.AEAssetsShared.atomicWriteJson(_AEFS, _foldersPath, JSON.stringify(_folders));
             if (!ok) throw new Error(AEI18n.t('写入 .folders.json 失败'));
         }
 
         async function loadFolders() {
-            return _serialized(function () { return _loadFoldersInner(); });
+            return _serialized.load(_loadFoldersInner);
         }
         async function _loadFoldersInner() {
             // 三态读取（单点助手 readManifestThreeState，本文件内单点直调）——
@@ -263,17 +379,19 @@
             if (rs.state === 'failed') {
                 throw new Error(AEI18n.t('.folders.json 读取失败(') + rs.code + (rs.channel ? '@' + rs.channel : '') + AEI18n.t(')，已中止加载以防覆盖'));
             }
-            _folders.length = 0;
-            if (!rs.raw) return;
-            try {
-                var parsed = JSON.parse(rs.raw);
-                if (Array.isArray(parsed)) _folders.push.apply(_folders, parsed);
-            } catch (e) {
-                // 解析失败必须可见：静默清空后任意写入会把损坏状态覆盖回磁盘，记录永久丢失
-                // 先保留 .corrupt.bak 再按空处理（旧记录可手工恢复）
-                console.warn(_logTag + ' .folders.json 解析失败，已保留损坏文件为 ' + _foldersPath + '.corrupt.bak，空文件夹记录按空处理: ' + (e && e.message ? e.message : e));
-                await global.AEAssetsShared.backupCorruptFile(_AEFS, _foldersPath);
+            var parsed = [];
+            if (rs.raw != null) {
+                try {
+                    parsed = JSON.parse(rs.raw);
+                    if (!Array.isArray(parsed)) throw new Error('Invalid folder manifest');
+                } catch (e) {
+                    if (!await backupCorruptFile(_AEFS, _foldersPath)) throw new Error(AEI18n.t('文件夹清单损坏，无法备份，已暂停写入'));
+                    console.warn(_logTag + ' 已备份损坏的文件夹清单:', _foldersPath);
+                    parsed = [];
+                }
             }
+            _folders.length = 0;
+            _folders.push.apply(_folders, parsed);
         }
 
         // 空文件夹判定：_folders 是"显式创建过"的文件夹记录（条目移入不移除记录，供清空后仍显示），
@@ -439,11 +557,67 @@
         };
     }
 
+    // 核验与后续索引操作在各库的同一写队列内运行。
+    async function probeAssets(aefs, items, field, ids, missingOnly) {
+        var scope = ids ? new Set(ids) : null;
+        var targets = items.filter(function (it) {
+            return !isArchived(it) && (!scope || scope.has(it.id)) && (!missingOnly || it.missing);
+        });
+        var states = new Map();
+        var unknownIds = [];
+        var paths = targets.map(function (it) { return it[field]; });
+        var results;
+        if (paths.length) {
+            try { results = await aefs.existsBatch(paths, { preserveUnknown: true }); }
+            catch (_) { results = null; }
+        }
+        targets.forEach(function (it, i) {
+            var exists = Array.isArray(results) && paths[i] ? results[i] : null;
+            if (typeof exists === 'boolean') states.set(it, exists);
+            else unknownIds.push(it.id);
+        });
+        return { states: states, unknownIds: unknownIds };
+    }
+
+    async function scanAssetPaths(aefs, items, field, save) {
+        var probe = await probeAssets(aefs, items, field);
+        var changes = [];
+        var missingCount = 0;
+        probe.states.forEach(function (exists, it) {
+            if (!exists) missingCount++;
+            if (it.missing === !exists) return;
+            changes.push({ item: it, prev: it.missing });
+            it.missing = !exists;
+        });
+        if (changes.length) {
+            try { await save(); }
+            catch (err) {
+                changes.forEach(function (p) { p.item.missing = p.prev; });
+                throw err;
+            }
+        }
+        return { missingCount: missingCount, changed: changes.length > 0, unknownIds: probe.unknownIds };
+    }
+
+    global.AEAssetsShared.probeAssets = probeAssets;
+    global.AEAssetsShared.scanAssetPaths = scanAssetPaths;
+    global.AEAssetsShared.createWriteQueue = createWriteQueue;
+    global.AEAssetsShared.trackAssetTransfer = trackAssetTransfer;
+    global.AEAssetsShared.flushForMigration = flushForMigration;
     global.AEAssetsShared.createFolderStoreMixin = createFolderStoreMixin;
     // 原子写/损坏备份助手导出——refStore/presetStore/projectAssetStore 复用
     // （本文件先于三个 store 加载，见 scripts.manifest.js 顺序）
     global.AEAssetsShared.atomicWriteJson = atomicWriteJson;
     global.AEAssetsShared.backupCorruptFile = backupCorruptFile;
+    global.AEAssetsShared.manifestState = manifestState;
+    global.AEAssetsShared.canCleanPreviews = canCleanPreviews;
+    global.AEAssetsShared.prepareManifestCleanup = prepareManifestCleanup;
+    global.AEAssetsShared.prepareArchivePurge = prepareArchivePurge;
+    global.AEAssetsShared.archiveVersion = archiveVersion;
+    global.AEAssetsShared.snapshotAssetFiles = archiveSnapshot;
+    global.AEAssetsShared.assetVersion = assetVersion;
+    global.AEAssetsShared.prepareArchiveCleanup = prepareArchiveCleanup;
+    global.AEAssetsShared.assetCleanupActive = assetCleanupActive;
     // 三态读取助手导出——presetStore/projectAssetStore 复用
     global.AEAssetsShared.readManifestThreeState = readManifestThreeState;
     // 归档常量与纯函数（三 store 共用；导出供 bootstrap 回执与单测注入 now 使用）
@@ -465,8 +639,8 @@
             .replace(/\\/g, '/').replace(/^\/+|\/+$/g, '')
             .split('/').filter(function (x) { return x !== ''; });
         for (var i = 0; i < segs.length; i++) {
-            if (segs[i] === ARCHIVE_DIR_NAME) return ARCHIVE_DIR_NAME;
-            if (segs[i].indexOf('___trash__') === 0) return segs[i];
+            if (segs[i].toLowerCase() === ARCHIVE_DIR_NAME) return ARCHIVE_DIR_NAME;
+            if (segs[i].toLowerCase().indexOf('___trash__') === 0) return segs[i];
         }
         return null;
     }

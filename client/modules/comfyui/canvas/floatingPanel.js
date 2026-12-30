@@ -136,20 +136,18 @@
             expandedEl.classList.add('ng-hidden');
             box.classList.remove('ng-hidden');
         }
-        expandedEl.addEventListener('click', function (e) {
+        var clearEpoch = 0;
+        var destroyed = false;
+        expandedEl.addEventListener('click', async function (e) {
             if (e.target.classList.contains('ng-float-close')) collapse();
             if (e.target.classList.contains('ng-float-clear-chat') && typeof opts.onClearChat === 'function') {
-                // 清空对话会立即经 _schedulePanelSave 覆盖落盘 nodegen_panel.json，不可恢复——
-                // 先经全局 showConfirm（danger）确认；降级按本模块既有写法（canvasIndex 删除
-                // 画布同款）：showConfirm 缺席（极老环境）不弹直接执行。
-                if (typeof global.showConfirm !== 'function') {
-                    opts.onClearChat();
-                    return;
-                }
-                global.showConfirm(AEI18n.t('清空对话'), AEI18n.t('将永久删除该面板的全部对话记录（不可恢复），确定？'), 'danger')
-                    .then(function (ok) {
-                        if (ok) opts.onClearChat();
-                    });
+                if (destroyed || _busy || typeof global.showConfirm !== 'function') return;
+                var epoch = ++clearEpoch;
+                var ok;
+                try {
+                    ok = await global.showConfirm(AEI18n.t('清空对话'), AEI18n.t('将永久删除该面板的全部对话记录（不可恢复），确定？'), 'danger');
+                } catch (_) { return; }
+                if (ok === true && !destroyed && !_busy && epoch === clearEpoch) opts.onClearChat();
             }
         });
 
@@ -225,6 +223,7 @@
 
         // ── 聊天 API ──
         function appendMsg(role, text) {
+            clearEpoch++;
             var msgs = expandedEl.querySelector('.ng-float-msgs');
             var div = document.createElement('div');
             div.className = 'ng-float-msg ng-float-msg-' + role;
@@ -246,6 +245,7 @@
         var _busy = false;
         function setBusy(busy) {
             _busy = !!busy;
+            if (_busy) clearEpoch++;
             expandedEl.querySelector('.ng-float-send').classList.toggle('ng-hidden', busy);
             expandedEl.querySelector('.ng-float-stop').classList.toggle('ng-hidden', !busy);
         }
@@ -257,6 +257,7 @@
         }
 
         function destroy() {
+            destroyed = true;
             if (box.parentNode) box.parentNode.removeChild(box);
             if (expandedEl.parentNode) expandedEl.parentNode.removeChild(expandedEl);
         }

@@ -212,10 +212,10 @@
         var AR = (global.AEAssetsShared && global.AEAssetsShared.ARCHIVE_DIR_NAME) || '___archive__';
         var segs = f.split('/');
         for (var i = 0; i < segs.length; i++) {
-            if (segs[i] === AR) {
+            if (segs[i].toLowerCase() === AR) {
                 return '文件夹路径不能使用系统保留目录「' + AR + '」（归档区由 archive/restore 管理）: ' + folder;
             }
-            if (segs[i].indexOf('___trash__') === 0) {
+            if (segs[i].toLowerCase().indexOf('___trash__') === 0) {
                 return '文件夹路径不能使用系统保留目录「___trash__」（垃圾区）: ' + folder;
             }
         }
@@ -439,7 +439,7 @@
                 });
                 case 'scanMissing':
                     return store.scanMissing().then(function (r) {
-                        return _ok('扫描完成，丢失条目数: ' + r.missingCount);
+                        return _ok('扫描完成，丢失条目数: ' + r.missingCount + '，未核验: ' + (r.unknownIds || []).length);
                     }).catch(_asyncErr);
 
                 // ── 写（仅 asset_refs）──

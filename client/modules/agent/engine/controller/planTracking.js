@@ -15,13 +15,16 @@
                 if (!opts.agentSessionStore || typeof opts.agentSessionStore.savePlan !== 'function') return;
                 var sid = opts.agentContextManager.getSessionId();
                 if (!sid) return;
-                opts.setPendingPlanSave(opts.agentSessionStore.savePlan(sid, { steps: opts.getActivePlan().steps })
+                var pending = opts.agentSessionStore.savePlan(sid, { steps: opts.getActivePlan().steps })
                     .catch(function (e) {
                         console.warn('[Agent] persistPlan failed: ' + (e && e.message || e));
                         return false;
-                    }));
+                    });
+                opts.setPendingPlanSave(pending);
+                return pending;
             } catch (e) {
                 console.warn('[Agent] persistPlan error: ' + (e && e.message || e));
+                return false;
             }
         }
 

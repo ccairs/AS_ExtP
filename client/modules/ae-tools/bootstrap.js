@@ -403,6 +403,62 @@
         return Math.max(baseTimeoutMs, n * PREVIEW_FRAME_WAIT_MS + PREVIEW_BATCH_TAIL_MS);
     }
 
+    // 只给确定会启动队列的顶层调用备份。条件执行、改动队列后再渲染等脚本需拆分。
+    function _queueRenderPlan(source) {
+        if (!source || !/\brenderQueue\b/.test(source) || !/\brender\b/.test(source)) return null;
+        var parser = global.AEGate && global.AEGate._acorn;
+        var tree;
+        try { tree = parser.parse(source, { ecmaVersion: 3, allowReturnOutsideFunction: true }); }
+        catch (_) {
+            if (/^\s*(?:return[ \t]+)?app\.project\.renderQueue\.render\(\)\s*(?:;|$)/.test(source)) return 'start';
+            return /\brender\s*\(/.test(source) ? 'split' : null;
+        }
+        var aliases = Object.create(null);
+        aliases.app = 'app';
+        function property(node) {
+            if (!node || node.type !== 'MemberExpression') return '';
+            return node.computed ? node.property.value : node.property.name;
+        }
+        function reference(node) {
+            if (!node) return '';
+            if (node.type === 'Identifier') return aliases[node.name] || '';
+            var key = property(node);
+            if (key === 'project' && reference(node.object) === 'app') return 'project';
+            if (key === 'renderQueue' && reference(node.object) === 'project') return 'queue';
+            return '';
+        }
+        var calls = [], pending = [tree];
+        while (pending.length) {
+            var node = pending.pop();
+            if (node.type === 'CallExpression' && property(node.callee) === 'render') calls.push(node);
+            for (var key of Object.keys(node)) {
+                var child = node[key];
+                if (Array.isArray(child)) {
+                    for (var part of child) if (part && part.type) pending.push(part);
+                } else if (child && child.type) pending.push(child);
+            }
+        }
+        if (!calls.length) return null;
+        if (calls.length !== 1 || calls[0].arguments.length) return 'split';
+        for (var statement of tree.body) {
+            if (statement.type === 'EmptyStatement') continue;
+            var expr = statement.type === 'ReturnStatement' ? statement.argument : statement.expression;
+            if (expr && expr.type === 'AssignmentExpression' && expr.operator === '=' && expr.left.name === 'result') expr = expr.right;
+            if (statement.type === 'VariableDeclaration') {
+                for (var d of statement.declarations) {
+                    if (d.id.name === 'app') return 'split';
+                    if (d.init === calls[0]) return reference(d.init.callee.object) === 'queue' ? 'start' : 'split';
+                    var ref = reference(d.init);
+                    if (d.init && d.init.type !== 'Literal' && !ref) return 'split';
+                    aliases[d.id.name] = ref;
+                }
+            } else if (expr === calls[0]) {
+                return reference(expr.callee.object) === 'queue' ? 'start' : 'split';
+            } else if (statement.type !== 'ExpressionStatement' || !expr || expr.type !== 'Literal') return 'split';
+        }
+        return 'split';
+    }
+
     function createHandler(extendScriptCode, opts) {
         var wrapUndo = !!(opts && typeof opts === 'object' && opts.wrapUndo === true);
         var undoInCore = !!(opts && typeof opts === 'object' && opts.undoInCore === true);
@@ -438,6 +494,10 @@
             // 语义不变），只有等待/占用文案改说「外接」而不是「single」。
             var _laneId = (ctx && typeof ctx.laneId === 'string' && ctx.laneId) ? ctx.laneId : 'single';
             var _isExtCaller = /^ext:/.test(String((ctx && ctx.callerId) || ''));
+            var _receiptSession = null;
+            if (!_isExtCaller && ctx && typeof ctx.getActiveSessionId === 'function') {
+                try { _receiptSession = ctx.getActiveSessionId() || null; } catch (_) {}
+            }
             var _toolLabel = (opts && opts.name) ? String(opts.name) : 'ae-tool';
             var _owner = { laneId: _laneId, name: _toolLabel, external: _isExtCaller };
             var _taskToken = {};
@@ -500,16 +560,19 @@
             if (!_gateTool.ok) {
                 var _gateAlt = (_gateTool.error && _gateTool.error.alternative)
                     ? ' ' + _gateTool.error.alternative : '';
+                var _gateHelp = _gateTool.error && (_gateTool.error.construct === 'SyntaxError' || _gateTool.error.syntaxError)
+                    ? '。请修正工具代码的 ES3 语法。'
+                    : '。工具代码（含手工编辑后的 ae_tools.json）须在能力白名单内；如需该能力请修改工具代码或改用参数式工具。';
                 return Promise.resolve({
                     success: false, isError: true,
-                    content: [{ type: 'text', text: '[AE_LLM] AE 工具被 AST 门拒绝：' + _gateTool.displayText + _gateAlt + '。工具代码（含手工编辑后的 ae_tools.json）须在能力白名单内；如需该能力请修改工具代码或改用参数式工具。' }]
+                    content: [{ type: 'text', text: '[AE_LLM] AE 工具被 AST 门拒绝：' + _gateTool.displayText + _gateAlt + _gateHelp }]
                 });
             }
-            // 门侧 AST 判据：工具代码没有可执行语句（空块/空循环/只有注释或分号）时，拼出的 IIFE
-            // 什么都不做、宿主回「执行成功，未返回结果」——这条通道的假成功（循环检查确认；
-            // 触发例：createAETool({extendScript:"// TODO"}) 建出的工具每次调用都回绿；外接 MCP 通道
-            // 传空 code 也汇聚到这里）。判据与 agent 侧的 EMPTY_CODE 同一个（门返回的
-            // noExecutableStatement，AST 级）。
+            // 空代码、纯注释及空语句不触发宿主调用。
+            // 与 Agent 的 EMPTY_CODE 共用 AST 判定结果 noExecutableStatement。
+
+
+
             if (_gateTool.noExecutableStatement === true) {
                 return Promise.resolve({
                     success: false, isError: true,
@@ -517,6 +580,13 @@
                 });
             }
             var extendScriptEmitted = _gateTool.emitted;
+            var queuePlan = _queueRenderPlan(extendScriptEmitted);
+            var authoredPlan = (undoInCore || /\bexecuteExtendScript\s*\(/.test(extendScriptEmitted))
+                && args && typeof args.code === 'string' && _queueRenderPlan(args.code);
+            if (queuePlan === 'split' || authoredPlan === 'split') {
+                return Promise.resolve({ success: false, isError: true, content: [{ type: 'text',
+                    text: '无法在开始渲染前确认输出。请单独调用 app.project.renderQueue.render()，或使用 renderComp。' }] });
+            }
             // 渲染触发判据（与 aeTools.jsx 侧镜像，勿单改一处——任何 renderQueue 取用
             // （别名/计算键）与 render( 调用都算渲染触发。便捷入口 addToRenderQueue / startRender
             // 已删除，两个字面量仍留在判据里：存量工具/用户脚本可能
@@ -555,7 +625,7 @@
             var _authoredRenderInvoke = false;
             if ((undoInCore === true || (opts && opts.name === 'executeExtendScript'))
                 && args && typeof args.code === 'string') {
-                _authoredRenderInvoke = /\bstartRender\b|\brenderComp\b|\.\s*render\s*\(/i.test(args.code);
+                _authoredRenderInvoke = authoredPlan === 'start' || /\bstartRender\b|\brenderComp\b|\.\s*render\s*\(/i.test(args.code);
             }
             var _renderAcceptsAsync = _renderTrigger || _authoredRenderInvoke;
             // 渲染在途时拒绝新的渲染提交——面板超时只说明「等不到
@@ -673,6 +743,7 @@
                 // 本调用是否已真正下发到 AE（队列任务已开始）。false = 还在队列里等队头，
                 // 超时文案据此分档（「未下发」与「已下发」是两件不同的事，不能共用一个措辞）。
                 var _dispatched = false;
+                var _awaitLateWrite = false;
                 // ── 两段预算 ────────────────────────────────
                 // 排队等待与执行**各一份 timeoutMs**：
                 //   · 等待段：从本次调用开始到真正下发为止（防无限期挂住；到点回「未下发」，
@@ -682,6 +753,12 @@
                 // 总预算最坏 2×timeoutMs；两段各有准确文案。队列本身不挂计时器（只负责顺序）。
                 var waitTimer = null;
                 var execTimer = null;
+                var externalDispatch = _isExtCaller && ctx.externalDispatch;
+                var requestSignal = ctx && typeof ctx.getAbortSignal === 'function' ? ctx.getAbortSignal() : null;
+                function cancelledBeforeSend() {
+                    return !!((requestSignal && requestSignal.aborted) ||
+                        (ctx && typeof ctx.getStopRequested === 'function' && ctx.getStopRequested()));
+                }
                 var _clearTimers = function () {
                     if (waitTimer) { clearTimeout(waitTimer); waitTimer = null; }
                     if (execTimer) { clearTimeout(execTimer); execTimer = null; }
@@ -700,10 +777,9 @@
                     // 已下发的渲染超时文案追加占用者标注
                     // （半角方括号，见 _ownerNote）——「谁在渲染」是团队模式下唯一有用的信息。
                     if (_isRenderCall) {
-                        // 已下发（队列任务已在跑）：AE 侧真的在渲染本次调用
-                        if (_renderInFlight) {
-                            // 兜底：在途位从此开始无人可解（正常解 = 迟到回执），挂最长保持看门狗
-                            _armRenderInFlightWatchdog();
+                        // 队列操作同样占用在途位，但只有实际触发渲染才显示渲染提示。
+                        if (_dispatched && _renderInFlight) _armRenderInFlightWatchdog();
+                        if (_dispatched && _renderInFlight && _renderAcceptsAsync) {
                             resolve({
                                 success: false, isError: true,
                                 content: [{ type: 'text', text: 'AE 正在渲染，脚本引擎被占用。请等待渲染结束，勿重复提交。'
@@ -711,7 +787,6 @@
                             });
                             return;
                         }
-                        // 未下发（还在队列里等队头）→ 落到下面「未下发」分支，不在这里报「正在渲染」
                     }
                     // 还没轮到本调用就超时（排在队头之后）：**未下发**，AE 侧没有本次
                     // 调用的任何副作用，也没有「本调用在渲染」这回事——如实这么报，并把占着
@@ -725,13 +800,12 @@
                         });
                         return;
                     }
+                    _awaitLateWrite = !!(_receiptSession && (wrapUndo || opts && opts.writeOperation));
                     resolve({
                         success: false, isError: true,
-                        // 超时只有墙钟可见，两种主因（模态框阻塞 / 操作本身慢）在 CEF 侧
-                        // 无法区分——文案把两条路都给出。
-                        content: [{ type: 'text', text: 'AE 工具执行超时（' + (timeoutMs / 1000) + ' 秒）。常见原因有两种：'
-                            + '① AE 正弹着模态对话框等确认（如"缺少效果的参考"、文件对话框、"撤消组不匹配"警告）——切到 AE 处理弹窗后重试；'
-                            + '② 操作本身耗时——可简化操作，或在模块设置中调大"执行超时"时间后重试。' }]
+                        content: [{ type: 'text', text: 'AE 工具执行超时（' + (timeoutMs / 1000) + ' 秒）。'
+                            + '已下发，结果未知，AE 可能仍在执行。请先核对工程，勿重复提交。'
+                            + '常见原因有两种。若有模态对话框等确认，请切到 AE 处理弹窗。操作耗时较长时可在模块设置中调大"执行超时"。' }]
                     });
                 };
                 waitTimer = setTimeout(_onTimeout, timeoutMs);
@@ -783,12 +857,9 @@
                 // endSuppressDialogs(false) 成对在 finally：用户代码炸时仍闭合，否则抑制
                 // 状态泄漏到之后全部调用。
                 var _suppressWrap = _renderTrigger;
-                // 渲染触发 → 拼装脚本**头部**先做旧产物备份（<名>.prev<扩展名> 留一代）。
-                // 位置硬约束：必须在 __aeSGOn() 之前——守卫装上后 File.prototype.rename/remove
-                // 是 throw 版（未授权 file 域时），备份会静默失效。函数体在 aeTools.jsx（导出到
-                // $.global）；名字已登记 _INTERNAL_NAMES，授权代码按名引用会被 AST 门拒。
-                var _renderBackupCall = _renderTrigger
-                    ? 'try { if (typeof _backupRenderOutputs === "function") { _backupRenderOutputs(); } } catch (__rb) {}\n'
+                // 模板只有直接启动队列才需要提前备份。renderComp 在预设和实际路径确定后自行处理。
+                var _renderBackupCall = queuePlan === 'start'
+                    ? 'var __aeSRq = _backupRenderOutputs();\nif (__aeSRq.failed || typeof __aeSRq.verify !== "function") throw Error("输出备份失败，已取消渲染 " + (__aeSRq.message || ""));\n'
                     : '';
                 var undoOpen = (wrapUndo && !undoInCore && !_skipUndoWrap)
                     ? 'app.beginUndoGroup("AS_ExtP: ' + undoName + '");\ntry {\n'
@@ -816,15 +887,17 @@
                 var _jsonLiteral = function (v) {
                     return JSON.stringify(v).replace(/\u2028/g, '\\u2028').replace(/\u2029/g, '\\u2029');
                 };
-                var script = _renderBackupCall + 'try { var __args = JSON.parse("' + safeJson + '");\n' +
+                var script = 'try { var __args = JSON.parse("' + safeJson + '");\n' +
                     '__aeSAuth.begin("' + _frameToken + '", {"allow":' + _jsonLiteral(_allow)
                         + ',"undoName":' + _jsonLiteral(coreUndoName)
                         + ',"dataDir":' + _jsonLiteral(_dataDir)
+                        + (authoredPlan === 'start' ? ',"queueRenderCode":' + _jsonLiteral(args.code) : '')
                         // win:true = 「这是一次 authored 代码
                         // 执行窗口」——核侧 __aeSGDn() 据此**拒绝在窗口内把守卫计数降到 0**
                         // （详见 aeTools.jsx 该函数的注释）。载荷由面板单方拼装、帧由令牌
                         // 保护，authored 代码既猜不到令牌也重开不了帧 ⇒ 标记不可伪造/清除。
                         + ',"win":true});\n' +
+                    _renderBackupCall +
                     // 安装点：__aeSGOn 无参（自读私有帧）；成功必须严格 true——
                     // 引擎未就绪/安装点被替换时本次调用当场中止（fail-loud，I5）。
                     'if(typeof __aeSGOn!=="function"||__aeSGOn()!==true)throw Error("[AE_LLM] 运行时防护安装失败（引擎未就绪或防护安装点被替换）——本次调用已中止");\n' +
@@ -846,7 +919,9 @@
                     // 内嵌门重发射产物（extendScriptEmitted）——校验与执行同一份
                     'var __rv = (function(Function, eval){\n' + extendScriptEmitted + '\n})(function(){throw Error("[AE_LLM] Function constructor blocked in AE tool sandbox.");},function(){throw Error("[AE_LLM] eval blocked in AE tool sandbox.");});\n' +
                     'if(typeof __rv!=="undefined")result=__rv;\n' +
+                    (_renderBackupCall ? '__aeSRq.verify();\n' : '') +
                     undoClose +
+                    (_renderBackupCall ? '__aeSRq = null;\n' : '') +
                     // **先关帧、再卸守卫**（顺序不可换）。核侧 __aeSGDn()
                     // 在 win 帧仍开着时拒绝把计数降到 0（挡授权代码拆守卫）；模板自己的这次
                     // 卸载必须发生在 end 之后（此时 win 已随帧清空、放行）。反过来写 ⇒ 模板
@@ -857,7 +932,7 @@
                     // 下游 catch 会凭空捏造 {status:"success"}。这里把 undefined 显式翻成 "undefined" 字符串,
                     // 让 view.js 的 "无返回值" 警告分支(raw === 'undefined')能命中。
                     '(typeof result === "undefined" ? "undefined" : JSON.stringify(result));\n' +
-                    '} catch(__e) { if(typeof __aeSAuth!=="undefined")__aeSAuth.end("' + _frameToken + '");if(typeof __aeSGDn==="function")__aeSGDn(); JSON.stringify({status:"error", message:__e.toString()}); }';
+                    '} catch(__e) { ' + (_renderBackupCall ? '__aeSRq = null;' : '') + 'if(typeof __aeSAuth!=="undefined")__aeSAuth.end("' + _frameToken + '");if(typeof __aeSGDn==="function")__aeSGDn(); JSON.stringify({status:"error", message:__e.toString()}); }';
                 // 渲染在途置位：请求即将下发。复位点在 evalScript 回调首行
                 // ——无论面板是否已经超时（finished=true 早退）都必须复位：迟到回执到达
                 // = AE 渲染真正结束，是在途门的唯一解除信号。
@@ -868,10 +943,7 @@
                 // 面板超时（finished=true）只说明「等不到回执」，AE 侧渲染可能仍在跑；
                 // 渲染真正结束时的 evalScript 回执会在 `if (finished) return;` 处被直接
                 // 丢弃——Agent 永远不知道渲染已完成/失败，只能反复查询猜状态。
-                // 这里只对**渲染类**调用（_isRenderCall）的迟到回执复用既有后台结果回流
-                // 通道（AEEngine 门面的 injectSystemResult）推回**发起 lane**（_laneId）；
-                // 非渲染工具与外接来源保持原行为（迟到回执丢弃），正常路径不经过本函数
-                //（行为不变）。
+                // 渲染回执走后台通道，其他写操作仅在有明确发起会话时静默记录。
                 // 只投递一次：回调理论只来一次，重复回执（测试/异常重入）不得重复注入。
                 // 门面缺席时 console.warn 放弃、不抛错（投递失败不能打断 CSInterface 回调链）。
                 var _lateReceiptDelivered = false;
@@ -950,7 +1022,10 @@
                             if (_p) {
                                 if (typeof _p.comp === 'string' && _p.comp) _vis.push('合成 ' + _p.comp + '。');
                                 var _path = '';
-                                if (typeof _p.outputPath === 'string' && _p.outputPath) _path = _p.outputPath;
+                                if (typeof _p.productPath === 'string' && _p.productPath) _path = _p.productPath;
+                                else if (Array.isArray(_p.products) && typeof _p.products[0] === 'string') {
+                                    _vis.push('序列共 ' + (_p.productCount || _p.products.length) + ' 帧，首帧 ' + _p.products[0] + '。');
+                                } else if (typeof _p.outputPath === 'string' && _p.outputPath) _path = _p.outputPath;
                                 else if (typeof _p.outputFile === 'string' && _p.outputFile) _path = _p.outputFile;
                                 var _size = (typeof _p.productSize === 'number') ? _p.productSize
                                     : ((typeof _p.size === 'number') ? _p.size : null);
@@ -971,10 +1046,8 @@
                                 : ('渲染已完成（' + _rcptNote + '）'));
                         var _detailText = _parseOk ? JSON.stringify(_parsed)
                             : _repairAeLocalizedText(String(_resultStr || ''));
-                        // 第 5 参 sessionId 传 null：结果写回该 lane 的当前会话（发起调用时未快照
-                        // sessionId，跨会话场景由 lane 归属兜底；不把结果串进别的会话）。
                         var _injectRet = _inject.call(_injectHost, _title, { text: _vis.join('') },
-                            { text: _detailText }, 'user', null, _laneId);
+                            { text: _detailText }, 'user', _receiptSession, _laneId);
                         if (_injectRet && _injectRet.ok === false) {
                             console.warn('[AE Bootstrap] 渲染迟到回执回投未成功（lane=' + _laneId
                                 + '，工具 ' + _toolLabel + '）：' + (_injectRet.reason || 'unknown'));
@@ -990,6 +1063,28 @@
                         } catch (_) {}
                     }
                 };
+                function deliverLateWrite(raw) {
+                    if (_lateReceiptDelivered) return;
+                    _lateReceiptDelivered = true;
+                    try {
+                        var bridge = window.AEEngine && window.AEEngine.bridge;
+                        if (!bridge || typeof bridge.injectSystemResult !== 'function') {
+                            console.warn('[AE Bootstrap] 写操作回执通道不可用：' + _toolLabel);
+                            return;
+                        }
+                        var text = _rawToResultStr(raw);
+                        var status = /EvalScript error/i.test(text) ? '失败' : '已结束，结果待核对';
+                        try {
+                            var value = _repairAeLocalizedStrings(_parseEvalResultStr(text));
+                            status = _isToolErrorPayload(value) ? '失败' : '已完成';
+                            text = JSON.stringify(value);
+                        } catch (_) {}
+                        var detail = String(text || '').slice(0, 4000);
+                        var receipt = bridge.injectSystemResult(_toolLabel + ' ' + status + '（超时后回执）',
+                            { text: detail.slice(0, 200) }, { text: detail }, 'user', _receiptSession, _laneId, true);
+                        if (receipt && receipt.ok === false) console.warn('[AE Bootstrap] 回执未写入：' + receipt.reason);
+                    } catch (e) { console.warn('[AE Bootstrap] 写操作回执失败：' + e); }
+                }
                 var _onEvalResult = function(raw) {
                     // 队头解除点——回执到达（**含面板已超时后的
                     // 迟到回执**）才放行队列。队头保持到 evalScript 回调，队列不得
@@ -1002,13 +1097,14 @@
                         //   ① 渲染异步受理（_renderSubmitted）：下发即回
                         //      submitted，这里把最终结果投回发起 lane；
                         //   ② 面板执行闸门超时（旧路径，外接来源/非异步受理）：结果迟到但
-                        //      不能丢（ISSUE-02）。非渲染工具保持原行为（丢弃，行为不变）。
+                        //      不能丢（ISSUE-02）。
                         // 判据用收窄的 _renderAcceptsAsync（只读 renderQueue 的 authored 代码
                         // 不会被受理，也不会走到这里——它等真实回执即结算，见上方判据注释）。
                         // 外接来源（callerId 'ext:'）**不注入**：沿用 ComfyUI 外接来源不注入的
                         // 面板 Agent 不是这次调用的发起方，结果写进面板会话只会
                         // 污染对话并白唤醒一轮 LLM；外接客户端按调用超时自身处理。
                         if (_renderAcceptsAsync && !_isExtCaller) _deliverLateRenderReceipt(raw);
+                        else if (_awaitLateWrite && !_isExtCaller) deliverLateWrite(raw);
                         return;
                     }
                     finished = true;
@@ -1095,6 +1191,18 @@
                 var _task = function () {
                     return new Promise(function (settleTask) {
                         if (finished) { settleTask(); return; }
+                        if (cancelledBeforeSend()) { _cancelBeforeDispatch(); settleTask(); return; }
+                        // 队头交班可能早于到期回调，实际下发前再检查外接调用的截止时间。
+                        if (externalDispatch) {
+                            externalDispatch.waitingForAE = false;
+                            if (Date.now() >= externalDispatch.deadlineMs) {
+                                finished = true;
+                                _clearTimers();
+                                reject(new Error('EXT_QUEUE_TIMEOUT: 等待 AE 超过调用期限，本次调用未下发到 AE'));
+                                settleTask();
+                                return;
+                            }
+                        }
                         _taskSettle = function () {
                             if (_taskSettled) return;
                             _taskSettled = true;
@@ -1166,8 +1274,10 @@
                     if (finished) return;
                     finished = true;
                     _clearTimers();
-                    _queueOccupant = null;
-                    _activeQueueSettle = null;
+                    if (_isExtCaller && requestSignal && requestSignal.aborted) {
+                        reject(new Error('EXT_CANCELLED: 外接调用已取消，未下发到 AE'));
+                        return;
+                    }
                     var _cancelLane = (payload && payload.laneId) ? String(payload.laneId) : _laneId;
                     reject(new Error('AE 调用已取消：Agent「' + _laneNameOf(_cancelLane) + '」已停止，'
                         + '本次调用未下发（AE 未执行、工程未改动）。'));
@@ -1177,10 +1287,13 @@
                 // 模块缺席（单测直调 / 裁剪装配）时按直通执行——加载顺序不得成为失败点。
                 // owner：展示归属（外接 → 'external'，其 laneId 仍是 'single'），队列据此把
                 // 等待/占用文案写成「外接」而不是裸 id。
+                if (cancelledBeforeSend()) { _cancelBeforeDispatch(); return; }
+                if (externalDispatch) externalDispatch.waitingForAE = true;
                 var _queue = global.AEExecQueue;
                 if (_queue && typeof _queue.run === 'function') {
                     _queue.run(_laneId, _toolLabel, _task, {
                         onCancel: _cancelBeforeDispatch,
+                        signal: requestSignal,
                         owner: _isExtCaller ? 'external' : _laneId
                     });
                 } else {
@@ -1245,10 +1358,7 @@
             : { type: 'module', moduleIds: ['agent'] };
     }
 
-    // 外接短描述分叉：seed 的 description 给面板/内部 Agent；external-mcp
-    // 投影取 externalDescriptions.js 的短版——客户端对 MCP 工具描述有 2048 字符硬顶，
-    // 短版保证外接完整可见（参数级细节仍在 inputSchema，各客户端不截）。
-    // 无短版的工具返回 null，注册表不挂 buildDescription。
+    // 外接工具描述上限为 2048 字符，设置页仍使用完整 description。
     function buildAeExternalDescription(def) {
         var ext = global.AEExternalReadToolDescriptions;
         return (ext && typeof ext.build === 'function') ? ext.build(def) : null;
@@ -1329,6 +1439,8 @@
             var result = toolRegistry.register({
                 name: def.name,
                 description: def.description,
+                modelDescription: def.modelDescription || '',
+                modelParameterDescriptions: def.modelParameterDescriptions,
                 buildDescription: buildAeExternalDescription(def),
                 shortDescription: def.shortDescription || '',
                 input_schema: def.input_schema || { type: 'object', properties: {} },
@@ -2021,6 +2133,7 @@
         if (jsonPath) {
             toolsFile = await loadToolsFile(jsonPath);
             toolsArray = toolsFile ? toolsFile.tools : null;
+            if (toolsFile) toolsSource = { path: jsonPath, raw: toolsFile.raw };
         }
         // 仅空数组（如用户删光了全部工具）是合法状态：继续走 seed 合并/注册流程，
         // 否则安全闸门永不升旗，整个 AE 工具模块（含 createAETool）会瘫痪到手动改 json
@@ -2069,7 +2182,7 @@
             description: '撤销 After Effects 撤销栈中的最近一次操作（等效 Ctrl+Z）。注意：撤销栈是全局的，最近一次操作可能是本 Agent 的工具调用，也可能是用户自己的手动操作。仅在以下情况使用：① 发现自己刚执行的操作有误、需要立即自我纠正；② 用户明确要求撤销。若用户在 Agent 操作之后手动做过修改，本工具会回退用户的工作--不确定时应先询问用户确认。',
             shortDescription: '撤销最近一次操作',
             input_schema: { type: 'object', properties: {} },
-            handler: createHandler('result = undoLastOperation(__args);'),
+            handler: createHandler('result = undoLastOperation(__args);', { name: 'undoLastOperation', writeOperation: true }),
             scope: { type: 'module', moduleIds: ['agent', 'external-mcp'] },
             stub: false,
             // 内建撤回工具是**写**工具——它改的是 AE 的撤销栈
@@ -2268,6 +2381,7 @@
     // 读取数据目录 JSON 全量：{ tools, migrations }。migrations 是 mergeSeedTools 落下的一次性
     // 迁移标记（顶层对象，缺失 → {}）。工具数据与标记必须一起读回：只读 tools 会让每次启动
     // 都把已完成的迁移当未执行（轻则重复扫描，重则重写用户文件、覆盖用户之后的显式改动）。
+    var toolsSource = null;
     async function loadToolsFile(filePath) {
         try {
             var raw = await AEFS.readFile(filePath);
@@ -2278,7 +2392,7 @@
             if (!Array.isArray(tools)) return null;
             var migrations = (data && !Array.isArray(data) && data.migrations
                 && typeof data.migrations === 'object') ? data.migrations : {};
-            return { tools: tools, migrations: migrations };
+            return { tools: tools, migrations: migrations, raw: raw };
         } catch (e) {
             console.warn('[AE Bootstrap] loadToolsFile error: ' + e);
             return null;
@@ -2311,7 +2425,7 @@
 
     // 按 name 比对，把 seed 里有但 localTools 里没有的工具追加进去。
     // 已存在的不覆盖用户已修改的字段——保护用户修改/禁用/LLM 创建的同名工具，
-    // 但会补充其缺失的字段（shortDescription、stub === undefined 时从 seed 补）。
+    // 但会补充其缺失字段（shortDescription/modelDescription、stub === undefined 时从 seed 补）。
     // 例外：description 以 seed 为准（见循环内注释）。
     // migrations（可选，顶层迁移标记对象，读写同一引用）：一到两次性迁移的标记载体——
     // external-mcp 作用域成员补齐、写工具 script 成员移除（各见循环内注释）。标记在
@@ -2346,6 +2460,14 @@
                 // 用 === undefined 判断"缺失"，避免把用户显式设的 stub:false 误判为缺失而覆盖。
                 if (t.stub !== undefined && existing[t.name].stub === undefined) {
                     existing[t.name].stub = !!t.stub;
+                    patched++;
+                }
+                if (t.modelDescription && existing[t.name].modelDescription !== t.modelDescription) {
+                    existing[t.name].modelDescription = t.modelDescription;
+                    patched++;
+                }
+                if (t.modelParameterDescriptions && JSON.stringify(existing[t.name].modelParameterDescriptions) !== JSON.stringify(t.modelParameterDescriptions)) {
+                    existing[t.name].modelParameterDescriptions = t.modelParameterDescriptions;
                     patched++;
                 }
                 // description 对齐：seed 同名工具的描述以 seed 为准。
@@ -2497,56 +2619,22 @@
     }
 
     async function saveToolsToJson(filePath, toolsArray, migrations) {
-        // 原子落盘（对齐同模块 effectsCache 的 .tmp → rename 模式，复用 AEFS 现有 API）：
-        // 直接 writeFile 覆盖写属 truncate-then-write，写盘中途失败（崩溃/断电/磁盘满）会把
-        // ae_tools.json 截断损坏——下次启动 JSON.parse 失败、_aeToolsReady 永不升旗，
-        // 整个 AE 工具模块瘫痪且无应用内恢复路径。先写 .tmp 再 rename，正式文件要么是
-        // 完整旧内容、要么是完整新内容，不存在半截状态。
-        var tmpPath = filePath + '.tmp';
-        try {
-            // 顶层 migrations 标记的续存：controller 三入口与 hotReload 调用时只传
-            // toolsArray（整存透传），不续读旧文件就会把 mergeSeedTools 落下的一次性迁移标记
-            // 抹掉——下次启动迁移"复活"（重写用户文件；用户之后取消的外接勾选被重新加回）。
-            // 未显式传入（或非对象）时从盘上原文件续读；读不到/解析失败按无标记处理，不阻塞保存。
-            // 显式传入（initAETools 的 seed 合并路径）优先。
-            var mig = (migrations && typeof migrations === 'object') ? migrations : null;
-            if (!mig) {
-                try {
-                    if (typeof AEFS.readFile === 'function') {
-                        var prevRaw = await AEFS.readFile(filePath);
-                        var prevData = prevRaw ? JSON.parse(prevRaw) : null;
-                        if (prevData && !Array.isArray(prevData) && prevData.migrations
-                            && typeof prevData.migrations === 'object') {
-                            mig = prevData.migrations;
-                        }
-                    }
-                } catch (_) { mig = null; }
-            }
-            var data = { version: '1.0', updatedAt: new Date().toISOString(), tools: toolsArray };
-            if (mig && Object.keys(mig).length > 0) data.migrations = mig;
-            var jsonStr = JSON.stringify(data, null, 2);
-            // 无 renameFile 通道的宿主环境退回直接覆盖写（保底行为）
-            if (!AEFS.renameFile) {
-                var directOk = await AEFS.writeFile(filePath, jsonStr);
-                if (!directOk) throw new Error('writeFile failed');
-                return;
-            }
-            var writeOk = await AEFS.writeFile(tmpPath, jsonStr);
-            if (!writeOk) throw new Error('write tmp failed');
-            var renameOk = await AEFS.renameFile(tmpPath, filePath);
-            if (!renameOk) {
-                // rename 通道对已存在的目标文件可能失败：新数据已安全写入 tmp，
-                // 删旧文件后重试一次（与 effectsCache 同款兜底，把无文件窗口压到最小）
-                try { if (AEFS.deleteFile) await AEFS.deleteFile(filePath); } catch (_) {}
-                renameOk = await AEFS.renameFile(tmpPath, filePath);
-            }
-            if (!renameOk) throw new Error('rename failed');
-        } catch (e) {
-            console.warn('[AE Bootstrap] saveToolsToJson error: ' + e);
-            // 失败不清理 .tmp：rename 兜底也失败时它是唯一完整副本（旧文件已删），
-            // 留在原目录可手工恢复；下次保存成功路径会直接覆盖它
-            throw e;
+        var source = toolsSource;
+        if (!filePath || (source && source.path !== filePath) || getJsonPath() !== filePath) throw new Error('AE 工具配置目录已变化');
+        var raw = source ? source.raw : await AEFS.readFile(filePath);
+        var prev = raw == null ? null : JSON.parse(raw);
+        if (raw != null && !Array.isArray(prev) && !(prev && Array.isArray(prev.tools))) {
+            throw new Error('AE 工具配置格式无效');
         }
+        var mig = migrations && typeof migrations === 'object' ? migrations : prev && prev.migrations;
+        var data = { version: '1.0', updatedAt: new Date().toISOString(), tools: toolsArray };
+        if (mig && typeof mig === 'object' && Object.keys(mig).length) data.migrations = mig;
+        var jsonStr = JSON.stringify(data, null, 2);
+        var options = raw == null ? { atomic: true, exclusive: true } : { atomic: true, expectedContent: raw };
+        if (source !== toolsSource || getJsonPath() !== filePath) throw new Error('AE 工具配置已变化');
+        var ok = await AEFS.writeFile(filePath, jsonStr, options);
+        if (ok !== true && await AEFS.readFile(filePath) !== jsonStr) throw new Error('AE 工具配置保存失败');
+        if (source === toolsSource) toolsSource = { path: filePath, raw: jsonStr };
     }
 
     // 清扫 temp/ae-tools 下残留的 ae_preview_*.png 预览帧，兜底清理停止/异常退出遗留的孤儿文件。
@@ -2596,7 +2684,7 @@
     // agent/engine、memory、skill、comfyui 等模块，注册那一刻那些内建工具还没进注册表——
     // 放在注册期判据永远不命中（这正是「运行时写入路径拦截」必须存在的原因；本检查只覆盖
     // 手编 JSON/历史遗留的存量条目）。
-    // 只报不修：存量条目是用户数据，改名还是删除由用户决定；自动改名的静默副作用更大。
+    // 名称冲突仅提示，保留已存工具和原有名称。
     function checkBuiltinNameConflicts(toolRegistry) {
         try {
             var registry = toolRegistry || (global.AE_LLM && global.AE_LLM.toolRegistry);

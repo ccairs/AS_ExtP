@@ -310,15 +310,15 @@
 .ae-tools-table tbody tr:last-child td {
     border-bottom: none;
 }
-.col-name { width: 16%; }
-.col-source { width: 64px; text-align: center; white-space: nowrap; }
-.col-desc { width: auto; max-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
-.col-category { width: 14%; text-align: left; }
+:where(.ae-tools-table) .col-name { width: 16%; }
+:where(.ae-tools-table) .col-source { width: 64px; text-align: center; white-space: nowrap; }
+:where(.ae-tools-table) .col-desc { width: auto; max-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+:where(.ae-tools-table) .col-category { width: 14%; text-align: left; }
 .ae-tools-table .col-source,
 .ae-tools-table .col-enabled,
 .ae-tools-table .col-actions { overflow: visible; text-overflow: clip; }
-.col-enabled { width: 92px; text-align: center; }
-.col-actions { width: 110px; text-align: center; }
+:where(.ae-tools-table) .col-enabled { width: 92px; text-align: center; }
+:where(.ae-tools-table) .col-actions { width: 110px; text-align: center; }
 .ae-table-empty {
     padding: 60px 32px;
     text-align: center;

@@ -79,7 +79,7 @@ if %errorlevel%==0 (
 )
 
 :: Confirm before replacing the deployed copy.
-echo   This will replace everything in:
+echo   This will update the extension files in:
 echo   !DEST!
 echo.
 choice /C YN /N /M "Proceed? (Y/N): "
@@ -91,10 +91,18 @@ echo.
 :: (mammoth / @wwek/xlsx / unpdf for docx / xlsx / pdf attachment parsing). The Release
 :: package already ships that directory, so this step is skipped there; a source clone
 :: that only ran npm ci (root node_modules) is completed here.
-if not exist "!REPO_ROOT!\vendor\node_modules\@wwek\xlsx\xlsx.js" (
+set "DEPS_NODE=!REPO_ROOT!\vendor\node\node.exe"
+if not exist "!DEPS_NODE!" set "DEPS_NODE=node"
+"!DEPS_NODE!" "!REPO_ROOT!\tools\release-check.js" --deps-only >nul 2>nul
+if errorlevel 1 (
     if exist "!REPO_ROOT!\node_modules\" (
-        echo   [0/6] Copying node_modules to vendor\node_modules...
+        echo   Copying node_modules to vendor\node_modules...
         robocopy "!REPO_ROOT!\node_modules" "!REPO_ROOT!\vendor\node_modules" /E /NJH /NJS /NP /NS /NDL /R:2 /W:2 >nul
+        if errorlevel 8 (
+            echo   [FAIL] Could not copy dependencies. Close AE and retry.
+            pause
+            exit /b 1
+        )
         if exist "!REPO_ROOT!\tools\prune-vendor-modules.js" (
             if exist "!REPO_ROOT!\vendor\node\node.exe" (
                 "!REPO_ROOT!\vendor\node\node.exe" "!REPO_ROOT!\tools\prune-vendor-modules.js" >nul 2>nul
@@ -105,45 +113,38 @@ if not exist "!REPO_ROOT!\vendor\node_modules\@wwek\xlsx\xlsx.js" (
         )
     )
 )
+if exist "!REPO_ROOT!\vendor\node_modules\" (
+    "!DEPS_NODE!" "!REPO_ROOT!\tools\release-check.js" --deps-only
+    if errorlevel 1 (
+        echo   [FAIL] Vendor dependencies do not match package-lock.json. Run npm ci and retry.
+        pause
+        exit /b 1
+    )
+)
 if not exist "!REPO_ROOT!\vendor\node_modules\@wwek\xlsx\xlsx.js" (
     echo   [WARN] vendor\node_modules missing - docx/xlsx/pdf attachment parsing unavailable
     echo          Run npm ci first, then re-run this script ^(or use the Release package^)
 )
 
-:: Remove the previous deployment (only the known directories, never user files).
-echo   [1/6] Cleaning old deployment...
 for %%d in (host client CSXS vendor) do (
-    if exist "!DEST!\%%d\" (
-        rmdir /S /Q "!DEST!\%%d" 2>nul
-        if exist "!DEST!\%%d\" echo   [WARN] Could not remove %%d (file in use?^)
+    echo   Updating %%d...
+    robocopy "!REPO_ROOT!\%%d" "!DEST!\%%d" /E /XJ /NJH /NJS /NP /NS /NDL /NFL /R:2 /W:2
+    if errorlevel 8 (
+        echo   [FAIL] Could not update %%d. Check file permissions or close the program using the file.
+        pause
+        exit /b 1
     )
 )
 
-:: Create the destination directory.
-if not exist "!DEST!" mkdir "!DEST!"
-
-:: Copy the extension tree.
-echo   [2/6] Copying host\
-robocopy "!REPO_ROOT!\host" "!DEST!\host" /E /NJH /NJS /NP /NS /NDL /R:2 /W:2 >nul
-
-echo   [3/6] Copying client\
-robocopy "!REPO_ROOT!\client" "!DEST!\client" /E /NJH /NJS /NP /NS /NDL /R:2 /W:2 >nul
-
-echo   [4/6] Copying CSXS\
-robocopy "!REPO_ROOT!\CSXS" "!DEST!\CSXS" /E /NJH /NJS /NP /NS /NDL /R:2 /W:2 >nul
-
-echo   [5/6] Copying vendor\
-robocopy "!REPO_ROOT!\vendor" "!DEST!\vendor" /E /NJH /NJS /NP /NS /NDL /R:2 /W:2 >nul
-
-if exist "!REPO_ROOT!\LICENSE" copy /Y "!REPO_ROOT!\LICENSE" "!DEST!\LICENSE" >nul 2>nul
+if exist "!REPO_ROOT!\LICENSE" copy /Y "!REPO_ROOT!\LICENSE" "!DEST!\LICENSE" >nul || goto :copyFailed
 set "NOTICES_SRC=!REPO_ROOT!\docs\THIRD-PARTY-NOTICES.md"
 if not exist "!NOTICES_SRC!" set "NOTICES_SRC=!REPO_ROOT!\tools\public-overlay\docs\THIRD-PARTY-NOTICES.md"
-if exist "!NOTICES_SRC!" copy /Y "!NOTICES_SRC!" "!DEST!\THIRD-PARTY-NOTICES.md" >nul 2>nul
+if exist "!NOTICES_SRC!" copy /Y "!NOTICES_SRC!" "!DEST!\THIRD-PARTY-NOTICES.md" >nul || goto :copyFailed
 
 :: Verify the deployed tree.
 echo.
 echo ========================================
-echo   [6/6] Verify
+echo   Verify
 echo ========================================
 
 set VERIFY_OK=1
@@ -180,6 +181,14 @@ if !VERIFY_OK!==1 (
     echo   Next: Restart AE ^> Window ^> Extensions ^> AS_ExtP
 ) else (
     echo   [!] Some directories failed to copy. Check file permissions.
+    pause
+    exit /b 1
 )
 echo.
 pause
+exit /b 0
+
+:copyFailed
+echo   [FAIL] Could not update LICENSE or THIRD-PARTY-NOTICES.md.
+pause
+exit /b 1

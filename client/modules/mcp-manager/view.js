@@ -714,7 +714,7 @@
                     html += '<td class="mgmt-num">' + toolCount + '</td>';
                     html += '<td class="mgmt-toggle-cell"><label class="toggle-wrap"><input type="checkbox" class="switch-input server-auto-toggle" data-server-id="' + escHtml(srv.id) + '"' + (autoStart ? ' checked' : '') + '><span class="switch-slider"></span></label></td>';
                     html += '<td class="mgmt-badge-cell"><span class="mgmt-badge ' + scopeClass + '" title="' + escHtml(scopeTitle) + '">' + scopeLabel + '</span></td>';
-                    html += '<td class="mgmt-actions-cell">';
+                    html += '<td class="mgmt-actions-cell"><div class="action-row">';
                     // tools/list 拉取失败：状态仍为已连接但工具不可用——在重启/重试
                     // 按钮旁如实标注（复用同一失败明细通道；不能只 console.warn）。
                     // 仅 connected/connecting 展示——已停止/断开/删除的
@@ -738,7 +738,7 @@
                     }
                     html += '<button class="btn secondary server-edit-btn" data-server-id="' + escHtml(srv.id) + '">' + AEI18n.t('编辑') + '</button>';
                     html += '<button class="btn secondary server-remove-btn" data-server-id="' + escHtml(srv.id) + '">' + AEI18n.t('移除') + '</button>';
-                    html += '</td>';
+                    html += '</div></td>';
                     html += '</tr>';
                 }
 

@@ -15,8 +15,7 @@
 // 测试依赖其现行为。
 //
 // 校验引擎（Task 2）：
-//   作用域分析——var/函数名/参数/catch 参数/for-in 左侧收集为「已声明」
-//   （脚本级收集，无分支敏感——声明面过近似是安全方向：误纳的只是用户自定义名）。
+//   作用域分析——按 ES3 函数和 catch 作用域解析声明；类型推导不区分控制流分支。
 //   表① 节点类型白名单（WithStatement 拒）+ 动态 delete 拒 + meta-property
 //   全局黑名单（constructor/__proto__/prototype… 任何接收者上拒）。
 //   表② 标识符白名单——表达式位裸标识符须已声明或在表；赋值目标须用户声明
@@ -192,6 +191,11 @@
                                 domain: ie.domain
                             }
                         };
+                        if (ie.construct === 'SyntaxError' || ie.syntaxError) {
+                            bad.error.syntaxError = true;
+                            bad.error.reason = ie.syntaxError ? ie.reason : 'SyntaxError (' + ie.line + ':' +
+                                (ie.column + 1) + '): ' + ie.reason.replace(/ \(\d+:\d+\)$/, '');
+                        }
                     }
                 }
             }
@@ -205,24 +209,45 @@
         return bad;
     }
 
-    // 「有无可执行语句」判定：空代码、只有注释或分号的代码，门产物仍是一段合法程序
-    // （空块 `{}`、`if (1){}`、`while (false){}`、`try{}catch(e){}`、`for(;;){}` 在 ES3 里
-    // 都是合法语句），宿主执行后回「执行成功，未返回结果（工具代码未给 result 赋值）」。
-    // 判法：纯容器（程序/块/if/循环/try/switch/标签/with）只按子体递归判定；声明与其它
-    // 语句（表达式、return/throw/break/continue…）算可执行。
-    // **刻意不覆盖**：`if (1){ var x; }`、`1 + 1;` 这类"有语句但无实际效果"的形态
-    //（判它们需要副作用分析/常量折叠，收益远小于复杂度）。
-    // 附带收益：`for(;;){}` 这种"空转且会挂死 AE 主线程"的形态也一并被拒。
+    function eachChild(node, visit) {
+        for (var k in node) {
+            var value = node[k];
+            if (Array.isArray(value)) {
+                for (var i = 0; i < value.length; i++) {
+                    if (value[i] && value[i].type) visit(value[i]);
+                }
+            } else if (value && typeof value.type === 'string') visit(value);
+        }
+    }
+
+    // 空主体的控制头仍可能执行调用或写入；未调用的函数体不计。
+    function hasHeaderAction(node) {
+        if (!node || node.type === 'FunctionExpression') return false;
+        if (node.type === 'AssignmentExpression' || node.type === 'UpdateExpression' ||
+            node.type === 'CallExpression' || node.type === 'NewExpression' ||
+            (node.type === 'UnaryExpression' && node.operator === 'delete')) return true;
+        var found = false;
+        eachChild(node, function (child) { if (!found) found = hasHeaderAction(child); });
+        return found;
+    }
+
+    // 只检查语句及控制头结构，不预判分支可达性或运行结果。
     function _hasExecutableStatement(node) {
         if (!node || typeof node !== 'object') return false;
         var type = node.type;
         if (type === 'EmptyStatement') return false;
         if (type === 'Program' || type === 'BlockStatement') return _hasExecutableInList(node.body);
         if (type === 'IfStatement') {
-            return _hasExecutableStatement(node.consequent) || _hasExecutableStatement(node.alternate);
+            return _hasExecutableStatement(node.consequent) || _hasExecutableStatement(node.alternate) || hasHeaderAction(node.test);
         }
-        if (type === 'WhileStatement' || type === 'DoWhileStatement' || type === 'ForStatement'
-            || type === 'ForInStatement' || type === 'LabeledStatement' || type === 'WithStatement') {
+        if (type === 'WhileStatement' || type === 'DoWhileStatement' || type === 'ForStatement') {
+            if (_hasExecutableStatement(node.body)) return true;
+            // 缺失或恒真的循环条件下，空体的初始化和步进不构成可执行任务。
+            if (!node.test || (node.test.type === 'Literal' && node.test.value)) return false;
+            return hasHeaderAction(node.test) || hasHeaderAction(node.init) || hasHeaderAction(node.update);
+        }
+        if (type === 'ForInStatement') return true; // 枚举过程会为左值赋键名。
+        if (type === 'LabeledStatement' || type === 'WithStatement') {
             return _hasExecutableStatement(node.body);
         }
         if (type === 'TryStatement') {
@@ -231,9 +256,10 @@
                 || _hasExecutableStatement(node.finalizer);
         }
         if (type === 'SwitchStatement') {
+            if (hasHeaderAction(node.discriminant)) return true;
             var cases = node.cases || [];
             for (var i = 0; i < cases.length; i++) {
-                if (_hasExecutableInList(cases[i].consequent)) return true;
+                if (hasHeaderAction(cases[i].test) || _hasExecutableInList(cases[i].consequent)) return true;
             }
             return false;
         }
@@ -283,9 +309,7 @@
 
     function validate(ast) {
         var T = global.AEGate.tables;
-        var state = { T: T, declared: {}, err: null, has: has };
-
-        collectDeclarations(ast, state.declared);
+        var state = { T: T, declared: collectBindings(ast), err: null, has: has };
         state.env = buildTypeEnv(ast, state); // pass 1：定点迭代建类型环境（Task 3）
         checkNode(ast, state);
         if (state.err) return { ok: false, error: state.err };
@@ -298,12 +322,11 @@
     // 类型表示：字符串。联合 = 'a|b|c'；数组 = 'array<X>'；'u' = unknown。
     // 推导策略（计划 Task 3 Step 1，无分支敏感）：
     //   变量 = 声明 init ∪ 全部赋值位 RHS（null/undefined 字面量贡献空）；
-    //   用户函数 = return 表达式并集；参数 = 调用点实参类型并集（脚本级合并，
-    //   同名参数跨函数并——过近似方向安全：受限类型经否决权兜底）；
+    //   函数 = return 表达式并集；参数 = 同一绑定的调用点实参类型并集；
     //   联合成员访问 = any-member + 受限类型一票否决（FileHandle 在联合中时
     //   退化为交集——堵 cond ? layer : file 后 .remove() 的逃逸形态）；
     //   unknown 传播：unknown 上成员/调用/计算键一律拒。
-    // 定点迭代：类型只增不减（并集），≤4 轮收敛（嵌套调用/递归近似）。
+    // 定点迭代有轮数上限，嵌套调用和递归使用近似结果。
     // ═══════════════════════════════════════════════════════════════
 
     // 联合拆分须感知 array<> 嵌套：'array<u|string|number>' 是单一类型，
@@ -368,6 +391,19 @@
         return m ? m[1] : null; // 非 array 类型返回 null
     }
 
+    function arrayElements(t) {
+        var elements = splitTypes(t).map(arrayElemOf).filter(function (x) { return x !== null; });
+        return elements.length ? joinTypes(elements) : null;
+    }
+
+    function withArrayElements(current, added) {
+        var elements = arrayElements(current);
+        if (elements === null) return current;
+        var others = splitTypes(current).filter(function (type) { return arrayElemOf(type) === null; });
+        others.push('array<' + joinTypes([elements].concat(added)) + '>');
+        return joinTypes(others);
+    }
+
     // ── 对象字面量形状 ─────────────────────────────────
     // 形状类型串形态：user-object{k1:T1,k2:T2}（值类型可为 array<X>/嵌套形状——
     // 嵌套的 {} 与 <> 由深度计法配平，顶层条目以 ',' 分隔、以首个 ':' 分键值）。
@@ -425,17 +461,16 @@
         return parts.length ? ('user-object{' + parts.join(',') + '}') : 'user-object';
     }
 
-    // 形状增补（o.prop = expr 事件）：仅当前类型已是单一用户对象/形状时并入成员。
-    // 同键异类型 = 类型并集（与变量侧「声明 ∪ 赋值位」同一语义——any-member 放行，
-    // 不记成错类型）；值类型为 'u' 时不收录（无信息）
+    // 静态属性赋值只增补联合中已有的对象形状，不改动 DOM 或基础类型。
     function shapeWithMember(cur, key, vt) {
-        if (cur === '' || cur === 'u') return cur;           // 无类型信息，不凭空造形状
-        if (cur !== 'user-object' && !isObjShape(cur)) return cur; // DOM/数组/形状联合等不动
-        if (!vt || vt === 'u') return cur;
-        var shape = (cur === 'user-object') ? {} : parseObjShape(cur);
-        if (!shape) return cur;
-        shape[key] = has(shape, key) ? joinTypes([shape[key], vt]) : vt;
-        return shapeRebuild(shape);
+        if (!cur || !vt || vt === 'u') return cur;
+        return joinTypes(splitTypes(cur).map(function (type) {
+            if (type !== 'user-object' && !isObjShape(type)) return type;
+            var shape = type === 'user-object' ? Object.create(null) : parseObjShape(type);
+            if (!shape) return type;
+            shape[key] = has(shape, key) ? joinTypes([shape[key], vt]) : vt;
+            return shapeRebuild(shape);
+        }));
     }
 
     // 构造串/错误文案显示名：形状按裸 user-object 呈现（错误信息可读性与既有
@@ -460,12 +495,14 @@
     // 对象字面量 → 形状类型串（空字面量/无可用键回落裸 'user-object'）
     // 同键重复（{a:1, a:"x"}）→ 类型并集（与变量侧同语义）；值为 'u' 不收录
     function objShapeType(node, state) {
-        var shape = {}, order = [];
+        var shape = Object.create(null), order = [];
         for (var i = 0; i < node.properties.length; i++) {
             var p = node.properties[i];
             if (!p || p.type !== 'Property' || p.computed) continue;  // 计算键不可静态命名
-            if (!p.key || p.key.type !== 'Identifier') continue;      // 字符串键走计算面
-            var key = p.key.name;
+            if (!p.key) continue;
+            var key = p.key.type === 'Identifier' ? p.key.name : p.key.value;
+            // 形状只编码静态名字，类型串中的分隔符不能作为键的一部分。
+            if (typeof key !== 'string' || !key || /[{}<>|,:\r\n\u2028\u2029]/.test(key)) continue;
             var vt = inferType(p.value, state);
             if (!vt || vt === 'u') continue;                          // 无信息：不收录
             if (has(shape, key)) shape[key] = joinTypes([shape[key], vt]);
@@ -499,6 +536,7 @@
                 var copy = {};
                 for (var k in ae) copy[k] = ae[k];
                 if (copy.t === 'self') copy.t = typeName;
+                if (copy.t === 'element') copy.t = m;
                 return copy;
             }
             return null;
@@ -710,8 +748,8 @@
         var T = state.T, env = state.env;
         switch (node.type) {
             case 'Identifier':
-                if (has(state.declared, node.name)) {
-                    return env.varTypes[node.name] || 'u';
+                if (state.declared.has(node)) {
+                    return env.varTypes[state.declared.get(node)] || 'u';
                 }
                 if (has(T.IDENTIFIERS, node.name)) {
                     var k = T.IDENTIFIERS[node.name];
@@ -720,9 +758,8 @@
                     if (k === 'builtin-call') return 'String-obj';
                     if (k === 'ae-class') return 'AEClass';
                     if (k === 'ae-ctor') return 'AEClass'; // 类对象面密封（成员全拒；实例面走 NewExpression）
-                    // builtin-ctor 作值：类型表有同名条目（Date）→ 对象面（静态
-                    // 成员 parse/UTC 经表受控）；无条目（Error）→ 'u' 原行为
-                    if (k === 'builtin-ctor') return has(T.TYPES, node.name) ? node.name : 'u';
+                    // 仅 Date 具有已建模的静态方法，RegExp 成员属于实例。
+                    if (k === 'builtin-ctor') return node.name === 'Date' ? 'Date' : 'u';
                     return 'u'; // host-fn/builtin-fn/literal作值
                 }
                 // policy 挂点（数据驱动—— system 特判由表条目承载）：域开按 type
@@ -831,8 +868,9 @@
         var T = state.T, env = state.env;
         var callee = node.callee;
         if (callee.type === 'Identifier') {
-            if (has(state.declared, callee.name)) {
-                return env.fnReturns[callee.name] || 'u';
+            if (state.declared.has(callee)) {
+                var targets = env.fnNodes[state.declared.get(callee)] || [];
+                return joinTypes(targets.map(function (fn) { return env.fnRetByNode.get(fn) || 'u'; }));
             }
             if (has(T.IDENTIFIERS, callee.name)) {
                 var k = T.IDENTIFIERS[callee.name];
@@ -854,7 +892,7 @@
             return 'u';
         }
         if (callee.type === 'FunctionExpression') {
-            return env.fnRetByNode[callee.__fnId] || 'u';
+            return env.fnRetByNode.get(callee) || 'u';
         }
         if (callee.type === 'MemberExpression') {
             var recv = unionList([inferType(callee.object, state)]);
@@ -877,226 +915,145 @@
     };
 
     function buildTypeEnv(ast, state) {
-        var T = state.T;
+        var bindings = state.declared;
         var env = {
-            varTypes: {},    // 变量名 → 类型
-            fnReturns: {},   // 函数名 → return 并集
-            fnRetByNode: {}, // 函数节点 id → return 并集（匿名 IIFE）
-            fnNodes: {},     // 函数名 → [函数节点]
-            callSites: [],   // { fn: name, args: [expr] }——用户函数调用点
-            typeEvents: [],  // { name, expr }——声明 init 与赋位按源码顺序（统一事件流）
-            cbSites: []      // { name, method, fn|fnName }——原生数组方法回调点（迭代轮内注入元素类型）
+            varTypes: Object.create(null),
+            fnRetByNode: new WeakMap(),
+            fnNodes: Object.create(null)
         };
-        var fnId = 0;
+        var context = { T: state.T, declared: bindings, env: env };
+        var functions = [], callSites = [], typeEvents = [], cbSites = [];
 
-        // 收集函数节点/名字关联 + 调用点 + 类型事件（一次遍历，源码顺序）
-        (function collect(node, fnName) {
-            if (!node || typeof node !== 'object') return;
+        function register(id, fn) {
+            var name = bindings.get(id);
+            if (!name) return;
+            if (!env.fnNodes[name]) env.fnNodes[name] = [];
+            env.fnNodes[name].push(fn);
+        }
+
+        function targets(callee) {
+            if (callee.type === 'FunctionExpression') return [callee];
+            return env.fnNodes[bindings.get(callee)] || [];
+        }
+
+        function bindParam(param, type) {
+            if (!param) return;
+            var key = bindings.get(param);
+            paramTypes[key] = joinTypes([paramTypes[key] || '', type]);
+            env.varTypes[key] = joinTypes([env.varTypes[key] || '', type]);
+        }
+
+        // 每个 return 只属于直接包含它的函数；具名表达式和外层变量可引用同一个节点。
+        (function collect(node, owner) {
             var t = node.type;
             if (t === 'FunctionDeclaration' || t === 'FunctionExpression') {
-                node.__fnId = 'f' + (fnId++);
-                var name = node.id ? node.id.name : fnName;
-                if (name) {
-                    env.fnNodes[name] = env.fnNodes[name] || [];
-                    env.fnNodes[name].push(node);
-                }
-                for (var p = 0; node.params && p < node.params.length; p++) {
-                    collect(node.params[p], null);
-                }
-                collect(node.body, name);
+                if (node.id) register(node.id, node);
+                var fn = { node: node, returns: [] };
+                functions.push(fn);
+                collect(node.body, fn);
                 return;
             }
-            if (t === 'VariableDeclarator' && node.id && node.id.type === 'Identifier' && node.init) {
-                if (node.init.type === 'FunctionExpression') {
-                    node.init.__fnId = 'f' + (fnId++);
-                    env.fnNodes[node.id.name] = env.fnNodes[node.id.name] || [];
-                    env.fnNodes[node.id.name].push(node.init);
-                    collect(node.init.body, node.id.name);
-                } else {
-                    env.typeEvents.push({ name: node.id.name, expr: node.init });
-                    collect(node.init, fnName);
-                }
-                return;
+            if (t === 'ReturnStatement' && owner && node.argument) owner.returns.push(node.argument);
+            if (t === 'CatchClause') env.varTypes[bindings.get(node.param)] = 'ESException';
+            if (t === 'VariableDeclarator' && node.init) {
+                if (node.init.type === 'FunctionExpression') register(node.id, node.init);
+                else typeEvents.push({ name: bindings.get(node.id), expr: node.init });
             }
-            if (t === 'AssignmentExpression' && node.left.type === 'Identifier' &&
-                has(state.declared, node.left.name)) {
-                env.typeEvents.push({ name: node.left.name, expr: node.right });
+            if (t === 'AssignmentExpression' && bindings.has(node.left)) {
+                if (node.right.type === 'FunctionExpression') register(node.left, node.right);
+                typeEvents.push({ name: bindings.get(node.left), expr: node.right });
             }
-            if (t === 'CallExpression' && node.callee.type === 'Identifier' &&
-                has(state.declared, node.callee.name)) {
-                env.callSites.push({ fn: node.callee.name, args: node['arguments'] });
+            if (t === 'CallExpression' && (bindings.has(node.callee) || node.callee.type === 'FunctionExpression')) {
+                callSites.push(node);
             }
-            // 数组元素增长：arr.push(x) / arr[i] = x（事件流同源收集）
-            if (t === 'CallExpression' && node.callee.type === 'MemberExpression' &&
-                !node.callee.computed && node.callee.property.name === 'push' &&
-                node.callee.object.type === 'Identifier' && has(state.declared, node.callee.object.name)) {
-                env.typeEvents.push({ name: node.callee.object.name, args: node['arguments'] });
-            }
-            // 原生数组方法回调点：回调为函数表达式（节点直存）或已声明标识符
-            //（按名解析 fnNodes——具名函数/函数表达式变量；解析不中则不注入）
-            if (t === 'CallExpression' && node.callee.type === 'MemberExpression' &&
-                !node.callee.computed && has(_ITER_CB, node.callee.property.name) &&
-                node.callee.object.type === 'Identifier' && has(state.declared, node.callee.object.name) &&
-                node['arguments'].length > 0) {
-                var cbArg = node['arguments'][0];
-                if (cbArg.type === 'FunctionExpression') {
-                    env.cbSites.push({ name: node.callee.object.name, method: node.callee.property.name, fn: cbArg });
-                } else if (cbArg.type === 'Identifier' && has(state.declared, cbArg.name)) {
-                    env.cbSites.push({ name: node.callee.object.name, method: node.callee.property.name, fnName: cbArg.name });
+            if (t === 'CallExpression' && node.callee.type === 'MemberExpression' && !node.callee.computed) {
+                var receiver = node.callee.object, method = node.callee.property.name;
+                if ((method === 'push' || method === 'unshift' || method === 'splice') && bindings.has(receiver)) {
+                    var added = method === 'splice' ? node.arguments.slice(2) : node.arguments;
+                    if (added.length) typeEvents.push({ name: bindings.get(receiver), args: added });
+                } else if (has(_ITER_CB, method) && node.arguments.length) {
+                    cbSites.push({ receiver: receiver, method: method, fn: node.arguments[0] });
                 }
             }
             if (t === 'AssignmentExpression' && node.left.type === 'MemberExpression' &&
-                node.left.computed && node.left.object.type === 'Identifier' &&
-                has(state.declared, node.left.object.name)) {
-                env.typeEvents.push({ name: node.left.object.name, elemAssign: node.right });
+                bindings.has(node.left.object)) {
+                var key = bindings.get(node.left.object);
+                if (node.left.computed) typeEvents.push({ name: key, args: [node.right] });
+                else typeEvents.push({ name: key, propName: node.left.property.name, expr: node.right });
             }
-            // 形状成员增补：o.prop = expr（o 已是用户对象/形状时才并入——DOM/数组不动，
-            // 判定在 shapeWithMember 内；同一「包装再取用」家族的赋值式写法）
-            if (t === 'AssignmentExpression' && node.left.type === 'MemberExpression' &&
-                !node.left.computed && node.left.object.type === 'Identifier' &&
-                has(state.declared, node.left.object.name) && node.left.property &&
-                node.left.property.type === 'Identifier') {
-                env.typeEvents.push({
-                    name: node.left.object.name, propName: node.left.property.name, expr: node.right
-                });
-            }
-            for (var k in node) {
-                if (k === 'loc' || k === 'range') continue;
-                var v = node[k];
-                if (Array.isArray(v)) {
-                    for (var i = 0; i < v.length; i++) collect(v[i], fnName);
-                } else if (v && typeof v === 'object' && typeof v.type === 'string') {
-                    collect(v, fnName);
-                }
-            }
+            eachChild(node, function (child) { collect(child, owner); });
         })(ast, null);
 
-        // 定点迭代（类型只增，≤8 轮；跨轮持久 + 轮内即时写回——源码顺序声明链
-        // 一轮即达，跨轮处理前向引用/参数→使用链）。
-        // 上限 4→8——三级 helper 链（addStroke → addProperty）
-        // 每轮先用前一轮 fnReturns 再算调用点形参，4 轮收不敛时形参停在 unknown，
-        // 合法脚本被 fail-closed 误拒。8 轮只补表内类型、不新增成员/能力。
+        function applyWrite(cur, ev) {
+            if (ev.args) {
+                return withArrayElements(cur, ev.args.map(function (arg) { return inferType(arg, context); }));
+            }
+            return shapeWithMember(cur, ev.propName, inferType(ev.expr, context));
+        }
+
+        // 每轮重算各赋值点的贡献。前向引用可读上一轮推导，不能把尚未得出的返回类型永久并入变量。
+        var catchTypes = env.varTypes, paramTypes = Object.create(null);
         for (var round = 0; round < 8; round++) {
-            // 跨轮持久：前一轮类型是当前轮基线（否则 param 类型轮末即丢，迭代失效）
-            var newVarTypes = {};
-            var prevTypes = env.varTypes || {};
-            for (var pk in prevTypes) {
-                if (has(prevTypes, pk)) newVarTypes[pk] = prevTypes[pk];
-            }
-            env.varTypes = newVarTypes; // 轮内即时可见（推断读到最新类型）
-
-            // catch 参数种子：ESException（e.toString()/e.message 实证形态）
-            (function seedCatch(node) {
-                if (!node || typeof node !== 'object') return;
-                if (node.type === 'CatchClause' && node.param && node.param.type === 'Identifier') {
-                    newVarTypes[node.param.name] = joinTypes([newVarTypes[node.param.name] || '', 'ESException']);
-                }
-                for (var kc in node) {
-                    if (kc === 'loc' || kc === 'range') continue;
-                    var vc = node[kc];
-                    if (Array.isArray(vc)) { for (var ic = 0; ic < vc.length; ic++) seedCatch(vc[ic]); }
-                    else if (vc && typeof vc === 'object' && typeof vc.type === 'string') seedCatch(vc);
-                }
-            })(ast);
-
-            // 类型事件流：源码顺序处理（声明 init 与赋值交错——
-            // var comp=null; comp=it; var f=comp.layer(1) 一轮内顺序成立）
-            for (var e = 0; e < env.typeEvents.length; e++) {
-                var ev = env.typeEvents[e];
-                var cur = newVarTypes[ev.name] || '';
-                if (ev.args) {
-                    // push 事件：元素类型增长（u 容器视作 array<u> 起点）
-                    var elem0 = arrayElemOf(cur);
-                    if (elem0 === null) elem0 = (cur === '' ? 'u' : 'u');
-                    for (var ai = 0; ai < ev.args.length; ai++) {
-                        var at = inferType(ev.args[ai], { T: T, declared: state.declared, env: env });
-                        elem0 = joinTypes([elem0, at]);
+            var newVarTypes = Object.assign(Object.create(null), catchTypes, paramTypes);
+            env.varTypes = Object.assign(Object.create(env.varTypes), newVarTypes);
+            paramTypes = Object.create(null);
+            // 同一绑定的读写按源码顺序处理；只有早于容器声明的闭包写入需延后。
+            var pending = Object.create(null);
+            for (var e = 0; e < typeEvents.length; e++) {
+                var ev = typeEvents[e], key = ev.name;
+                var cur = newVarTypes[key] || '';
+                if (ev.args || ev.propName) {
+                    if (!cur || cur === 'u') {
+                        if (!pending[key]) pending[key] = [];
+                        pending[key].push(ev);
+                        continue;
                     }
-                    newVarTypes[ev.name] = 'array<' + elem0 + '>';
-                } else if (ev.elemAssign) {
-                    // 元素赋值事件：仅已是数组类型时增长（用户对象 arr-like 不动）
-                    var eaCur = newVarTypes[ev.name] || 'u';
-                    if (arrayElemOf(eaCur) !== null) {
-                        var at2 = inferType(ev.elemAssign, { T: T, declared: state.declared, env: env });
-                        newVarTypes[ev.name] = 'array<' + joinTypes([arrayElemOf(eaCur), at2]) + '>';
-                    }
-                } else if (ev.propName) {
-                    // 形状成员增补事件（o.prop = expr）：仅用户对象/形状时并入
-                    var at3 = inferType(ev.expr, { T: T, declared: state.declared, env: env });
-                    newVarTypes[ev.name] = shapeWithMember(newVarTypes[ev.name] || '', ev.propName, at3);
+                    cur = applyWrite(cur, ev);
                 } else {
-                    var t2 = inferType(ev.expr, { T: T, declared: state.declared, env: env });
-                    newVarTypes[ev.name] = joinTypes([cur, t2]);
+                    cur = joinTypes([cur, inferType(ev.expr, context)]);
+                    if (pending[key] && cur !== 'u') {
+                        for (var w = 0; w < pending[key].length; w++) {
+                            env.varTypes[key] = cur;
+                            cur = applyWrite(cur, pending[key][w]);
+                        }
+                        delete pending[key];
+                    }
                 }
+                env.varTypes[key] = newVarTypes[key] = cur;
             }
+            env.varTypes = newVarTypes;
 
-            // 原生数组方法回调参数：∪= 数组元素类型（隐式调用建模——回调由原生
-            // 方法以元素实参调用，运行时真实性成立）。安全方向：元素含 'u' 时
-            // 注入后仍含 'u'（成员访问照拒）；受限类型否决权/域闸均不受影响
-            //（仅类型环境更准，拒绝语义不动）。接收者未推导为数组时不注入
-            //（回调参数保持 'u'——宁缺勿滥）。
-            for (var cb = 0; cb < env.cbSites.length; cb++) {
-                var cbs = env.cbSites[cb];
-                var elCb = arrayElemOf(newVarTypes[cbs.name] || '');
+            for (var cb = 0; cb < cbSites.length; cb++) {
+                var cbs = cbSites[cb];
+                var elCb = arrayElements(inferType(cbs.receiver, context));
                 if (elCb === null) continue;
-                var cbNodes = cbs.fnName ? (env.fnNodes[cbs.fnName] || []) : [cbs.fn];
+                var cbNodes = targets(cbs.fn);
                 for (var cn = 0; cn < cbNodes.length; cn++) {
                     var cbParams = cbNodes[cn].params || [];
                     var cbPos = _ITER_CB[cbs.method];
                     for (var cp = 0; cp < cbPos.length; cp++) {
-                        var cbP = cbParams[cbPos[cp]];
-                        if (cbP && cbP.type === 'Identifier') {
-                            newVarTypes[cbP.name] = joinTypes([newVarTypes[cbP.name] || '', elCb]);
-                        }
+                        bindParam(cbParams[cbPos[cp]], elCb);
                     }
                 }
             }
 
-            // 函数返回类型：return 表达式并集（按节点 + 按名字）
-            var newFnRetByNode = {};
-            for (var fname in env.fnNodes) {
-                if (!has(env.fnNodes, fname)) continue;
-                var nodes = env.fnNodes[fname];
-                var acc = '';
-                for (var n = 0; n < nodes.length; n++) {
-                    var racc = '';
-                    (function collectReturns(nd) {
-                        if (!nd || typeof nd !== 'object') return;
-                        if (nd.type === 'ReturnStatement' && nd.argument) {
-                            racc = joinTypes([racc, inferType(nd.argument, { T: T, declared: state.declared, env: env })]);
-                        }
-                        if (nd.type === 'FunctionDeclaration' || nd.type === 'FunctionExpression') {
-                            if (nd !== nodes[n]) return; // 嵌套函数的 return 归其自身
-                        }
-                        for (var k2 in nd) {
-                            if (k2 === 'loc' || k2 === 'range') continue;
-                            var v2 = nd[k2];
-                            if (Array.isArray(v2)) { for (var i2 = 0; i2 < v2.length; i2++) collectReturns(v2[i2]); }
-                            else if (v2 && typeof v2 === 'object' && typeof v2.type === 'string') collectReturns(v2);
-                        }
-                    })(nodes[n].body);
-                    newFnRetByNode[nodes[n].__fnId] = racc;
-                    acc = joinTypes([acc, racc]);
-                }
-                env.fnReturns[fname] = acc;
+            for (var f = 0; f < functions.length; f++) {
+                var info = functions[f];
+                var returnTypes = info.returns.map(function (arg) {
+                    return inferType(arg, context);
+                });
+                // 显式未知分支置前，保持联合类型诊断的名称顺序。
+                if (returnTypes.indexOf('u') >= 0) returnTypes.unshift('u');
+                env.fnRetByNode.set(info.node, joinTypes(returnTypes));
             }
-            env.fnRetByNode = newFnRetByNode;
-
-            // 参数类型：调用点实参并集（并入同名变量类型——参数即脚本级变量）
-            for (var c = 0; c < env.callSites.length; c++) {
-                var cs = env.callSites[c];
-                var fnNodes2 = env.fnNodes[cs.fn];
-                if (!fnNodes2 || !fnNodes2.length) continue;
-                for (var pn = 0; pn < cs.args.length; pn++) {
-                    var argT = inferType(cs.args[pn], { T: T, declared: state.declared, env: env });
-                    var param = null;
-                    for (var q = 0; q < fnNodes2.length; q++) {
-                        if (fnNodes2[q].params && fnNodes2[q].params[pn] && fnNodes2[q].params[pn].type === 'Identifier') {
-                            param = fnNodes2[q].params[pn].name; break;
-                        }
-                    }
-                    if (param) {
-                        newVarTypes[param] = joinTypes([newVarTypes[param] || '', argT]);
+            for (var c = 0; c < callSites.length; c++) {
+                var cs = callSites[c];
+                var callees = targets(cs.callee);
+                if (!callees.length) continue;
+                for (var pn = 0; pn < cs.arguments.length; pn++) {
+                    var argT = inferType(cs.arguments[pn], context);
+                    for (var q = 0; q < callees.length; q++) {
+                        bindParam(callees[q].params[pn], argT);
                     }
                 }
             }
@@ -1152,32 +1109,63 @@
         }
     }
 
-    // ── 作用域分析（脚本级声明收集）──────────────────────────────
-    function collectDeclarations(node, declared) {
-        if (!node || typeof node !== 'object') return;
-        var t = node.type;
-        if (t === 'VariableDeclarator' && node.id && node.id.type === 'Identifier') {
-            declared[node.id.name] = true;
-        } else if (t === 'FunctionDeclaration' || t === 'FunctionExpression') {
-            if (node.id) declared[node.id.name] = true;
-            for (var p = 0; node.params && p < node.params.length; p++) {
-                if (node.params[p].type === 'Identifier') declared[node.params[p].name] = true;
-            }
-        } else if (t === 'CatchClause' && node.param && node.param.type === 'Identifier') {
-            declared[node.param.name] = true;
-        } else if (t === 'ForInStatement' && node.left) {
-            if (node.left.type === 'Identifier') declared[node.left.name] = true;
-            else if (node.left.type === 'VariableDeclaration') collectDeclarations(node.left, declared);
+    // ES3 的 var 和函数声明提升到函数作用域；catch 参数与具名函数表达式各自局部可见。
+    // 收集完声明再绑定引用，保证前向引用和闭包采用最近的绑定，不改写 AST。
+    function collectBindings(ast) {
+        var bindings = new WeakMap(), refs = [], loopRefs = [], nextId = 0;
+        var root = Object.create(null);
+        function declare(scope, id) {
+            if (!has(scope, id.name)) scope[id.name] = 'v' + nextId++;
+            bindings.set(id, scope[id.name]);
         }
-        for (var k in node) {
-            if (k === 'loc' || k === 'range') continue;
-            var v = node[k];
-            if (Array.isArray(v)) {
-                for (var i = 0; i < v.length; i++) collectDeclarations(v[i], declared);
-            } else if (v && typeof v === 'object' && typeof v.type === 'string') {
-                collectDeclarations(v, declared);
+        function visit(node, scope, fnScope) {
+            var t = node.type;
+            if (t === 'Identifier') {
+                refs.push({ id: node, scope: scope });
+                return;
             }
+            if (t === 'FunctionDeclaration' || t === 'FunctionExpression') {
+                if (node.id) {
+                    if (t === 'FunctionDeclaration') declare(fnScope, node.id);
+                    else {
+                        scope = Object.create(scope);
+                        declare(scope, node.id);
+                    }
+                }
+                var local = Object.create(scope);
+                node.params.forEach(function (id) { declare(local, id); });
+                visit(node.body, local, local);
+                return;
+            }
+            if (t === 'CatchClause') {
+                var handler = Object.create(scope);
+                declare(handler, node.param);
+                visit(node.body, handler, fnScope);
+                return;
+            }
+            if (t === 'VariableDeclarator') {
+                declare(fnScope, node.id);
+                if (node.init) {
+                    // catch 同名 var 的声明归函数，初始化写入当前可见的绑定。
+                    refs.push({ id: node.id, scope: scope });
+                    visit(node.init, scope, fnScope);
+                }
+                return;
+            }
+            if (t === 'ForInStatement' && node.left.type === 'Identifier') {
+                loopRefs.push({ id: node.left, scope: scope, fnScope: fnScope });
+            }
+            eachChild(node, function (child) { visit(child, scope, fnScope); });
         }
+        visit(ast, root, root);
+        loopRefs.forEach(function (ref) {
+            if (!(ref.id.name in ref.scope)) declare(ref.fnScope, ref.id);
+        });
+        refs.forEach(function (ref) {
+            var binding = ref.scope[ref.id.name];
+            if (binding) bindings.set(ref.id, binding);
+        });
+        return bindings;
     }
 
     // ── 节点校验（遍历）──────────────────────────────────────────
@@ -1287,7 +1275,8 @@
                 return;
 
             case 'ForInStatement':
-                // left 为声明位（已收集）；right/body 为表达式位
+                if (node.left.type === 'VariableDeclaration') checkNode(node.left, state);
+                else checkTarget(node.left, state);
                 checkNode(node.right, state);
                 checkNode(node.body, state);
                 return;
@@ -1408,7 +1397,7 @@
         // 判 declared：用户 var __args = … 时按正常类型推理，不享注入面放宽
         //（对齐 checkIdentifierUse/checkTarget 的 declared 优先）。
         if (!node.computed && node.object.type === 'Identifier' && node.object.name === '__args'
-            && !has(state.declared, '__args')) {
+            && !state.declared.has(node.object)) {
             if (isWrite) {
                 fail(state, node, 'MemberWrite:args.' + node.property.name,
                     '__args 的成员不可写（入参是只读数据——框架注入字段曾挂此对象）');
@@ -1618,9 +1607,9 @@
         var callee = node.callee;
 
         if (callee.type === 'Identifier') {
-            if (has(state.declared, callee.name)) {
+            if (state.declared.has(callee)) {
                 // 用户函数调用——但变量已推导出非函数类型时拒（var p = app.project; p()）
-                var vt = unionList([state.env.varTypes[callee.name] || 'u']);
+                var vt = unionList([state.env.varTypes[state.declared.get(callee)] || 'u']);
                 var allCallable = vt.length === 0 ? false : true;
                 for (var vi = 0; vi < vt.length; vi++) {
                     if (vt[vi] !== 'function' && vt[vi] !== 'u') { allCallable = false; break; }
@@ -1696,7 +1685,7 @@
 
     // ── 标识符使用校验（表达式位）────────────────────────────────
     function checkIdentifierUse(node, state) {
-        if (has(state.declared, node.name)) return;
+        if (state.declared.has(node)) return;
         // 弹窗族通道规则（tables DIALOG_IDS/DIALOG_SOURCES）：
         // 用户手动运行通道放行（真弹窗），Agent 自动执行通道拒（无人在场，
         // confirm/prompt 会挂起 AE 线程）；缺 source 默认拒（fail-closed）。
@@ -1730,7 +1719,7 @@
     function checkTarget(node, state) {
         var T = state.T;
         if (node.type === 'Identifier') {
-            if (has(state.declared, node.name) || node.name === 'result' || node.name === '__args') return;
+            if (state.declared.has(node) || node.name === 'result' || node.name === '__args') return;
             var kind = has(T.IDENTIFIERS, node.name) ? T.IDENTIFIERS[node.name] : null;
             if (kind) {
                 fail(state, node, 'AssignGlobal:' + node.name,
@@ -1753,6 +1742,7 @@
         var _dlgSrc = _currentSource && has(state.T.DIALOG_SOURCES, _currentSource);
         var _msg = 'instanceof 右侧须为白名单类对象（CompItem/FootageItem/FolderItem/TextLayer/AVLayer'
             + '/CameraLayer/LightLayer/ShapeLayer/ThreeDModelLayer/ParametricMeshLayer'
+            + '/FileSource/SolidSource/PlaceholderSource'
             + (_dlgSrc ? '；脚本区另可用 ScriptUI 类（Window/Panel/Group/Button 等）' : '') + '）';
         if (node.type !== 'Identifier') {
             fail(state, node, 'InstanceofRHS', _msg);
@@ -1803,8 +1793,7 @@
                 reason: '脚本无法被审计解析（' + e.message + '）——无法枚举其危险内容' });
             return { ok: true, dangers: out };
         }
-        var declared = {};
-        collectDeclarations(ast, declared);
+        var declared = collectBindings(ast);
         // 保存工程的接收者别名（一级，不追重赋值）：`var p = app.project` 之后 `p.save()`
         // 与 `app.project.save()` 同报（用户库最常见的别名写法）。已知边界：重赋值后
         // （p = 别的对象）会多报一条——审计是「跑之前如实告知」面，多报一条写盘提示
@@ -1915,7 +1904,7 @@
                 (parent && parent.type === 'CatchClause' && key === 'param') ||
                 (parent && parent.type === 'ForInStatement' && key === 'left')
             );
-            if (isRefPos && !has(declared, node.name)) {
+            if (isRefPos && !declared.has(node)) {
                 var loc = _auditLoc(node);
                 if (has(A.capabilityIds, node.name)) {
                     out.push({ kind: 'capability', construct: 'Identifier:' + node.name,

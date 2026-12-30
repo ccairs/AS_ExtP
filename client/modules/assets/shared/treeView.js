@@ -6,23 +6,70 @@
     // 网格格子尺寸偏好的 localStorage 键（同上，面板级共享）
     var GRID_CELL_KEY = 'as_extp.assets.gridCell';
 
+    var ASSET_ICONS = {
+        import: 'M12 3v12M7 10l5 5 5-5M4 14v5a1 1 0 0 0 1 1h14a1 1 0 0 0 1-1v-5',
+        plus: 'M12 4v16M4 12h16',
+        archive: 'M3 4h18v5H3z M5 9v11h14V9 M10 13h4',
+        link: 'M10 13a4 4 0 0 0 6 0l4-4a4 4 0 0 0-6-6l-2 2 M14 11a4 4 0 0 0-6 0l-4 4a4 4 0 1 0 6 6l2-2',
+        cache: 'M3 6c0-4 18-4 18 0s-18 4-18 0v12c0 3 9 4 12 2M21 6v6M3 12c0 2 6 3 10 3M17 16l5 5M22 16l-5 5',
+        clean: 'M3 5h18M3 11h9M3 17h7M15 14l6 6M21 14l-6 6',
+        refresh: 'M20 10a8.1 8.1 0 1 0-1 6M20 4v6h-6',
+        grid: 'M3 3h7v7H3zM14 3h7v7h-7zM3 14h7v7H3zM14 14h7v7h-7z',
+        list: 'M4 5h.1M4 12h.1M4 19h.1M9 5h12M9 12h12M9 19h12',
+        help: 'M9.2 9a2.9 2.9 0 1 1 4 2.7c-1.2.4-1.2 1.8-1.2 2.4M12 17v.1 M21 12a9 9 0 1 1-18 0 9 9 0 1 1 18 0',
+        folder: 'M3 6q0-2 2-2h5l3 3h6q2 0 2 2v9q0 2-2 2H5q-2 0-2-2z M3 10h18',
+        warning: 'M12 3 2 20h20L12 3z M12 9v5M12 17v.1',
+        image: 'M3 4h18v16H3zM3 17l5-5 4 4 4-5 5 5 M11 9a1.4 1.4 0 1 1-2.8 0 1.4 1.4 0 1 1 2.8 0',
+        search: 'M16 16l5 5 M18 10.5a7.5 7.5 0 1 1-15 0 7.5 7.5 0 1 1 15 0',
+        save: 'M4 3h12l5 5v12a1 1 0 0 1-1 1H4a1 1 0 0 1-1-1V4a1 1 0 0 1 1-1zM7 3v6h9V3M7 21v-8h10v8',
+        apply: 'M6 4l13 8-13 8z',
+        file: 'M5 3h9l5 5v13H5zM14 3v5h5M9 12h6M9 16h4',
+        video: 'M3 5h18v14H3zM10 9l5 3-5 3z',
+        audio: 'M9 17V6l11-3v12M9 17a3.5 3 0 1 1-7 0 3.5 3 0 1 1 7 0M20 15a3.5 3 0 1 1-7 0 3.5 3 0 1 1 7 0',
+        sequence: 'M6 5V3h15v13h-2M3 8h13v13H3zM3 18l4-4 3 3 3-4 3 3',
+        bundle: 'M3 7l9-5 9 5v10l-9 5-9-5z M3 7l9 5 9-5 M12 12v10M7.5 4.5l9 5',
+        project: 'M4 3h16v18H4zM4 8h16M9 8v13M12 12h5M12 16h3',
+        composition: 'M3 4h18v16H3zM3 8h18M7 4l2 4M13 4l2 4M10 11l5 3-5 3z',
+        layer: 'M2 8l10-5 10 5-10 5zM2 12l10 5 10-5M2 16l10 5 10-5',
+        preset: 'M10 3c0 5.7 3.3 9 8 9-4.7 0-8 3.3-8 9 0-5.7-3.3-9-8-9 4.7 0 8-3.3 8-9z M19 2v6m-3-3h6',
+        collect: 'M3 6h6l3 3h9v11H3zM12 11v6M9 14h6',
+        copy: 'M8 8h12v13H8zM15 5V3H3v13h2',
+        close: 'M6 6l12 12M6 18 18 6',
+        trash: 'M3 8h18M5 8l1 13h12l1-13M9 8V4h6v4M10 12v5M14 12v5'
+    };
+
+    function assetIcon(name, size) {
+        if (!Object.prototype.hasOwnProperty.call(ASSET_ICONS, name)) return '';
+        var px = Number(size) || 15;
+        return '<svg class="assets-icon" width="' + px + '" height="' + px + '" viewBox="0 0 24 24" aria-hidden="true" focusable="false"'
+            + ' fill="none" stroke="currentColor" stroke-width="1.6" stroke-linecap="round" stroke-linejoin="round">'
+            + '<path d="' + ASSET_ICONS[name] + '"/></svg>';
+    }
+    global.AEAssetsShared.assetIcon = assetIcon;
+
     // ── 纯函数：扁平 items → 虚拟文件夹树 ──
     function buildFolderTree(items, extraFolders) {
         var root = { folders: [], items: [] };
+        var byPath = new Map([['', root]]);
 
         function _ensureFolders(fp) {
-            var segs = String(fp || '').replace(/^\/+|\/+$/g, '').split('/').filter(function (s) { return s && s !== '.' && s !== '..'; });
+            var path = String(fp || '');
+            if (byPath.has(path)) return byPath.get(path);
+            var segs = path.split('/').filter(function (s) { return s && s !== '.' && s !== '..'; });
             var node = root;
             var acc = '';
             segs.forEach(function (seg) {
                 acc = acc ? acc + '/' + seg : '/' + seg;
-                var found = null;
-                for (var i = 0; i < node.folders.length; i++) {
-                    if (node.folders[i].name === seg) { found = node.folders[i]; break; }
+                var found = byPath.get(acc);
+                if (!found) {
+                    found = { name: seg, path: acc, folders: [], items: [] };
+                    node.folders.push(found);
+                    byPath.set(acc, found);
                 }
-                if (!found) { found = { name: seg, path: acc, folders: [], items: [] }; node.folders.push(found); }
                 node = found;
             });
+            byPath.set(path, node);
+            return node;
         }
 
         if (extraFolders && extraFolders.length) {
@@ -48,23 +95,8 @@
             return total;
         }
 
-        if (!items || !items.length) {
-            _sortNode(root);
-            _stampCounts(root);
-            return root;
-        }
-
-        items.forEach(function (it) {
-            _ensureFolders(it.folder || '');
-            var folder = it.folder || '';
-            var segs = String(folder).replace(/^\/+|\/+$/g, '').split('/').filter(function (s) { return s && s !== '.' && s !== '..'; });
-            var node = root;
-            segs.forEach(function (seg) {
-                for (var i = 0; i < node.folders.length; i++) {
-                    if (node.folders[i].name === seg) { node = node.folders[i]; break; }
-                }
-            });
-            node.items.push(it);
+        (items || []).forEach(function (it) {
+            _ensureFolders(it.folder).items.push(it);
         });
 
         _sortNode(root);
@@ -75,7 +107,8 @@
     // ── UI 骨架 ──
     // opts: {
     //   container, onSelect(id), itemLabel(it), itemIconClass(it)|itemIcon(it),
-    //   renderDetail(it), isEditing(), onDragStart, onDragOver, onDrop,
+    //   renderDetail(it), afterRenderDetail(root, autoplay), isEditing(), onDragStart, onDragOver, onDrop,
+    //   isMissing(it), missingFilter, // 可选：丢失判定与搜索行「丢失 (N)」筛选开关
     //   onContextmenu, onFolderDragStart, extraFolders, onBlankContextmenu,
     //   onRename(id, newBaseName),     // NEW: 行内重命名回调，返回 Promise
     //   nameForEdit(it),               // NEW: 行内编辑时显示的名称（默认 itemLabel 去扩展名）
@@ -92,6 +125,9 @@
         var _selectedFolderSet = {};   // 多选文件夹：{ [folderPath]: true }
         var _lastClickKey = '';  // shift 范围选起点（'it|id' 或 'fd|path'）
         var _items = [];
+        var _itemsById = new Map();
+        var _rowsByKey = new Map();
+        var _highlighted = new Set();
         var _searchQuery = '';
         var _editingId = null;
         var _inlineNew = null;
@@ -100,6 +136,7 @@
         // 查询词变化时清空，新一批结果默认展开，之后可逐文件夹手动折叠。
         var _searchCollapsedSet = {};
         var _searchCollapsedQuery = '';
+        var _missingOnly = false;   // 仅显示丢失素材（素材引用库启用）
         var _onLeftClick = null;
         var _onLeftContextmenu = null;
         var _handlers = {
@@ -108,6 +145,11 @@
             itemIconClass: opts.itemIconClass || null,
             itemIcon: opts.itemIcon || null,
             renderDetail: opts.renderDetail || function () { return AEI18n.html('<div class="assets-empty assets-empty-center">未选中</div>'); },
+            // 单条详情写入右栏后的回调（可选）：拿到已挂载的右栏节点，可立即起播其中的媒体
+            afterRenderDetail: opts.afterRenderDetail || null,
+            // 丢失判定与筛选入口（可选）：提供 isMissing 且 missingFilter=true 时搜索行显示「丢失 (N)」开关
+            isMissing: opts.isMissing || function (it) { return !!(it.missing || (it._raw && it._raw.missing)); },
+            missingFilter: !!opts.missingFilter,
             isEditing: opts.isEditing || function () { return false; },
             onDragStart: opts.onDragStart || null,
             onDragOver: opts.onDragOver || null,
@@ -176,9 +218,13 @@
             return n;
         }
         var _gridCellSize = 96;
+        var _gridSizeReady = false;
         try {
             var _savedCell = global.localStorage && global.localStorage.getItem(GRID_CELL_KEY);
-            if (_savedCell != null) _gridCellSize = _clampCellSize(_savedCell);
+            if (_savedCell != null && isFinite(parseInt(_savedCell, 10))) {
+                _gridCellSize = _clampCellSize(_savedCell);
+                _gridSizeReady = true;
+            }
         } catch (_) {}
         var _footerEl = null;
 
@@ -187,6 +233,10 @@
         function _folderKey(path) { return 'fd|' + path; }
         // 视觉顺序（DOM 顺序 = 树遍历顺序），跨素材/文件夹统一
         function _getVisualKeys() {
+            if (_windowPlan) return _windowPlan.map(function (e) {
+                return e.type === 'item' ? { key: _itemKey(e.item.id), type: 'item' }
+                    : { key: _folderKey(e.folder.path), type: 'folder' };
+            });
             var out = [];
             var rows = _treeContent.querySelectorAll('.tree-row[data-id], .tree-row[data-folder]');
             for (var i = 0; i < rows.length; i++) {
@@ -221,11 +271,18 @@
         // 带前导斜杠如 '/A'），素材 folder 是不带斜杠的 'A'。
         // 存储一律原始形（与渲染/取消选中一致），所有比较经 _normPath 双侧规范化。
         function _normPath(p) { return String(p || '').replace(/^\/+|\/+$/g, ''); }
-        function _findItem(id) {
-            for (var i = 0; i < _items.length; i++) {
-                if (String(_items[i].id) === String(id)) return _items[i];
-            }
-            return null;
+        function _findItem(id) { return id == null ? null : _itemsById.get(String(id)) || null; }
+        function _setItems(items) {
+            _items = items || [];
+            _itemsById.clear();
+            for (var i = 0; i < _items.length; i++) _itemsById.set(String(_items[i].id), _items[i]);
+            _invalidateTreeCache();
+            _syncMissingBtn();
+        }
+
+        function _syncPrimarySelection() {
+            if (_selectedId != null && _selectedSet[_selectedId]) return;
+            _selectedId = _selectedOrder.length ? _selectedOrder[_selectedOrder.length - 1] : null;
         }
         // 素材是否位于 folderPath（其内或其后代目录内）。folderPath 为规范形
         function _itemInsideFolder(it, fp) {
@@ -355,6 +412,20 @@
             // 230 与 CSS 的 .assets-tree-left 默认 basis 一致（无计算样式环境下的回落）
             return (isFinite(n) && n > 0) ? n : (left.offsetWidth || 230);
         }
+        // 两栏按内容宽度等比例收缩。用拖动后的可见宽度反算左栏 flex-basis。
+        function _compactTreeBasis() {
+            var lw = left.offsetWidth, rw = right.offsetWidth;
+            if (!lw || !rw || !global.getComputedStyle) return null;
+            var ls = global.getComputedStyle(left), rs = global.getComputedStyle(right);
+            var lp = lw - left.clientWidth + parseFloat(ls.paddingLeft) + parseFloat(ls.paddingRight);
+            var rp = rw - right.clientWidth + parseFloat(rs.paddingLeft) + parseFloat(rs.paddingRight);
+            var base = parseFloat(rs.flexBasis);
+            if (!(lw + rw >= 222 && lw + rw < 230 + base && lw > lp && base > rp)) return null;
+            return function (dx) {
+                var target = Math.max(112, Math.min(lw + dx, lw + rw - 110));
+                return Math.round(lp + (target - lp) * (base - rp) / (lw + rw - target - rp));
+            };
+        }
         var _splitDragMove = null, _splitDragUp = null;
         splitter.addEventListener('mousedown', function (e) {
             e.preventDefault();
@@ -362,16 +433,21 @@
             var startX = e.clientX;
             var dragGrid = (_viewMode === 'grid');
             var startWidth = dragGrid ? right.offsetWidth : _preferredLeftWidth();
+            var compactBasis = !dragGrid && _compactTreeBasis();
             document.body.style.cursor = 'col-resize';
             document.body.style.userSelect = 'none';
             _splitDragMove = function (ev) {
                 var dx = ev.clientX - startX;
                 // 网格模式拖的是右栏，方向相反（向右拖 = 右栏变窄）
                 var newW = dragGrid ? (startWidth - dx) : (startWidth + dx);
-                var minW = 150;
+                var minW = dragGrid ? Math.min(150, Math.max(106, wrap.offsetWidth - 190), startWidth) : 150;
                 // 上限 = 为另一栏保留 200px 后的可用宽，且不小于当前首选宽
                 // （窄面板下首选宽可超过可用宽）。
-                var maxW = Math.max(minW, wrap.offsetWidth - 200, startWidth);
+                var maxW = dragGrid ? Math.max(minW, wrap.offsetWidth - 116) : Math.max(minW, wrap.offsetWidth - 200, startWidth);
+                if (compactBasis) {
+                    newW = compactBasis(dx);
+                    maxW = Math.max(maxW, 230);
+                }
                 if (newW < minW) newW = minW;
                 if (newW > maxW) newW = maxW;
                 if (dragGrid) { right.style.flex = '0 0 ' + newW + 'px'; _savedW.grid = newW; }
@@ -399,10 +475,6 @@
                 if (isGrid) wrap.classList.add('assets-mode-grid');
                 else wrap.classList.remove('assets-mode-grid');
             }
-            // 格子尺寸走 CSS 变量：列宽下限与缩略图高度都从它算，故改尺寸不用重建 DOM
-            if (wrap.style && typeof wrap.style.setProperty === 'function') {
-                wrap.style.setProperty('--assets-grid-cell', _gridCellSize + 'px');
-            }
             // flex 简写会同时写 grow/shrink/basis 三个长属性；行内宽度只经它写入，
             // 不能再单独清 flexBasis（清掉后首选宽回落到 CSS 默认值）。
             if (isGrid) {
@@ -412,6 +484,8 @@
                 left.style.flex = _savedW.tree ? ('0 1 ' + _savedW.tree + 'px') : '';
                 right.style.flex = '';
             }
+            _writeGridSize();
+            _syncPaneSize();
         }
 
         // 网格格子尺寸调整：Ctrl+滚轮（与 Finder/资源管理器的大图标视图同一手势）。
@@ -427,17 +501,29 @@
 
         // 尺寸唯一写入口（Ctrl+滚轮 与底栏滑块共用）：夹取 → 持久化 → 写 CSS 变量 → 回同步滑块刻度。
         // 值没变就不落盘（撞到上下限时滚轮继续滚不该反复写 localStorage）。
-        function _applyGridCellSize(next) {
-            var v = _clampCellSize(next);
-            if (v === _gridCellSize) return;
-            _gridCellSize = v;
-            try {
-                if (global.localStorage) global.localStorage.setItem(GRID_CELL_KEY, String(_gridCellSize));
-            } catch (_) {}
+        function _writeGridSize() {
             if (wrap.style && typeof wrap.style.setProperty === 'function') {
                 wrap.style.setProperty('--assets-grid-cell', _gridCellSize + 'px');
             }
+            if (_gridCellSize < 96) wrap.classList.add('assets-grid-small');
+            else wrap.classList.remove('assets-grid-small');
+        }
+
+        function _applyGridCellSize(next) {
+            var v = _clampCellSize(next);
+            if (v === _gridCellSize) return;
+            var anchor = _windowPlan && _viewAnchor();
+            _gridCellSize = v;
+            _gridSizeReady = true;
+            try {
+                if (global.localStorage) global.localStorage.setItem(GRID_CELL_KEY, String(_gridCellSize));
+            } catch (_) {}
+            _writeGridSize();
             _syncZoomRange();
+            if (_windowPlan) {
+                _sizeWindows();
+                _restoreAnchor(anchor);
+            }
         }
 
         // 滑块刻度跟随尺寸（列表模式下 footer 里没有滑块 → 静默）。Ctrl+滚轮 改的尺寸也要
@@ -490,6 +576,7 @@
         // 同步看似正确、一帧后才跳）。
         _treeContent.addEventListener('scroll', function () {
             _markScrolling();
+            if (_windowPlan) _syncWindows();
             if (!_plan) return;
             var c = _treeContent;
             if (c.clientHeight > 0 && c.scrollTop + c.clientHeight >= c.scrollHeight - 200) {
@@ -506,6 +593,26 @@
         // ── 搜索栏 + 视图模式开关（只建一次，不随搜索重建）──
         var _modeBtn = null;
         var _searchWrap = null;
+        var _searchInput = null;
+        var _searchClearBtn = null;
+        var _missingBtn = null;
+        function _missingCount() {
+            var n = 0;
+            for (var i = 0; i < _items.length; i++) if (_handlers.isMissing(_items[i])) n++;
+            return n;
+        }
+        function _syncMissingBtn() {
+            if (!_missingBtn) return;
+            var n = _missingCount();
+            var label = AEI18n.t('丢失 ({n})', { n: n });
+            _missingBtn.innerHTML = assetIcon('warning', 13) + '<span>' + _esc(label) + '</span>';
+            _missingBtn.setAttribute('data-count', n > 99 ? '99+' : String(n));
+            _missingBtn.setAttribute('aria-label', label);
+            if (_missingOnly) _missingBtn.classList.add('active');
+            else _missingBtn.classList.remove('active');
+            _missingBtn.setAttribute('aria-pressed', _missingOnly ? 'true' : 'false');
+            _missingBtn.setAttribute('title', label + ' · ' + AEI18n.t('只显示丢失素材'));
+        }
         (function _buildSearchBar() {
             var wrap2 = document.createElement('div');
             wrap2.className = 'assets-search-wrap';
@@ -516,35 +623,67 @@
             input.className = 'assets-search-input';
             input.type = 'text';
             input.placeholder = AEI18n.t('搜索素材…');
+            input.setAttribute('aria-label', input.placeholder);
+            _searchInput = input;
             var clearBtn = document.createElement('button');
             clearBtn.className = 'assets-search-clear';
-            clearBtn.textContent = '✕';
+            clearBtn.type = 'button';
+            clearBtn.innerHTML = assetIcon('close', 12);
+            clearBtn.title = AEI18n.t('清除搜索');
+            clearBtn.setAttribute('aria-label', clearBtn.title);
             clearBtn.style.display = 'none';
+            _searchClearBtn = clearBtn;
+            // 丢失筛选开关：只在视图提供 missingFilter 的库里出现（素材引用库）
+            if (_handlers.missingFilter) {
+                var missingBtn = document.createElement('button');
+                missingBtn.className = 'assets-missing-filter';
+                missingBtn.type = 'button';
+                _missingBtn = missingBtn;
+            }
             // 视图模式开关：置于搜索行右侧，三个库共用这一处实现
             var modeBtn = document.createElement('button');
             modeBtn.className = 'assets-mode-toggle';
             modeBtn.type = 'button';
             _modeBtn = modeBtn;
-            row.appendChild(input);
-            row.appendChild(clearBtn);
+            var field = document.createElement('div');
+            field.className = 'assets-search-field';
+            field.innerHTML = assetIcon('search', 13);
+            field.appendChild(input);
+            field.appendChild(clearBtn);
+            row.appendChild(field);
+            if (_missingBtn) row.appendChild(_missingBtn);
             row.appendChild(modeBtn);
             wrap2.appendChild(row);
             left.appendChild(wrap2);
 
-            input.addEventListener('input', function () {
-                _searchQuery = this.value;
+            var composing = false;
+            function updateQuery(e) {
+                if (composing || (e && e.isComposing) || _searchQuery === input.value) return;
+                _searchQuery = input.value;
                 clearBtn.style.display = _searchQuery ? '' : 'none';
                 _applySearch();
-            });
+            }
+            input.addEventListener('compositionstart', function () { composing = true; });
+            input.addEventListener('compositionend', function () { composing = false; updateQuery(); });
+            input.addEventListener('input', updateQuery);
             input.addEventListener('keydown', function (e) {
-                if (e.key === 'Escape') { _searchQuery = ''; this.value = ''; clearBtn.style.display = 'none'; _applySearch(); }
+                if (e.key === 'Escape' && !composing && !e.isComposing) { input.value = ''; updateQuery(); }
             });
             clearBtn.addEventListener('click', function () {
-                _searchQuery = ''; input.value = ''; clearBtn.style.display = 'none'; _applySearch(); input.focus();
+                composing = false;
+                input.value = ''; updateQuery(); input.focus();
             });
             modeBtn.addEventListener('click', function () {
                 setViewMode(_viewMode === 'grid' ? 'tree' : 'grid');
             });
+            if (_missingBtn) {
+                _missingBtn.addEventListener('click', function () {
+                    _missingOnly = !_missingOnly;
+                    _syncMissingBtn();
+                    _applySearch();
+                });
+            }
+            _syncMissingBtn();
         })();
 
         // 切换视图模式：不重置选中集（保持 _selectedSet/_selectedFolderSet/_selectedId/
@@ -558,6 +697,7 @@
             // 与 _beginRename 处理"切换编辑目标"同款（取消在飞行的编辑再继续）。
             if (_inlineNew) _cancelNewItem();
             if (_editingId) _cancelRename();
+            var anchor = _viewAnchor();
             _viewMode = next;
             try {
                 if (global.localStorage) global.localStorage.setItem(VIEW_MODE_KEY, _viewMode);
@@ -566,7 +706,52 @@
             _syncModeBtn();
             _syncFooter();
             _renderLeftOnly();
-            _refreshSelection();
+            _restoreAnchor(anchor);
+        }
+
+        function _viewAnchor() {
+            var key = _selectedId == null ? _lastClickKey : _itemKey(_selectedId);
+            var top = _treeContent.getBoundingClientRect ? _treeContent.getBoundingClientRect().top : 0;
+            var height = _treeContent.clientHeight;
+            var row = _rowsByKey.get(key);
+            if (row && row.getBoundingClientRect && height) {
+                var box = row.getBoundingClientRect();
+                if (box.bottom <= top || box.top >= top + height) row = null;
+            }
+            if (_windowPlan) {
+                var visible = null;
+                _windows.forEach(function (w) {
+                    w.mounted.forEach(function (entry, index) {
+                        var offset = w.y + Math.floor((index - w.start) / w.cols) * w.pitch;
+                        if (offset < 0 || offset >= height) return;
+                        var item = _itemKey(_windowPlan[index].item.id);
+                        if (!visible || item === key || (visible.key !== key && index < visible.index)) {
+                            visible = { key: item, offset: offset, index: index };
+                        }
+                    });
+                });
+                if (visible && (visible.key === key || !row)) return visible;
+            }
+            if (!row && _treeContent.scrollTop > 0) {
+                var first = Infinity;
+                _rowsByKey.forEach(function (candidate, k) {
+                    if (!candidate.getBoundingClientRect) return;
+                    var box = candidate.getBoundingClientRect();
+                    if (box.bottom > top && box.top < top + height && box.top < first) { first = box.top; key = k; row = candidate; }
+                });
+            }
+            if (!row) return null;
+            return { key: key, offset: row.getBoundingClientRect ? row.getBoundingClientRect().top - top : 0 };
+        }
+
+        function _restoreAnchor(anchor) {
+            if (!anchor) return;
+            var row = _ensureRow(anchor.key);
+            if (!row || !row.getBoundingClientRect || !_treeContent.clientHeight) return;
+            var box = row.getBoundingClientRect();
+            var offset = Math.max(0, Math.min(anchor.offset, _treeContent.clientHeight - box.height));
+            _treeContent.scrollTop += box.top - _treeContent.getBoundingClientRect().top - offset;
+            if (_windowPlan) _syncWindows();
         }
         function getViewMode() { return _viewMode; }
         // 当前网格格子尺寸（px）——供测试与调试读取
@@ -576,12 +761,39 @@
         function _syncModeBtn() {
             if (!_modeBtn) return;
             var isGrid = (_viewMode === 'grid');
-            _modeBtn.textContent = isGrid ? '☰' : '▦';
+            _modeBtn.innerHTML = assetIcon(isGrid ? 'list' : 'grid', 15);
             _modeBtn.title = isGrid ? AEI18n.t('切回列表视图') : AEI18n.t('切到大图标视图');
+            _modeBtn.setAttribute('aria-label', _modeBtn.title);
         }
         _applyMode();
         _syncModeBtn();
         _syncFooter();
+
+        // 以分隔条两侧的可用宽度控制密度，自动尺寸不覆盖用户的缩放偏好。
+        function _syncPaneSize() {
+            var lw = left.clientWidth, rw = right.clientWidth;
+            if (!lw || !rw) return;
+            left.classList.toggle('assets-left-slim', lw < (_viewMode === 'grid' ? 252 : 230));
+            left.classList.toggle('assets-left-tiny', lw < 160);
+            left.classList.toggle('assets-footer-quiet', lw < (_viewMode === 'grid' ? 350 : 206));
+            right.classList.toggle('assets-right-slim', rw < 200);
+            right.classList.toggle('assets-right-tiny', rw < 136);
+            // 仅在首次显示网格时按可用宽度选默认值，拖动分隔条不修改缩放。
+            if (_viewMode === 'grid' && !_gridSizeReady) {
+                _gridSizeReady = true;
+                if (lw >= 194 && lw < 226) {
+                    _gridCellSize = 80;
+                    _writeGridSize();
+                    _syncZoomRange();
+                }
+            }
+        }
+        var _paneObserver = null;
+        if (global.ResizeObserver) {
+            _paneObserver = new global.ResizeObserver(_syncPaneSize);
+            _paneObserver.observe(left);
+            _paneObserver.observe(right);
+        }
 
         // ── 模糊匹配 ──
         function _fuzzyMatch(query, target) {
@@ -597,20 +809,33 @@
 
         function _applySearch() {
             // 查询词变化即重置搜索折叠集：命中子树默认展开，不继承普通视图的折叠记忆
-            if (_searchQuery !== _searchCollapsedQuery) {
+            var filterKey = (_missingOnly ? '1|' : '0|') + _searchQuery;
+            if (filterKey !== _searchCollapsedQuery) {
                 _searchCollapsedSet = {};
-                _searchCollapsedQuery = _searchQuery;
+                _searchCollapsedQuery = filterKey;
             }
             // 搜索时收敛选中：被过滤隐藏的选中项（素材/文件夹）自动取消选中，
             // 保证选中集合始终 ⊆ 可见列表——避免"看不见但会被批量执行"的误伤
-            if (_searchQuery) {
-                var visibleItems = _filterItems();
-                var visibleIds = {};
-                for (var vi = 0; vi < visibleItems.length; vi++) visibleIds[visibleItems[vi].id] = true;
-                var itemIds = _getSelectedIds();
-                for (var ii = 0; ii < itemIds.length; ii++) {
-                    if (!visibleIds[itemIds[ii]]) _removeItemSelection(itemIds[ii]);
-                }
+            var visibleItems = _filterItems();
+            if (_searchQuery || _missingOnly) {
+                _pruneSelection(visibleItems);
+            }
+            _renderLeftOnly(false, visibleItems);
+            _renderDetail(false);
+        }
+
+        function _pruneSelection(visibleItems) {
+            if (_selectedOrder.length) {
+                var filtered = visibleItems.length !== _items.length;
+                var visibleSet = filtered && _selectedOrder.length > 4 ? new Set(visibleItems) : null;
+                _selectedOrder = _selectedOrder.filter(function (id) {
+                    var it = _itemsById.get(id);
+                    if (it && (!filtered || (visibleSet ? visibleSet.has(it) : visibleItems.includes(it)))) return true;
+                    delete _selectedSet[id];
+                    return false;
+                });
+            }
+            if (_searchQuery || _missingOnly) {
                 var folderPaths = Object.keys(_selectedFolderSet);
                 for (var fi = 0; fi < folderPaths.length; fi++) {
                     var fp = folderPaths[fi];
@@ -622,14 +847,14 @@
                     if (fpNorm) {
                         var fpPrefix = fpNorm + '/';
                         for (var fk = 0; fk < visibleItems.length; fk++) {
-                            var vf = visibleItems[fk].folder;
+                            var vf = _normPath(visibleItems[fk].folder);
                             if (vf === fpNorm || (vf && vf.indexOf(fpPrefix) === 0)) { fpVisible = true; break; }
                         }
                         // 额外文件夹（extraFolders）不受素材级过滤影响，按搜索词单独匹配（同样含后代）
-                        if (!fpVisible && _handlers.extraFolders) {
+                        if (!_missingOnly && !fpVisible && _handlers.extraFolders) {
                             var extras = _handlers.extraFolders();
                             for (var ek = 0; ek < extras.length; ek++) {
-                                var ex = extras[ek];
+                                var ex = _normPath(extras[ek]);
                                 if (!_fuzzyMatch(_searchQuery, ex)) continue;
                                 if (ex === fpNorm || ex.indexOf(fpPrefix) === 0) { fpVisible = true; break; }
                             }
@@ -637,19 +862,14 @@
                     }
                     if (!fpVisible) delete _selectedFolderSet[fp];
                 }
-                // _selectedId 被过滤隐藏时清空详情面板选中
-                if (_selectedId && !visibleIds[_selectedId]) _selectedId = null;
             }
-            _renderLeftOnly();
-            _refreshSelection();
-            _renderDetail();
+            _syncPrimarySelection();
         }
 
         // ── 底部快捷键栏（只建一次）──
         (function _buildFooter() {
             var footer = document.createElement('div');
             footer.className = 'assets-tree-footer';
-            footer.innerHTML = AEI18n.html('<span>双击重命名 · 右键菜单</span><span>拖拽移动</span>');
             left.appendChild(footer);
             _footerEl = footer;
             _syncFooter();   // 建好即按当前模式同步（初始就是 grid 的实例不能停在列表文案上）
@@ -662,16 +882,22 @@
         // 分支），底栏文案必须跟着模式走——否则底栏写着"双击重命名"而双击预览图是导入。
         function _syncFooter() {
             if (!_footerEl) return;
-            if (_viewMode !== 'grid') {
-                _footerEl.innerHTML = AEI18n.html('<span>双击重命名 · 右键菜单</span><span>拖拽移动</span>');
-                return;
+            var help = '<span class="assets-footer-info">' + assetIcon('help', 14) + '</span>';
+            if (_viewMode === 'grid') {
+                _footerEl.innerHTML = help + AEI18n.html('<span>双击名字重命名 · 双击预览图') + _esc(_handlers.previewActionLabel)
+                    + AEI18n.html(' · 右键菜单</span>') + '<span class="assets-grid-zoom">'
+                    + AEI18n.html('<input type="range" class="assets-grid-zoom-range" min="' + GRID_CELL_MIN + '" max="' + GRID_CELL_MAX + '" step="' + GRID_CELL_STEP + '" title="' + AEI18n.t('格子大小') + '" aria-label="' + AEI18n.t('格子大小') + '">')
+                    + assetIcon('grid', 13) + AEI18n.html('<span>Ctrl+滚轮 调格子大小</span>') + '</span>';
+            } else {
+                _footerEl.innerHTML = help + AEI18n.html('<span>双击重命名 · 右键菜单</span><span>拖拽移动</span>');
             }
-            _footerEl.innerHTML = AEI18n.html('<span>双击名字重命名 · 双击预览图') + _esc(_handlers.previewActionLabel)
-                + AEI18n.html(' · 右键菜单</span>')
-                + '<span class="assets-grid-zoom">'
-                + AEI18n.html('<input type="range" class="assets-grid-zoom-range" min="' + GRID_CELL_MIN + '" max="' + GRID_CELL_MAX + '" step="' + GRID_CELL_STEP + '" title="' + AEI18n.t('格子大小') + '" aria-label="' + AEI18n.t('格子大小') + '">')
-                + AEI18n.html('<span>Ctrl+滚轮 调格子大小</span>')
-                + '</span>';
+            var hints = Array.prototype.map.call(_footerEl.children, function (el) { return el.textContent; });
+            _footerEl.title = hints.filter(Boolean).join(' · ');
+            var info = _footerEl.querySelector('.assets-footer-info');
+            if (info) {
+                info.setAttribute('role', 'img');
+                info.setAttribute('aria-label', _footerEl.title);
+            }
             var range = _footerEl.querySelector('.assets-grid-zoom-range');
             if (range && typeof range.addEventListener === 'function') {
                 range.addEventListener('input', function () { _applyGridCellSize(this.value); });
@@ -681,7 +907,8 @@
 
         function _renderIcon(it) {
             var icon = _handlers.itemIcon ? _handlers.itemIcon(it) : '';
-            return icon ? '<span class="tree-row-icon">' + _esc(icon) + '</span>' : '';
+            var svg = assetIcon(icon, _viewMode === 'grid' ? 24 : 14);
+            return icon ? '<span class="tree-row-icon">' + (svg || _esc(icon)) + '</span>' : '';
         }
 
         function _renderRow(it, depth) {
@@ -690,21 +917,29 @@
             row.style.paddingLeft = '2px';
             row.setAttribute('data-id', it.id);
             row.setAttribute('draggable', 'true');
-            var iconHtml = _renderIcon(it);
-            row.innerHTML = iconHtml +
-                '<span class="tree-row-label">' + _esc(_handlers.itemLabel(it)) + '</span>';
+            var name = String(_handlers.itemLabel(it) || '');
+            var label = name;
+            if (_viewMode === 'grid') {
+                var suffix = name.lastIndexOf('.');
+                var source = it._raw || it;
+                var original = String(source.originalPath || source.aepPath || source.ffxPath || '');
+                if (suffix > 0 && original.toLowerCase().endsWith(name.slice(suffix).toLowerCase())) {
+                    label = name.slice(0, suffix);
+                }
+            }
+            var html = _renderIcon(it) + '<span class="tree-row-label" title="' + _esc(name) + '">' + _esc(label) + '</span>';
             // 行末操作按钮（仅选中时可见）
             if (_handlers.rowActions) {
                 var actionsHtml = _handlers.rowActions(it);
                 if (actionsHtml) {
-                    row.innerHTML += '<span class="assets-row-actions">' + actionsHtml + '</span>';
+                    html += '<span class="assets-row-actions">' + actionsHtml + '</span>';
                 }
             }
-            if (String(it.id) === _selectedId) {
-                row.classList.add('selected');
-            }
+            row.innerHTML = html;
+            if (_viewMode === 'grid') row.title = name;
+            _indexRow(_itemKey(it.id), row, _selectedSet[it.id]);
             // 搜索匹配高亮
-            if (_searchQuery && _fuzzyMatch(_searchQuery, _handlers.itemLabel(it))) {
+            if (_searchQuery && _fuzzyMatch(_searchQuery, name)) {
                 row.classList.add('search-match');
             }
             // missing 行红色提示
@@ -733,7 +968,7 @@
                     _selectedId = _selectedOrder.length ? _selectedOrder[_selectedOrder.length - 1] : null;
                 }
                 _refreshSelection();
-                _renderDetail();
+                _renderDetail(true);
                 _handlers.onSelect(_selectedId);
             });
             row.addEventListener('dblclick', function (e) {
@@ -770,7 +1005,12 @@
             }
             if (_handlers.onDrop) row.addEventListener('drop', function (e) { _handlers.onDrop(it, null, e); });
             if (_handlers.onContextmenu) row.addEventListener('contextmenu', function (e) {
+                if (_editingId || _inlineNew) return;
                 e.preventDefault(); e.stopPropagation();
+                if (!_selectedSet[it.id]) {
+                    select(it.id);
+                    _handlers.onSelect(_selectedId);
+                }
                 _handlers.onContextmenu(it, false, null, e.clientX, e.clientY);
             });
             return row;
@@ -779,7 +1019,7 @@
         // 当前生效的折叠集：搜索态用搜索折叠集，其余用普通视图折叠集。
         // 折叠/展开、批量箭头、后代展开收起、plan 与网格渲染全部读这一处，
         // 避免搜索态与普通态的折叠状态互相污染。
-        function _collapseState() { return _searchQuery ? _searchCollapsedSet : _collapsedSet; }
+        function _collapseState() { return (_searchQuery || _missingOnly) ? _searchCollapsedSet : _collapsedSet; }
         function _isCollapsed(path) { return !!_collapseState()[path]; }
 
         function _toggleFolder(path, recursive) {
@@ -841,6 +1081,7 @@
             head.style.paddingLeft = '2px';
             head.setAttribute('data-folder', f.path || '');
             head.setAttribute('data-is-folder', '1');
+            _indexRow(_folderKey(f.path), head, _selectedFolderSet[f.path]);
             head.setAttribute('draggable', 'true');
             var isCollapsed = _isCollapsed(f.path);
             var childCount = _countFolderChildren(f);
@@ -853,11 +1094,12 @@
             // icon
             var iconEl = document.createElement('span');
             iconEl.className = 'tree-row-icon';
-            iconEl.textContent = '📁';
+            iconEl.innerHTML = assetIcon('folder', 14);
             head.appendChild(iconEl);
             // label
             var labelEl = document.createElement('span');
             labelEl.className = 'tree-row-label';
+            labelEl.title = f.name;
             labelEl.textContent = f.name;  // no _esc needed — textContent is safe
             head.appendChild(labelEl);
             // meta count — 推到最右
@@ -877,9 +1119,10 @@
                 var isShift = e.shiftKey;
                 _selectKey(_folderKey(f.path), 'folder', isCtrl, isShift);
                 _selectedId = null;
+                if (!Object.keys(_selectedFolderSet).length) _syncPrimarySelection();
                 _refreshSelection();
-                _renderDetail();
-                _handlers.onSelect(null);
+                _renderDetail(false);
+                _handlers.onSelect(_selectedId);
             });
             arrow.addEventListener('click', function (e) {
                 e.stopPropagation();
@@ -928,7 +1171,15 @@
                 _handlers.onDrop(null, f.path, e);
             });
             if (_handlers.onContextmenu) head.addEventListener('contextmenu', function (e) {
+                if (_editingId || _inlineNew) return;
                 e.preventDefault(); e.stopPropagation();
+                if (!_selectedFolderSet[f.path]) {
+                    _selectKey(_folderKey(f.path), 'folder', false, false);
+                    _selectedId = null;
+                    _refreshSelection();
+                    _renderDetail(false);
+                    _handlers.onSelect(null);
+                }
                 _handlers.onContextmenu(null, true, f.path, e.clientX, e.clientY);
             });
             return head;
@@ -951,6 +1202,7 @@
         // 缓存键 = 条目数组引用 + 额外文件夹内容签名 + 搜索词；数据入口（render/renderList）
         // 显式清缓存，折叠/展开路径（_toggleFolder → _renderLeftOnly）因此必然命中。
         var _treeCache = null;
+        var _fullTreeCache = null;
 
         function _extraFoldersSig(extra) {
             if (!extra || !extra.length) return '0';
@@ -958,15 +1210,18 @@
             return extra.length + '|' + extra.join('\u0001');
         }
 
-        function _invalidateTreeCache() { _treeCache = null; }
+        function _invalidateTreeCache() { _treeCache = null; _fullTreeCache = null; }
 
         function _getTree(items, extra) {
             var sig = _extraFoldersSig(extra);
-            var q = _searchQuery || '';
+            var full = items.length === _items.length;
+            if (full && _fullTreeCache && _fullTreeCache.extraSig === sig) return _fullTreeCache.tree;
+            var q = (_missingOnly ? 'M|' : '') + (_searchQuery || '');
             var c = _treeCache;
             if (c && c.items === items && c.extraSig === sig && c.query === q) return c.tree;
             var tree = buildFolderTree(items, extra);
             _treeCache = { items: items, extraSig: sig, query: q, tree: tree };
+            if (full) _fullTreeCache = _treeCache;
             return tree;
         }
 
@@ -982,6 +1237,139 @@
         // 不用 cell.parentNode 判定：格子的父节点是分组内的 .assets-grid，重建后它仍指向
         // 那个游离容器（parentNode 不为空），判据在真机同样失效。
         var _renderSeq = 0;
+        var _windowPlan = null;
+        var _windows = [];
+        var _sizeObserver = null;
+
+        // 连续素材段保留目录结构和滚动高度，只挂载视口附近的行。
+        function _prepareWindows(plan) {
+            if (plan.length <= 3 * _CHUNK || !global.ResizeObserver || !global.getComputedStyle) return false;
+            var fixed = 0;
+            for (var i = 0; i < plan.length;) {
+                var start = i, e = plan[i++];
+                if (e.type === 'item') {
+                    while (i < plan.length && plan[i].type === 'item' && plan[i].depth === e.depth) i++;
+                    if (i - start >= 32) { e.end = i; continue; }
+                }
+                fixed += i - start;
+                if (fixed > _CHUNK) return false;
+            }
+            _windowPlan = plan;
+            _runPlanChunk(plan, 0, plan.length);
+            _planStack = null;
+            _plan = null;
+            _sizeWindows();
+            if (!_sizeObserver) _sizeObserver = new global.ResizeObserver(function () {
+                if (!_windowPlan) return;
+                var anchor = _viewMode === 'grid' && _viewAnchor();
+                if (_sizeWindows()) _restoreAnchor(anchor);
+            });
+            _sizeObserver.observe(_treeContent);
+            return true;
+        }
+
+        function _addWindow(box, start, end) {
+            box.style.overflowAnchor = 'none';
+            box.style.position = 'relative';
+            _windows.push({ box: box, start: start, end: end, mounted: new Map() });
+        }
+
+        function _sizeWindows() {
+            var grid = _viewMode === 'grid';
+            var changed = false;
+            // 网格高度与缩略图、单行名称和两档网格内边距一致。
+            var small = _gridCellSize < 96;
+            var height = grid ? Math.max(small ? 73 : 84, Math.ceil(_gridCellSize * 0.5625 + (small ? 28 : 31))) : 28;
+            _windows.forEach(function (w) {
+                var css = grid && global.getComputedStyle(w.box);
+                var cols = grid ? css.gridTemplateColumns.split(' ').length : 1;
+                if (cols !== w.cols) changed = true;
+                w.cols = cols;
+                w.gap = grid ? parseFloat(css.rowGap) || 0 : 0;
+                w.pitch = height + w.gap;
+            });
+            _windows.forEach(function (w) {
+                w.box.style.height = (Math.ceil((w.end - w.start) / w.cols) * w.pitch - w.gap) + 'px';
+                if (grid) w.box.style.gridAutoRows = height + 'px';
+            });
+            _syncWindows();
+            return changed;
+        }
+
+        function _releaseRow(row, key) {
+            if (_thumbIO) {
+                _thumbIO.unobserve(row);
+                var img = row.querySelector('.assets-grid-thumb');
+                if (img) _thumbIO.unobserve(img);
+            }
+            var video = row.querySelector('video');
+            if (video) video.pause();
+            row.remove();
+            _highlighted.delete(key);
+            _rowsByKey.delete(key);
+        }
+
+        function _syncWindows() {
+            var top = _treeContent.getBoundingClientRect().top;
+            var height = _treeContent.clientHeight;
+            _windows.forEach(function (w) { w.y = w.box.getBoundingClientRect().top - top; });
+            _windows.forEach(function (w) {
+                var first = Math.max(0, Math.floor((-w.y - 400) / w.pitch)) * w.cols + w.start;
+                var end = Math.min(w.end, Math.ceil((height - w.y + 400) / w.pitch) * w.cols + w.start);
+                if (first === w.first && end === w.last) return;
+                w.first = first;
+                w.last = end;
+                var before = null;
+                w.mounted.forEach(function (row, i) {
+                    if (i >= first && i < end) return;
+                    var id = _windowPlan[i].item.id;
+                    if (_editingId === String(id)) {
+                        row.style.position = 'absolute';
+                        row.style.top = Math.floor((i - w.start) / w.cols) * w.pitch + 'px';
+                        if (i >= end) before = row;
+                        return;
+                    }
+                    _releaseRow(row, _itemKey(id));
+                    w.mounted.delete(i);
+                });
+                w.box.style.paddingTop = first < end ? ((first - w.start) / w.cols * w.pitch) + 'px' : '0';
+                for (var i = end - 1; i >= first; i--) {
+                    var row = w.mounted.get(i);
+                    if (!row) {
+                        var e = _windowPlan[i];
+                        row = _viewMode === 'grid' ? _renderCell(e.item, e.depth) : _renderRow(e.item, e.depth);
+                        w.box.insertBefore(row, before);
+                        w.mounted.set(i, row);
+                    } else if (row.style.position === 'absolute') {
+                        row.style.position = '';
+                        row.style.top = '';
+                    }
+                    before = row;
+                }
+            });
+        }
+
+        function _ensureRow(key) {
+            if (_windowPlan && !_rowsByKey.has(key)) {
+                var index = _windowPlan.findIndex(function (e) { return e.type === 'item' && _itemKey(e.item.id) === key; });
+                var w = _windows.find(function (group) { return index >= group.start && index < group.end; });
+                if (w) {
+                    _treeContent.scrollTop += w.box.getBoundingClientRect().top - _treeContent.getBoundingClientRect().top
+                        + Math.floor((index - w.start) / w.cols) * w.pitch;
+                    _syncWindows();
+                }
+            }
+            while (_plan && !_rowsByKey.has(key)) _renderNextChunk(false);
+            return _rowsByKey.get(key);
+        }
+
+        function _clearRows() {
+            if (_sizeObserver) _sizeObserver.disconnect();
+            _windowPlan = null;
+            _windows = [];
+            _rowsByKey.clear();
+            _highlighted.clear();
+        }
 
         function _planNode(node, depth, plan) {
             node.folders.forEach(function (f) {
@@ -1016,6 +1404,11 @@
                         parentBlock.appendChild(block);
                         stack.push({ depth: e.depth, block: block });
                     }
+                } else if (_windowPlan && e.end) {
+                    var range = document.createElement('div');
+                    parentBlock.appendChild(range);
+                    _addWindow(range, i, e.end);
+                    i = e.end - 1;
                 } else {
                     parentBlock.appendChild(_renderRow(e.item, e.depth));
                 }
@@ -1060,7 +1453,11 @@
                 var e = plan[i];
                 while (stack.length && stack[stack.length - 1].depth >= e.depth) stack.pop();
                 if (e.type === 'item') {
-                    _gridSlot(stack[stack.length - 1]).appendChild(_renderCell(e.item, e.depth));
+                    var grid = _gridSlot(stack[stack.length - 1]);
+                    if (_windowPlan && e.end) {
+                        _addWindow(grid, i, e.end);
+                        i = e.end - 1;
+                    } else grid.appendChild(_renderCell(e.item, e.depth));
                     continue;
                 }
                 var group = document.createElement('div');
@@ -1236,6 +1633,14 @@
         // 抽帧请求只在格子进视口时发起：ffmpeg 并发 2，整批格子无条件排队会让滚到的位置
         // 长时间停在图标态（见 _whenVisible 注释）。
         // 未提供通道（预设/工程素材库无视频）时整段不接线，格子保持原样。
+        function _retryCover(result, cell, gen, load) {
+            if (!result || !result.retryWhenIdle) return false;
+            result.retryWhenIdle.then(function () {
+                if (gen === _renderSeq && cell.isConnected !== false) _whenVisible(cell, load);
+            });
+            return true;
+        }
+
         function _attachGridCover(cell, it, thumb) {
             if (!_handlers.videoCover) return;
             var img = document.createElement('img');
@@ -1247,14 +1652,15 @@
             });
             cell.insertBefore(img, cell.firstChild);
             var gen = _renderSeq;
-            _whenVisible(cell, function () {
+            _whenVisible(cell, function loadVideoCover() {
                 if (gen !== _renderSeq) return;
                 var p;
-                try { p = _handlers.videoCover(it, thumb); } catch (_) { p = null; }
+                try { p = _handlers.videoCover(it, thumb, cell); } catch (_) { p = null; }
                 if (!p || typeof p.then !== 'function') return;
                 p.then(function (url) {
                     // 已重渲染/已销毁（代数变了）或没封面 → 保持图标态，不往旧节点挂图
-                    if (!url || gen !== _renderSeq) return;
+                    if (!url || gen !== _renderSeq || cell.isConnected === false) return;
+                    if (_retryCover(url, cell, gen, loadVideoCover)) return;
                     _lazyThumbSrc(img, url);
                     if (cell.classList) cell.classList.add('has-thumb');
                 }, function () {});
@@ -1287,12 +1693,13 @@
                     // 产出前保持图标态（不提前挂 has-thumb，避免空白格），成功后按视口懒加载
                     // 小图，失败回退原图。
                     var visGen = _renderSeq;
-                    _whenVisible(cell, function () {
+                    _whenVisible(cell, function loadImageCover() {
                         if (visGen !== _renderSeq) return;
                         var p;
-                        try { p = asyncThumb(); } catch (_) { p = null; }
+                        try { p = asyncThumb(cell); } catch (_) { p = null; }
                         var settle = function (u) {
-                            if (visGen !== _renderSeq) return;
+                            if (visGen !== _renderSeq || cell.isConnected === false) return;
+                            if (_retryCover(u, cell, visGen, loadImageCover)) return;
                             _lazyThumbSrc(img, u || thumb.url);
                             if (cell.classList) cell.classList.add('has-thumb');
                         };
@@ -1332,16 +1739,28 @@
             }
         }
 
-        function _refreshSelection() {
-            var rows = left.querySelectorAll('.tree-row[data-id], .tree-row[data-folder]');
-            for (var i = 0; i < rows.length; i++) {
-                var r = rows[i];
-                var selected;
-                if (r.getAttribute('data-folder') != null) selected = !!_selectedFolderSet[r.getAttribute('data-folder')];
-                else selected = !!_selectedSet[r.getAttribute('data-id')];
-                if (selected) r.classList.add('selected');
-                else r.classList.remove('selected');
+        function _indexRow(key, row, selected) {
+            _rowsByKey.set(key, row);
+            if (selected) {
+                row.classList.add('selected');
+                _highlighted.add(key);
             }
+        }
+
+        function _refreshSelection() {
+            var next = new Set();
+            function mark(key) {
+                var row = _rowsByKey.get(key);
+                if (!row) return;
+                next.add(key);
+                if (!_highlighted.has(key)) row.classList.add('selected');
+            }
+            _selectedOrder.forEach(function (id) { mark(_itemKey(id)); });
+            Object.keys(_selectedFolderSet).forEach(function (path) { mark(_folderKey(path)); });
+            _highlighted.forEach(function (key) {
+                if (!next.has(key)) _rowsByKey.get(key).classList.remove('selected');
+            });
+            _highlighted = next;
         }
 
         // 重建详情前停掉预览区里正在播放的媒体：video 从 DOM 移除不会自动暂停（详情自动播放后
@@ -1355,7 +1774,8 @@
             }
         }
 
-        function _renderDetail() {
+        // autoplay：仅用户点行选中等需要立即起播的入口传 true；搜索/备注保存/刷新等重建不自动起播
+        function _renderDetail(autoplay) {
             if (_handlers.isEditing && _handlers.isEditing()) return;
             _pauseRightMedia();
             var folderPaths = Object.keys(_selectedFolderSet);
@@ -1376,9 +1796,9 @@
                     '</div>';
                 return;
             }
-            var it = null;
-            for (var i = 0; i < _items.length; i++) { if (String(_items[i].id) === _selectedId) { it = _items[i]; break; } }
+            var it = _findItem(_selectedId);
             right.innerHTML = _handlers.renderDetail(it);
+            if (_handlers.afterRenderDetail) _handlers.afterRenderDetail(right, !!autoplay);
         }
 
         // 文件夹选中面板：单选显示名称，多选显示批量提示
@@ -1403,8 +1823,10 @@
 
         // ── 搜索过滤 ──
         function _filterItems() {
-            if (!_searchQuery) return _items;
+            if (!_searchQuery && !_missingOnly) return _items;
             return _items.filter(function (it) {
+                if (_missingOnly && !_handlers.isMissing(it)) return false;
+                if (!_searchQuery) return true;
                 if (_fuzzyMatch(_searchQuery, _handlers.itemLabel(it))) return true;
                 if (it.folder && _fuzzyMatch(_searchQuery, it.folder)) return true;
                 return false;
@@ -1417,45 +1839,84 @@
             _clearItemSelection();
             _selectedFolderSet = {};
             _lastClickKey = '';
-            _items = items || [];
+            _setItems(items);
             _editingId = null;
             _inlineNew = null;
-            _invalidateTreeCache();   // 数据入口：即便调用方复用同一数组引用也强制重建树
             _renderLeftAndDetail();
         }
         function renderList(items) {
-            _items = items || [];
-            _invalidateTreeCache();   // 数据入口：同上
-            // 收敛陈旧选中（素材级）：后台变更后条目可能已不在新列表（归档/清理等），
-            // _selectedSet/_selectedId 需保持 ⊆ 列表（与 _applySearch 的收敛口径一致），
-            // 否则编辑态保存会落到已消失的条目上报「条目不存在」。调用方传的是数据全量
-            // （store.list()），故按 id 存在性收敛是安全的；文件夹选中不在此收敛：用户
-            // 显式创建的空文件夹本就没有素材行，按素材列表收敛会误清（见 _applySearch 同款处理）。
-            var present = {};
-            for (var i = 0; i < _items.length; i++) present[String(_items[i].id)] = true;
-            var sids = Object.keys(_selectedSet);
-            for (var j = 0; j < sids.length; j++) {
-                if (!present[sids[j]]) _removeItemSelection(sids[j]);
-            }
-            if (_selectedId && !present[String(_selectedId)]) {
-                // 同步口径与行点击里 ctrl 取消选中一致（BUG 4b）：回落到选中集内最后选中项
-                _selectedId = _selectedOrder.length ? _selectedOrder[_selectedOrder.length - 1] : null;
-            }
-            _renderLeftOnly(true);   // 保持滚动位置：编辑期间后台异步刷新不应把长列表拉回顶部
-            _refreshSelection();
+            _setItems(items);
+            var visibleItems = _filterItems();
+            _pruneSelection(visibleItems);
+            _renderLeftOnly(true, visibleItems);
         }
-        function refreshDetail() {
+        function refreshDetail(autoplay) {
             if (_handlers.isEditing && _handlers.isEditing()) return;
             if (_editingId) return;  // 行内重命名中不重建详情
             if (_inlineNew) return;
-            _renderDetail();
+            _renderDetail(!!autoplay);
+        }
+
+        // 丢失筛选开关：clearSearch 同时清空搜索词（结果面板「查看丢失素材」用）
+        function setMissingOnly(on, opts) {
+            on = !!on;
+            opts = opts || {};
+            var changed = false;
+            if (opts.clearSearch && _searchQuery) {
+                _searchQuery = '';
+                if (_searchInput) _searchInput.value = '';
+                if (_searchClearBtn) _searchClearBtn.style.display = 'none';
+                changed = true;
+            }
+            if (_missingOnly !== on) { _missingOnly = on; changed = true; }
+            _syncMissingBtn();
+            if (changed) _applySearch();
+        }
+        function getMissingOnly() { return _missingOnly; }
+        function getMissingCount() { return _missingCount(); }
+
+        // 定位到指定条目：必要时清空搜索并打开丢失筛选，展开/补齐分块渲染后选中并滚到可见
+        function revealItem(id) {
+            var key = String(id);
+            var found = null;
+            for (var i = 0; i < _items.length; i++) {
+                if (String(_items[i].id) === key) { found = _items[i]; break; }
+            }
+            if (!found) return false;
+            var targetMissing = !!_handlers.isMissing(found);
+            if (_searchQuery) {
+                _searchQuery = '';
+                if (_searchInput) _searchInput.value = '';
+                if (_searchClearBtn) _searchClearBtn.style.display = 'none';
+            }
+            _missingOnly = targetMissing;
+            _syncMissingBtn();
+            // 定位目标必须可见：清空搜索/丢失筛选态的折叠记忆，并展开目标在普通视图中的祖先文件夹
+            if (!targetMissing) {
+                var segs = String(found.folder || '').replace(/^\/+|\/+$/g, '').split('/').filter(function (s) { return !!s; });
+                var ancestor = '';
+                for (var si = 0; si < segs.length; si++) {
+                    ancestor += '/' + segs[si];
+                    delete _collapsedSet[ancestor];
+                }
+            }
+            _searchCollapsedSet = {};
+            _searchCollapsedQuery = (_missingOnly ? '1|' : '0|') + _searchQuery;
+            _applySearch();
+            var row = _ensureRow(_itemKey(key));
+            if (!row) return false;
+            select(key);
+            if (row && typeof row.scrollIntoView === 'function') {
+                try { row.scrollIntoView({ block: 'center' }); } catch (_) { try { row.scrollIntoView(); } catch (__) {} }
+            }
+            return true;
         }
 
         function _renderLeftAndDetail() {
             _renderLeftOnly();
-            _renderDetail();
+            _renderDetail(false);
         }
-        function _renderLeftOnly(keepScroll) {
+        function _renderLeftOnly(keepScroll, visibleItems) {
             // 只重建树内容区，不动搜索栏和 footer
             if (!_treeContent.parentNode) {
                 // 首次插入：找到 footer 之前的位置
@@ -1466,6 +1927,7 @@
             // 重建前保存滚动位置（renderList 路径传入 keepScroll），重建后补渲染覆盖并恢复
             var prevScrollTop = keepScroll ? _treeContent.scrollTop : 0;
             _treeContent.innerHTML = '';
+            _clearRows();
             // 旧格子已从 DOM 移除：断开缩略图观察（观察器复用，新格子渲染时重新 observe）；
             // 滚动中记账待重试的旧元素同样作废
             if (_thumbIO && _thumbIO !== false) _thumbIO.disconnect();
@@ -1481,8 +1943,9 @@
             // （网格模式的格子容器由 _planStack 持有，同样随 plan 一起丢——留着旧引用会把
             // 下一批格子追加进 innerHTML='' 摘掉的游离节点，条目凭空消失）
             _plan = null; _planStack = null; _renderedCount = 0; _renderSeq++;
-            var filtered = _filterItems();
+            var filtered = visibleItems || _filterItems();
             var extra = (_handlers.extraFolders && typeof _handlers.extraFolders === 'function') ? _handlers.extraFolders() : null;
+            if (extra && _missingOnly) extra = null;
             if (extra && _searchQuery) {
                 extra = extra.filter(function (fp) { return _fuzzyMatch(_searchQuery, fp); });
             }
@@ -1491,8 +1954,24 @@
                 var empty = document.createElement('div');
                 empty.className = 'assets-empty-state';
                 empty.innerHTML = '<div class="assets-empty-state-icon">📂</div>' +
-                    AEI18n.html('<div class="assets-empty-state-text">暂无素材</div>') +
-                    AEI18n.html('<div class="assets-empty-state-hint">点击上方按钮或拖入文件</div>');
+                    (_missingOnly
+                        ? AEI18n.html('<div class="assets-empty-state-text">没有丢失的素材</div>')
+                        : AEI18n.html('<div class="assets-empty-state-text">暂无素材</div>')) +
+                    (_missingOnly
+                        ? AEI18n.html('<div class="assets-empty-state-hint">丢失的素材会列在这里</div>')
+                        : AEI18n.html('<div class="assets-empty-state-hint">点击上方按钮或拖入文件</div>'));
+                if (_searchQuery) {
+                    empty.innerHTML = AEI18n.html('<div class="assets-empty-state-text">无匹配结果</div>');
+                    var clearSearch = document.createElement('button');
+                    clearSearch.type = 'button';
+                    clearSearch.className = 'btn secondary';
+                    clearSearch.textContent = AEI18n.t('清除搜索');
+                    clearSearch.addEventListener('click', function (e) {
+                        e.stopPropagation();
+                        _searchClearBtn.click();
+                    });
+                    empty.appendChild(clearSearch);
+                }
                 _treeContent.appendChild(empty);
                 // 右面板覆写需过 isEditing 守卫（与 _renderDetail 对齐）：
                 // 三个 view 编辑期间经 renderList 异步刷新时，正在编辑的右面板表单不能被空态覆写
@@ -1510,7 +1989,7 @@
                 _planNode(tree, 0, _plan);
                 // 首批不自动续批：需覆盖滚动位置时由下面的恢复循环负责补渲染；
                 // scrollTop 为 0（首次渲染/搜索）时 400 行足够填满视口，与既有行为一致。
-                _renderNextChunk(false);
+                if (!_prepareWindows(_plan)) _renderNextChunk(false);
             }
             // 恢复滚动位置：原位置超出首批渲染高度时继续补渲染直至覆盖，再恢复 scrollTop
             // （clamp 到新内容范围，数据变短不越界）。首次渲染/列表短于视口时
@@ -1529,6 +2008,7 @@
                 if (_restored) _refreshSelection();
                 var maxScroll = Math.max(0, _treeContent.scrollHeight - _treeContent.clientHeight);
                 _treeContent.scrollTop = Math.min(prevScrollTop, maxScroll);
+                if (_windowPlan) _syncWindows();
             }
         }
 
@@ -1542,7 +2022,7 @@
             _selectedFolderSet = {};
             _lastClickKey = _itemKey(sid);
             _refreshSelection();
-            _renderDetail();
+            _renderDetail(false);
         }
 
         function getSelected() { return _selectedId; }
@@ -1565,10 +2045,7 @@
             var label = row.querySelector('.tree-row-label');
             if (!label) { _editingId = null; return; }
             // 取编辑名称
-            var raw = null;
-            for (var i = 0; i < _items.length; i++) {
-                if (String(_items[i].id) === String(id)) { raw = _items[i]; break; }
-            }
+            var raw = _findItem(id);
             var curName = '';
             if (raw && _handlers.nameForEdit) {
                 curName = _handlers.nameForEdit(raw);
@@ -1793,6 +2270,7 @@
         // treeView 只提供基础类，具体逻辑在 folderViewMixin 和各 view 中
 
         function destroy() {
+            if (_paneObserver) _paneObserver.disconnect();
             _selectedId = null; _clearItemSelection(); _selectedFolderSet = {}; _lastClickKey = '';
             if (_onLeftClick) left.removeEventListener('click', _onLeftClick);
             if (_onLeftContextmenu) left.removeEventListener('contextmenu', _onLeftContextmenu);
@@ -1813,6 +2291,7 @@
             _pendingVisible = [];
             _scrolling = false;
             container.innerHTML = ''; _items = []; _editingId = null; _inlineNew = null;
+            _itemsById.clear(); _clearRows();
             _plan = null; _planStack = null; _renderedCount = 0; _renderSeq++;
             _invalidateTreeCache();
         }
@@ -1858,7 +2337,7 @@
                 _selectedFolderSet = {};
                 _lastClickKey = '';
                 _refreshSelection();
-                _renderDetail();
+                _renderDetail(false);
                 // 通知 view 取消选中，使 _selectGen 等异步守卫失效
                 _handlers.onSelect(null);
             }
@@ -1926,7 +2405,7 @@
                     _selectedId = lastKey.type === 'folder' ? null : lastKey.key.slice(3);
                     _lastClickKey = lastKey.key;
                     _refreshSelection();
-                    _renderDetail();
+                    _renderDetail(false);
                     if (hitKeys.length === 1) _handlers.onSelect(_selectedId);
                 }
             };
@@ -1946,6 +2425,8 @@
             getSelectedIds: _getSelectedIds, getSelectedCount: _countSelected,
             getSelectedFolders: getSelectedFolders, getSelectedFoldersCount: getSelectedFoldersCount,
             refreshDetail: refreshDetail, destroy: destroy,
+            setMissingOnly: setMissingOnly, getMissingOnly: getMissingOnly,
+            getMissingCount: getMissingCount, revealItem: revealItem,
             beginRename: _beginRename,
             beginRenameFolder: _beginRenameFolder,
             beginNewItem: _beginNewItem,
@@ -1988,8 +2469,8 @@
             /^COM[1-9]$/.test(upper) || /^LPT[1-9]$/.test(upper)) return AEI18n.t('名称不能是 DOS 设备名');
         if (folderOnly) {
             var AR = (global.AEAssetsShared && global.AEAssetsShared.ARCHIVE_DIR_NAME) || '___archive__';
-            if (s === AR) return AEI18n.t('名称不能使用系统保留目录「{name}」（归档区由归档/恢复管理）', { name: AR });
-            if (s.indexOf('___trash__') === 0) return AEI18n.t('名称不能使用系统保留目录「___trash__」（垃圾区）');
+            if (s.toLowerCase() === AR) return AEI18n.t('名称不能使用系统保留目录「{name}」（归档区由归档/恢复管理）', { name: AR });
+            if (s.toLowerCase().indexOf('___trash__') === 0) return AEI18n.t('名称不能使用系统保留目录「___trash__」（垃圾区）');
         }
         return null;
     }
@@ -2113,5 +2594,77 @@
         var close = function (e) { if (!menu.contains(e.target)) { menu.remove(); document.removeEventListener('click', close); } };
         setTimeout(function () { document.addEventListener('click', close); }, 0);
     }
+    function assetToolButton(text, type, icon, hint) {
+        var button = document.createElement('button');
+        var main = icon === 'plus' || icon === 'save';
+        var label = icon === 'refresh' ? AEI18n.t('刷新') : text;
+        button.type = 'button';
+        button.className = 'btn btn-slice ' + (type || 'secondary') + (main ? ' assets-tool-main' : ' assets-tool-icon');
+        button.title = hint && hint.indexOf(label) !== 0 ? label + '\n' + hint : (hint || label);
+        button.setAttribute('aria-label', label);
+        button.innerHTML = assetIcon(icon, main ? 14 : 15) + '<span class="assets-tool-label">' + _esc(label) + '</span>';
+        return button;
+    }
+
+    function setAssetArchiveCount(button, count) {
+        var label = AEI18n.t('归档区') + (count > 0 ? ' (' + count + ')' : '');
+        button.title = label + '\n' + AEI18n.t('查看归档区（7 天后自动清理，可恢复/立即清理）');
+        button.setAttribute('aria-label', label);
+        var badge = button.querySelector('.assets-tool-count');
+        if (count > 0) {
+            if (!badge) {
+                badge = document.createElement('span');
+                badge.className = 'assets-tool-count';
+                badge.setAttribute('aria-hidden', 'true');
+                button.appendChild(badge);
+            }
+            badge.textContent = count > 99 ? '99+' : String(count);
+        } else if (badge) button.removeChild(badge);
+    }
+
+    function assetDateRow(label, value, shortLabel) {
+        var full = String(value || '-');
+        var date = /^(\d{4}-\d{2}-\d{2})(?:[ T]|$)/.exec(full);
+        var key = _esc(label);
+        if (shortLabel && AEI18n.getLocale() === 'zh-CN') {
+            key = '<span class="assets-time-long">' + key + '</span><span class="assets-time-short">' + _esc(shortLabel) + '</span>';
+        }
+        return '<div class="assets-detail-row assets-detail-time"><span class="k" title="' + _esc(label) + '">' + key
+            + '</span><span class="v" title="' + _esc(full) + '">' + _esc(date ? date[1] : full) + '</span></div>';
+    }
+
+    function assetPathValue(path, directoryOnly) {
+        var full = String(path || '');
+        var sep = Math.max(full.lastIndexOf('/'), full.lastIndexOf('\\'));
+        var display = full;
+        var button = '';
+        if (full && global.AEAssetsShared.copyAssetText) {
+            if (sep >= 0) display = directoryOnly ? full.slice(0, sep + 1) : (full.slice(sep + 1) || full);
+            var label = _esc(AEI18n.t('复制路径'));
+            button = '<button type="button" class="assets-path-copy" data-act="copySourcePath" title="' + label
+                + '" aria-label="' + label + '">' + assetIcon('copy', 13) + '</button>';
+        }
+        var text = _esc(display || '-');
+        if (button) text = '<span class="assets-path-text">' + text + '</span>';
+        return '<span class="v assets-detail-path" title="' + _esc(full) + '">' + text + button + '</span>';
+    }
+
+    function copyAssetPath(button) {
+        var path = button && button.parentNode && button.parentNode.getAttribute('title');
+        if (!path || !global.AEAssetsShared.copyAssetText) return;
+        var ok = global.AEAssetsShared.copyAssetText(path);
+        if (!ok) button.parentNode.textContent = path;
+        if (!global.AEToast) return;
+        if (ok) AEToast.info(AEI18n.t('已复制'));
+        else AEToast.warn(AEI18n.t('复制失败，请手动选择路径'));
+    }
+
+    global.AEAssetsShared.assetTools = {
+        button: assetToolButton,
+        archive: setAssetArchiveCount,
+        dateRow: assetDateRow,
+        pathValue: assetPathValue,
+        copyPath: copyAssetPath
+    };
     global.AEAssetsShared.showAssetsMenu = showAssetsMenu;
 })(window);

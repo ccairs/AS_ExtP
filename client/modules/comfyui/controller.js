@@ -65,22 +65,12 @@
             .finally(function () { clearTimeout(t); });
     }
 
-    // 校验用户设置的 outputSubfolder，与 AEFS _checkPath 字符集对齐。
-    // 拒 %/控制字符/引号/路径分隔符/.. /.段/DOS 设备名，非法时回退默认值。
-    // subfolder 会拼进 outputDir = dir + '\\' + subfolder，若含非法字符 _checkPath 拒绝导致 mkdir 失败。
     function _sanitizeSubfolder(s) {
-        var s = String(s || '');
-        if (!s) return '_comfyui_output';
-        if (s.indexOf('%') !== -1) return '_comfyui_output';
-        for (var i = 0; i < s.length; i++) {
-            var c = s.charCodeAt(i);
-            if (c <= 0x1F || c === 0x7F || c === 0x22 || c === 0x27) return '_comfyui_output';
+        if (s == null || s === '') return COMFYUI_DEFAULTS.outputSubfolder;
+        if (typeof s !== 'string' || /[\/\\$%:"'*?<>|\u0000-\u001f\u007f\u2028\u2029]/.test(s) ||
+            !s.trim() || /[. ]$/.test(s) || /^(?:NUL|CON|PRN|AUX|COM[1-9]|LPT[1-9]) *(?:\.|$)/i.test(s)) {
+            throw new Error(AEI18n.t('请填写工程目录下的单个有效文件夹名，例如 Generated，留空使用默认目录'));
         }
-        if (/[\/\\:$*?<>|]/.test(s)) return '_comfyui_output';
-        if (s === '.' || s === '..') return '_comfyui_output';
-        var upper = s.replace(/\..*$/, '').toUpperCase();
-        if (upper === 'NUL' || upper === 'CON' || upper === 'PRN' || upper === 'AUX' ||
-            /^COM[1-9]$/.test(upper) || /^LPT[1-9]$/.test(upper)) return '_comfyui_output';
         return s;
     }
 
@@ -209,7 +199,10 @@
         var currentTemplate = null;
         var currentResults = [];
         var _isGenerating = false;
+        var _pendingDataWrites = 0;
+        var _dataWriteRevision = 0;
         var _pendingBatchCount = 0;  // 批量生成剩余任务数（>1 时 onComplete 按 count 计数）
+        var _outputsRemaining = 0;   // WS 结束与下载完成可能乱序，整批产物就绪时才发出完成提示。
         var _ready = false;
         var _promptSources = {};  // { promptId: 'form'|'form-stale'|'canvas'|'llm' }（form-stale 见 _markFormSourcesStale）
         var _canvasProgressCb = null;  // 画布生成节点进度回调 { onProgress(pctStr), onExecuting(nodeName) }
@@ -256,7 +249,7 @@
                 if (Date.now() - startedAt > maxAge) { _stopHistoryGuard(promptId); return; }
                 service.getHistory(promptId).then(function (history) {
                     if (!history || !history.status) return;  // 还在队列/执行中（history 未写入）
-                    if (history.status.status_str === 'error' || history.status.completed === false) {
+                    if (historyFailed(history)) {
                         _stopHistoryGuard(promptId);
                         var data = { prompt_id: promptId, message: AEI18n.t('ComfyUI 执行失败') };
                         var msgs = history.status.messages || [];
@@ -368,11 +361,13 @@
         // 不递增 _formGenEpoch：在途提交循环凭 `!_isGenerating` 即停止提交，收尾把其
         // 已登记的 'form' 键转 stale 保留（递增 epoch 会被判为「被新批次取代」而 delete，
         // 同批迟到产物将静默丢弃，违背 form-stale 语义）。
-        function settleFormBatchCancel() {
+        function settleFormBatchCancel(epoch) {
+            if (epoch !== undefined && epoch !== _formGenEpoch) return false;
             _pendingBatchCount = 0;
             _isGenerating = false;
             _clearFormGenTimeout();
             _markFormSourcesStale();
+            return true;
         }
 
         // 取消点击处的同步本地收口（view.cancelFormBatch 在发取消请求之前调用）。
@@ -394,6 +389,7 @@
         function requestFormBatchCancel() {
             _formCancelRequested = true;
             settleFormBatchCancel();
+            return _formGenEpoch;
         }
 
         function getSettings() {
@@ -704,7 +700,7 @@
             // 'form-stale'（错误终态后仍在途的同批任务）同走此分支——不递减
             // 计数、不触碰锁/超时器，仅由 handleGenerationComplete 下载并展示产物
             if (_src !== 'form') {
-                handleGenerationComplete(data);
+                _receiveOutput(data);
                 return;
             }
             // 批量任务计数：>1 时递减，到 0 才解除 _isGenerating
@@ -715,7 +711,7 @@
                 _isGenerating = false;
                 _clearFormGenTimeout();
             }
-            handleGenerationComplete(data);
+            _receiveOutput(data);
         }
 
         // WS execution_error 事件与 /history 轮询兜底的统一入口。
@@ -995,6 +991,9 @@
             // _isGenerating）后用户重入会开启新批次；旧提交循环仅凭 _isGenerating 重检
             // 会被新批次的 true 蒙混，凭 epoch 识别自己已被取代
             var myEpoch = ++_formGenEpoch;
+            function submissionSource() {
+                return myEpoch === _formGenEpoch && !_formCancelRequested ? 'form' : 'form-stale';
+            }
             _isGenerating = true;
             // 新批次开批复位取消意图（上一批取消残留不得使当前批次一提交即停）
             _formCancelRequested = false;
@@ -1053,7 +1052,9 @@
                 var _origSeed = values.seed;
                 var _wfOpts = _isNonPipeline ? {} : { useTemplateWorkflow: true };
                 var settings = await getSettings();
+                if (myEpoch !== _formGenEpoch) return;
                 _pendingBatchCount = _batchN;
+                _outputsRemaining = _batchN;
                 var _lastResult = null;
                 var _myPromptIds = [];  // 当前批次登记的 promptId（提交循环收尾延迟清理用）
                 // 表单生成超时解锁——完成事件（WS 与轮询兜底均）丢失时不永久锁死，
@@ -1144,9 +1145,7 @@
                             // 进入结果区，计数/锁/超时器仍在本分支一次性收尾
                             _markFormSourcesStale();
                         }
-                        // 来源随错误下传（form）——view.showNodeErrors 按 source 决定
-                        // 是否移除表单进度卡，表单自身提交失败保持移除的原语义
-                        if (global.AEComfyUI._view) global.AEComfyUI._view.showNodeErrors(result.error, 'form');
+                        if (global.AEComfyUI._view) global.AEComfyUI._view.showNodeErrors(result.error, submissionSource());
                         return _lastResult;
                     }
                     var promptId = typeof result === 'string' ? result : (result && result.prompt_id);
@@ -1158,7 +1157,9 @@
                         // (600s×N+60s) 联动 + 60s 余量——固定 660s 会在第 2~N 张完成前自停
                         _startHistoryGuard(promptId, 600000 * _batchN + 120000);
                     }
-                    if (global.AEComfyUI._view) global.AEComfyUI._view.showGenerating(result);
+                    if (_isGenerating && submissionSource() === 'form' && global.AEComfyUI._view) {
+                        global.AEComfyUI._view.showGenerating(result);
+                    }
                     _lastResult = result;
                 }
                 // error 清理延迟到提交循环结束——批量中单张失败（handleWsError
@@ -1208,7 +1209,7 @@
                     _markFormSourcesStale();
                 }
                 console.error('[ComfyUI] 生成异常:', e);
-                if (global.AEComfyUI._view) global.AEComfyUI._view.showError(AEI18n.t('生成请求失败: ') + (e.message || String(e)), 'form');  // 表单失败终态
+                if (global.AEComfyUI._view) global.AEComfyUI._view.showError(AEI18n.t('生成请求失败: ') + (e.message || String(e)), submissionSource());
             }
         }
 
@@ -1288,14 +1289,18 @@
             return t;
         }
 
+        function historyFailed(history) {
+            return history.status && (history.status.status_str === 'error' || history.status.completed === false);
+        }
+
         async function handleGenerationComplete(data) {
-            // 来源快照——必须在任何 await 之前读取。放到 getHistory/
-            // downloadOutput 之后才查 _promptSources：下载在途期间新批次开批
-            // （_clearStaleFormSources 清理 'form-stale' 键）会让判定读不到键而回落
-            // 'form'，取消批迟到产物随即按新批次 form 路由进入结果区（showResults 还
-            // 带着新批次的 _pendingBatchCount 剩余数）。快照固定「事件到达时的归属」，
-            // 后续所有 await 后的判定一律用快照，不再重读映射。
+            // 下载按事件到达时的来源分发。表单提示还需校验批次和任务状态，
+            // 同一批中已取消的任务可以保留产物，但不参与完成计数。
             var source = _promptSources[data.prompt_id] || 'form';
+            var epoch = _formGenEpoch;
+            function isCurrentForm() {
+                return source === 'form' && epoch === _formGenEpoch && _promptSources[data.prompt_id] === 'form';
+            }
             try {
                 var history = await service.getHistory(data.prompt_id);
                 var outputs = history.outputs || {};
@@ -1364,6 +1369,14 @@
                     currentResults = currentResults.concat(results);
                     // 批量剩余数传给视图——>0 时进度卡保留，最后一张才收尾移除
                     if (global.AEComfyUI._view) global.AEComfyUI._view.showResults(results, _pendingBatchCount);
+                    if (isCurrentForm() && _outputsRemaining > 0) {
+                        if (historyFailed(history)) {
+                            if (typeof global.aeBeep === 'function') global.aeBeep('error');
+                        } else if (results.length) {
+                            _outputsRemaining--;
+                            if (!_outputsRemaining && typeof global.aeBeep === 'function') global.aeBeep('done');
+                        }
+                    }
                 }
 
                 // 清理映射
@@ -1375,7 +1388,7 @@
                 // 表单锁已在 handleWsComplete 解除，此处无需再动。
                 // 来源同样用入口快照；映射在下载期间被新批次清理的旧批
                 // form/form-stale 产物失败也不再打扰新批次（与上方成功路径收口同口径）。
-                var _c8src = source;
+                var _c8src = source === 'form' && !isCurrentForm() ? 'form-stale' : source;
                 var _c8cleared = (_c8src === 'form' || _c8src === 'form-stale') && _promptSources[data.prompt_id] === undefined;
                 delete _promptSources[data.prompt_id];
                 if (_c8cleared) return;
@@ -1397,6 +1410,27 @@
                 throw new Error(errMsg + ': ' + resp.result);
             }
             return resp;
+        }
+
+        // 生成锁在读取历史和下载结果前释放。迁移需覆盖整个处理期，也要检测复制期间已结束的操作。
+        var _receiveOutput = _trackDataWrite(handleGenerationComplete);
+
+        function _trackDataWrite(write) {
+            return async function () {
+                _pendingDataWrites++;
+                _dataWriteRevision++;
+                try { return await write.apply(this, arguments); }
+                finally { _pendingDataWrites--; }
+            };
+        }
+
+        function getMigrationGuard() {
+            var revision = _dataWriteRevision;
+            var epoch = _formGenEpoch;
+            function unchanged() {
+                return !_isGenerating && !_pendingDataWrites && epoch === _formGenEpoch && revision === _dataWriteRevision;
+            }
+            return unchanged() && unchanged;
         }
 
         async function writeBlobToFile(blob, filePath) {
@@ -1441,58 +1475,61 @@
                 .replace(/\u2029/g, '\\u2029');
         }
 
-        async function importToAE(resultItem) {
-            if (!hostApi) throw new Error(AEI18n.t('hostApi 不可用'));
+        function _checkOutputProject(projectPath) {
+            return 'var p=app.project;if(!p||!p.file||p.file.fsName!=="' + _escPath(projectPath) +
+                '")return "ERROR: AE 工程已切换";';
+        }
 
-            // 获取项目路径
-            var resp = checkHostResp(
-                await hostApi.call('app.project.file ? app.project.file.fsName : ""'),
-                AEI18n.t('获取项目路径失败')
-            );
-            var projectPath = typeof resp.result === 'string' ? resp.result : '';
-            if (!projectPath) throw new Error(AEI18n.t('请先保存 AE 项目'));
-
-            // 规范化路径：统一使用单反斜杠，后续在需要时转义
-            var dir = projectPath.replace(/[\\\/][^\\\/]+$/, '');
-            var subfolder = ctx.settingsStore ?
-                _sanitizeSubfolder((await getSettings()).outputSubfolder) : '_comfyui_output';
+        async function _saveProjectOutput(resultItem) {
+            var projectPath = await _projectFilePath();
+            var dir = _projectDirOf(projectPath);
+            if (!dir) throw new Error(AEI18n.t('请先保存 AE 项目'));
+            var subfolder = _sanitizeSubfolder((await getSettings()).outputSubfolder);
             var outputDir = dir + '\\' + subfolder;
-
-            // 创建输出目录（走 AEFS.mkdir，过 _checkPath 校验防路径穿越/注入）
-            var _dirOk = (typeof AEFS !== 'undefined' && AEFS.mkdir) ? await AEFS.mkdir(outputDir) : false;
-            if (!_dirOk && !(typeof AEFS !== 'undefined' && AEFS.existsSync && AEFS.existsSync(outputDir))) {
-                throw new Error(AEI18n.t('创建输出目录失败: ') + outputDir);
-            }
-
+            var tempDir = _tempOutputDirPath();
+            if (!tempDir) throw new Error(AEI18n.t('数据目录不可用，无法定位生成产物'));
+            var blob = resultItem.blob;
+            if (!blob || !Number.isSafeInteger(blob.size) || blob.size < 1) throw new Error(AEI18n.t('文件写入后验证失败'));
             var ext = _safeExt(resultItem.filename);
-            var shortId = resultItem.promptId.replace(/-/g, '').substring(0, 8);
-            var fileName = 'ComfyUI_' + shortId + '_' + String(resultItem.index + 1).padStart(3, '0') + '.' + ext;
-            fileName = _dedupeFileName(outputDir, fileName);
-            var filePath = outputDir + '\\' + fileName;
+            var shortId = String(resultItem.promptId || '').replace(/[^\w]/g, '').slice(0, 8);
+            var index = Number.isSafeInteger(resultItem.index) && resultItem.index >= 0 ? resultItem.index : 0;
+            var fileName = 'ComfyUI_' + shortId + '_' + String(index + 1).padStart(3, '0') + '.' + ext;
+            var io = global.AEFS;
+            for (var folder of [outputDir, _dataDirPath() + '\\temp', tempDir]) {
+                if (!io || (!await io.mkdir(folder) && !(io.existsSync && io.existsSync(folder)))) {
+                    throw new Error(AEI18n.t('创建输出目录失败: ') + folder);
+                }
+            }
+            var filePath = outputDir + '\\' + _dedupeFileName(outputDir, fileName);
+            if (!_withinDir(outputDir, dir) || !_withinDir(filePath, outputDir)) {
+                throw new Error(AEI18n.t('无法解析路径（数据目录不可用或路径不合法）: ') + filePath);
+            }
+            // 生成产物在数据目录暂存。工程目录只接受宿主核对工程与目标后执行的复制。
+            var tempName = 'ComfyUI_' + String(Date.now()).slice(-8) + '_' +
+                String(Math.floor(Math.random() * 1e9)).padStart(9, '0') + '.' + ext;
+            var staging = tempDir + '\\' + _dedupeFileName(tempDir, tempName);
+            await writeBlobToFile(blob, staging);
+            var version = io.realpathAsync && await io.realpathAsync(staging, { fileVersion: true });
+            await _hostCopyFile(staging, filePath, projectPath, blob.size);
+            if (version && io.deleteFile && io === global.AEFS && _tempOutputDirPath() === tempDir) {
+                try { await io.deleteFile(staging, { strict: true, expectedVersion: version }); }
+                catch (_) { /* 暂存文件由生成产物清理机制回收。 */ }
+            }
+            return { filePath: filePath, projectPath: projectPath };
+        }
 
-            // 通过 ExtendScript 分块写入文件（已优化：原生 readAsDataURL + 数组 join 解码）
-            await writeBlobToFile(resultItem.blob, filePath);
-
-            // 验证文件是否写入成功（使用转义后的路径供 ExtendScript）
+        async function importToAE(resultItem) {
+            var saved = await _saveProjectOutput(resultItem);
+            var filePath = saved.filePath;
             var escapedPath = _escPath(filePath);
-            var verifyResp = checkHostResp(
-                await hostApi.call(
-                    'var f = new File("' + escapedPath + '"); ' +
-                    'f.exists ? "OK" : "ERROR: 文件不存在"'
-                ),
-                AEI18n.t('验证文件失败')
-            );
-            if (verifyResp.result !== 'OK') throw new Error(verifyResp.result || AEI18n.t('文件写入后验证失败: ') + filePath);
-
-            // 导入到 AE 项目（不自动添加到合成，用户按需手动拖入）
-            var importScript =
+            var importScript = '(function(){' + _checkOutputProject(saved.projectPath) +
                 'var f = new File("' + escapedPath + '"); ' +
-                'if (!f.exists) { "ERROR: 文件不存在"; } else { ' +
+                'if (!f.exists) return "ERROR: 文件不存在"; ' +
                 'try { ' +
                 'var opts = new ImportOptions(f); ' +
                 'var item = app.project.importFile(opts); ' +
-                'item && item.name ? item.name : "ERROR: 导入返回空结果"; ' +
-                '} catch (e) { "ERROR: " + e.message; } }';
+                'return item && item.name ? item.name : "ERROR: 导入返回空结果"; ' +
+                '} catch (e) { return "ERROR: " + e.message; } })()';
             // importFile 不可取消——大素材/慢盘导入超过 hostApi.call 默认 8s
             // 超时时面板报「导入 AE 失败」，AE 随后仍导入成功（假失败 + 状态不一致）。
             // 显式放宽到 60s（对齐同文件渲染帧 25s 等重路径的量级；导入无服务端可取消点，
@@ -1509,45 +1546,8 @@
         }
 
         async function saveOnly(resultItem) {
-            if (!hostApi) throw new Error(AEI18n.t('hostApi 不可用'));
-
-            var resp = checkHostResp(
-                await hostApi.call('app.project.file ? app.project.file.fsName : ""'),
-                AEI18n.t('获取项目路径失败')
-            );
-            var projectPath = typeof resp.result === 'string' ? resp.result : '';
-            if (!projectPath) throw new Error(AEI18n.t('请先保存 AE 项目'));
-
-            var dir = projectPath.replace(/[\\\/][^\\\/]+$/, '');
-            var subfolder = ctx.settingsStore ?
-                _sanitizeSubfolder((await getSettings()).outputSubfolder) : '_comfyui_output';
-            var outputDir = dir + '\\' + subfolder;
-
-            // 创建输出目录（走 AEFS.mkdir，过 _checkPath 校验防路径穿越/注入）
-            var _dirOk = (typeof AEFS !== 'undefined' && AEFS.mkdir) ? await AEFS.mkdir(outputDir) : false;
-            if (!_dirOk && !(typeof AEFS !== 'undefined' && AEFS.existsSync && AEFS.existsSync(outputDir))) {
-                throw new Error(AEI18n.t('创建输出目录失败: ') + outputDir);
-            }
-
-            var ext = _safeExt(resultItem.filename);
-            var shortId = resultItem.promptId.replace(/-/g, '').substring(0, 8);
-            var fileName = 'ComfyUI_' + shortId + '_' + String(resultItem.index + 1).padStart(3, '0') + '.' + ext;
-            fileName = _dedupeFileName(outputDir, fileName);
-            var filePath = outputDir + '\\' + fileName;
-
-            await writeBlobToFile(resultItem.blob, filePath);
-
-            var escapedPath = _escPath(filePath);
-            var verifyResp = checkHostResp(
-                await hostApi.call(
-                    'var f = new File("' + escapedPath + '"); ' +
-                    'f.exists ? "OK" : "ERROR: 文件不存在"'
-                ),
-                AEI18n.t('验证文件失败')
-            );
-            if (verifyResp.result !== 'OK') throw new Error(verifyResp.result || AEI18n.t('文件写入后验证失败'));
-
-            return { filePath: filePath };
+            var saved = await _saveProjectOutput(resultItem);
+            return { filePath: saved.filePath };
         }
 
         // ── 本项目资产库（工程目录文件）──────────────────────────────────────────
@@ -1628,14 +1628,20 @@
             throw new Error(AEI18n.t('列目录失败（') + _aefsErrorText(r) + AEI18n.punct('）', ')') + ': ' + dir);
         }
 
-        // 当前 AE 工程所在目录（'' = 工程未保存/路径形态不支持；宿主桥不可用或异常时抛错）。
-        async function getProjectDir() {
+        async function _projectFilePath() {
             if (!hostApi) throw new Error(AEI18n.t('ExtendScript 桥未就绪（hostApi 不可用）'));
             var resp = checkHostResp(
                 await hostApi.call('app.project.file ? app.project.file.fsName : ""'),
                 AEI18n.t('获取工程路径失败')
             );
-            var projectPath = typeof resp.result === 'string' ? resp.result : '';
+            return typeof resp.result === 'string' ? resp.result : '';
+        }
+
+        async function getProjectDir() {
+            return _projectDirOf(await _projectFilePath());
+        }
+
+        function _projectDirOf(projectPath) {
             if (!projectPath) return '';
             var dir = projectPath.replace(/[\\\/][^\\\/]+$/, '');
             if (!dir || dir === projectPath) return '';
@@ -1835,16 +1841,19 @@
         // 成功判据在宿主侧一次拿全：File.copy 返回 true 且目标文件确实存在。
         // 复核必须**新建 File 对象**：复制前创建的对象其 exists 在 ExtendScript 里可能陈旧
         //（仓内 projectAssetApi.jsx 的 1b 修复即此坑），会把成功复制误判为失败。
-        async function _hostCopyFile(srcAbs, dstAbs) {
-            var script = '(function(){var s=new File("' + _escPath(srcAbs) + '");'
+        async function _hostCopyFile(srcAbs, dstAbs, projectPath, size) {
+            var script = '(function(){' + (projectPath ? _checkOutputProject(projectPath) : '')
+                + 'var s=new File("' + _escPath(srcAbs) + '");'
                 + 'if(!s.exists)return"ERROR:源文件不存在";'
+                + (size ? 'if(s.length!==' + size + ')return"ERROR:文件长度不符";' : '')
                 + 'if(new File("' + _escPath(dstAbs) + '").exists)return"ERROR:目标文件已存在";'
                 + 'try{if(!s.copy("' + _escPath(dstAbs) + '"))return"ERROR:复制失败";}'
                 + 'catch(e){return"ERROR:"+(e&&e.message?e.message:e);}'
-                + 'return new File("' + _escPath(dstAbs) + '").exists?"OK":"ERROR:复制后目标文件不存在";})()';
+                + 'var d=new File("' + _escPath(dstAbs) + '");'
+                + 'return d.exists&&d.length===s.length?"OK":"ERROR:复制后目标文件缺失或长度不符";})()';
             var resp = await _hostEval(script, AEI18n.t('复制文件失败'));
             var out = String(resp.result == null ? '' : resp.result);
-            if (out !== 'OK') throw new Error(out || AEI18n.t(AEI18n.t('复制文件失败')));
+            if (out !== 'OK') throw new Error(out || AEI18n.t('复制文件失败'));
         }
 
         // 宿主侧移动 = 复制 + 删源（跨盘没有 rename 语义）。删源失败如实报"部分完成"，
@@ -2049,7 +2058,7 @@
 
         /**
          * 把资产库内的文件移回 temp\comfyui-output（= 移出资产库）。
-         * 移回后按 temp 的回收策略处理，不再作为长期资产。
+         * 移回的文件不参与缓存清理。
          * @param {{paths:string[]}} opts
          */
         async function restoreProjectAssets(opts) {
@@ -2071,10 +2080,7 @@
                     }
                     var st = await _statFile(abs, { strict: true });
                     if (!st || !st.isFile) throw new Error(AEI18n.t('资产文件不存在: ') + abs);
-                    // 落回 temp 用 ComfyUI_ 前缀：temp\comfyui-output 的滚动裁剪与 2GB 预算
-                    // 判据都是 /^ComfyUI_/i（bootstrap._pruneResultDir / tempSweep.budgetTargets）
-                    // ——沿用资产名（如 hero.png）会既不被裁剪也不计入预算，违背「移回 temp
-                    // 后按 temp 回收策略处理」的承诺。
+                    // 恢复件使用独立前缀，自动清理只识别生成结果。
                     var srcBase = _baseNameOf(abs);
                     var extMatch = /\.[^.\\\/]{1,12}$/.exec(srcBase);
                     var stamp = String(Date.now()).slice(-8);
@@ -2144,6 +2150,7 @@
                 'var outDir = ' + extTempPath + ';' +
                 'var f = new Folder(outDir); if (!f.exists) f.create();' +
                 'var outputFile = new File(outDir + "ae_preview_" + (new Date().getTime()) + ".png");' +
+                'if (outputFile.exists) return "ERROR: 预览帧文件已存在";' +
                 'comp.saveFrameToPng(comp.time, outputFile);' +
                 '$.sleep(200);' +
                 // 实时长度：每轮新建 File 对象（-1=不存在；>=0=当前字节数）
@@ -2175,6 +2182,8 @@
             // PNG 头+IEND / JPEG 头+EOI 完整性校验，截断帧不交付。全程无同步 XHR。
             var blob = null;
             var fileName = filePath.replace(/^.*[\\\/]/, '') || 'ae_frame.png';
+            var cleanup = global.AETempSweep && typeof global.AETempSweep.capturePreviewCleanup === 'function'
+                ? await global.AETempSweep.capturePreviewCleanup(global.AEFS, filePath, 'ae-preview') : null;
 
             // 帧完整性/类型判定（返回 mime 或 null）
             async function frameMime(b) {
@@ -2248,10 +2257,7 @@
                 }
                 return new File([blob], fileName, { type: 'image/png' });
             } finally {
-                // 无论读取成功还是失败，临时预览帧都删除，避免残留
-                if (/^ae_preview_\d+\.png$/i.test(fileName) && typeof AEFS !== 'undefined' && AEFS.deleteFile) {
-                    try { AEFS.deleteFile(filePath).catch(function () {}); } catch (_) {}
-                }
+                if (cleanup) await cleanup();
             }
         }
 
@@ -2416,6 +2422,9 @@
         }
 
         async function saveSettings(newSettings) {
+            if (Object.prototype.hasOwnProperty.call(newSettings, 'outputSubfolder')) {
+                newSettings = Object.assign({}, newSettings, { outputSubfolder: _sanitizeSubfolder(newSettings.outputSubfolder) });
+            }
             // 注：工作流目录已固定为 resolveWorkflowDir()，saveSettings 不再收写 workflowDir。
             // 存量设置键不清理（不再读它即无影响）；若要清掉需显式传 workflowDir: undefined
             //（JSON.stringify 丢弃 undefined 值，等价删键）——本实现选择不清理。
@@ -2487,7 +2496,7 @@
             connect: connect,
             testConnection: testConnection,
             selectTemplate: selectTemplate,
-            generate: generate,
+            generate: _trackDataWrite(generate),
             generateRaw: generateRaw,
             registerPromptSource: registerPromptSource,  // LLM 直连路径登记 promptId 来源（含清理时机见 _pruneDonePrompts）
             getFormPromptIds: getFormPromptIds,          // 顶栏取消按钮按 form 来源取消（防并发生成取消错对象）
@@ -2495,21 +2504,22 @@
             settleFormBatchCancel: settleFormBatchCancel, // 取消生效后的本地收尾（解锁 + form-stale，见函数注释）
             requestFormBatchCancel: requestFormBatchCancel, // 取消点击处同步置取消意图 + 本地收尾（不等取消 HTTP 往返）
             getTemplateFor: getTemplateFor,              // 只读取模板（不动用户表单选择）
-            importToAE: importToAE,
-            saveOnly: saveOnly,
+            importToAE: _trackDataWrite(importToAE),
+            saveOnly: _trackDataWrite(saveOnly),
             // 本项目资产库（工程目录文件）：生成产物长期保留/移出（工具 comfyui_project_asset 用）
             getProjectDir: getProjectDir,
             saveProjectAssets: saveProjectAssets,
             listProjectAssets: listProjectAssets,
             restoreProjectAssets: restoreProjectAssets,
             PROJECT_ASSET_SUBFOLDER: PROJECT_ASSET_SUBFOLDER,
-            writeBlobToFile: writeBlobToFile,
+            getMigrationGuard: getMigrationGuard,
+            writeBlobToFile: _trackDataWrite(writeBlobToFile),
             removeResult: removeResult,
-            captureCurrentFrame: captureCurrentFrame,
+            captureCurrentFrame: _trackDataWrite(captureCurrentFrame),
             uploadImage: uploadImage,
             loadCustomWorkflow: loadCustomWorkflow,
-            importWorkflowFile: importWorkflowFile,   // 手动导入（UI/API 双格式；失败不注册半成品）
-            saveWorkflowFile: saveWorkflowFile,       // 落盘（主目录=API 格式 + originals/ 原件）
+            importWorkflowFile: _trackDataWrite(importWorkflowFile),   // 手动导入（UI/API 双格式；失败不注册半成品）
+            saveWorkflowFile: _trackDataWrite(saveWorkflowFile),
             loadWorkflowsFromDir: loadWorkflowsFromDir,
             getWorkflowLoadReport: getWorkflowLoadReport,
             flushWorkflowNotices: flushWorkflowNotices, // view bind 后拉取遗留提示（init 期面板未就绪时攒下的）

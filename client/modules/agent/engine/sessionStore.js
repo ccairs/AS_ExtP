@@ -34,79 +34,17 @@
         _saveFailureToastAt = 0;
     }
 
-    // ── 索引原子写助手──
-    // 同源照抄素材库 client/modules/assets/shared/folderStoreMixin.js:27 的
-    // atomicWriteJson（定稿形态；画布 / nodegenStore.js /
-    // providerRegistry.js 同族）：先写 <file>.tmp 再 rename 到正式名，写盘瞬间
-    // 崩溃不再留下半截 JSON。rename 失败（Bridge 下线走 ExtendScript 回退时
-    // File.rename 不能覆盖既有目标）时不删正式文件——旧文件先挪 .recovery-<时间戳>
-    // 旁路，rename 成功才删旁路；仍失败则新旧两份内容都留在盘上（tmp 改名
-    // .recovery- 留存，绝不在失败时清理唯一副本）。renameFile 不可用（降级环境/
-    // 仅 mock writeFile 的旧测试）时回退直写，行为不变。
-    // tmp 路径 = filePath + '.tmp'，同一文件的原子写**必须由调用方串行化**
-    // （索引侧见 createSessionStore 内 _indexWriteQueue；消息文件侧见
-    // _enqueueMsgWrite；归档侧为 _archiveChains）：并发两次原子写会互相消费
-    // 对方的 tmp，后完成者 rename 静默失败、失败分支还可能把在途 tmp 挪成
-    // .recovery-* 残骸。此处不做内部锁（锁放调用侧更直白，各文件一条写入方）。
-    var _atomicRecoverySeq = 0;
-    function _atomicWriteJson(fs, filePath, content) {
-        if (!fs || typeof fs.writeFile !== 'function') return Promise.resolve(false);
-        if (typeof fs.renameFile !== 'function') return fs.writeFile(filePath, content);
-        var tmpPath = filePath + '.tmp';
-        // 重试一旦启动，tmp 就可能成为新内容唯一副本——此后兜底不得再清理 tmp
-        var _inRetry = false;
-        function _nextRecoveryPath() {
-            _atomicRecoverySeq = (_atomicRecoverySeq + 1) % 1000000000;
-            return filePath + '.recovery-' + Date.now() + '-' + _atomicRecoverySeq;
+    async function _atomicWriteJson(fs, filePath, content, original, onPublished) {
+        var options = { atomic: true };
+        if (onPublished) options.onPublished = onPublished;
+        if (original) {
+            if (original.status === 'missing') options.exclusive = true;
+            else if (original.status === 'ok' && typeof original.text === 'string') options.expectedContent = original.text;
+            else return false;
+            if (original.expectedVersion) options.expectedVersion = original.expectedVersion;
         }
-        function _cleanupTmp() {
-            try { if (fs.deleteFile) fs.deleteFile(tmpPath).catch(function () {}); } catch (_) {}
-        }
-        // rename 失败兜底：tmp 是新内容唯一副本，绝不清理——改名 .recovery- 留存；
-        // 挪到旁路的旧正式文件尽力放回原位（放回失败则旧内容留在旁路名下）。
-        // .recovery-<时间戳>-<序号> 是仓库既有留存命名（folderStoreMixin.js
-        // 同款，数据目录诊断可识别）；索引持久化已串行化，仅真实 rename
-        // 失败（非并发错踩）才走到这里，是留痕而非残骸。
-        function _preserveBothCopies(asidePath, movedOk) {
-            var keepPath = _nextRecoveryPath();
-            var park = fs.renameFile(tmpPath, keepPath).catch(function () {});
-            var restore = movedOk ? fs.renameFile(asidePath, filePath).catch(function () {}) : null;
-            return Promise.all([park, restore || Promise.resolve()]).then(function () { return false; });
-        }
-        return fs.writeFile(tmpPath, content).then(function (writeOk) {
-            // 写 tmp 失败（返回 false）同样清理自己创建的 tmp——通道可能
-            // 落了半截内容，不清理就会成为 .tmp 残骸（正式文件未动，可安全删）
-            if (!writeOk) { _cleanupTmp(); return false; }
-            return fs.renameFile(tmpPath, filePath).then(function (renameOk) {
-                if (renameOk) return true;
-                // rename 失败先复核 tmp 仍在——并发写交错时 tmp 缺失则放弃本次写入，
-                // 绝不动正式文件（否则毁掉并发者刚落位的好数据）
-                var recheck = (typeof fs.exists === 'function')
-                    ? fs.exists(tmpPath) : Promise.resolve(true);
-                return recheck.then(function (tmpAlive) {
-                    if (!tmpAlive) return false;
-                    var asidePath = _nextRecoveryPath();
-                    _inRetry = true;
-                    var moveAside = fs.renameFile(filePath, asidePath).then(function (ok) { return ok; },
-                        function () { return false; });
-                    return moveAside.then(function (movedOk) {
-                        return fs.renameFile(tmpPath, filePath).then(function (retryOk) {
-                            if (!retryOk) return _preserveBothCopies(asidePath, movedOk);
-                            if (movedOk && fs.deleteFile) {
-                                // rename 已验证成功：旁路旧文件确认可删（fire-and-forget）
-                                try { fs.deleteFile(asidePath).catch(function () {}); } catch (_) {}
-                            }
-                            return true;
-                        }, function () {
-                            return _preserveBothCopies(asidePath, movedOk);
-                        });
-                    });
-                });
-            });
-        }).catch(function () {
-            if (!_inRetry) _cleanupTmp();
-            return false;
-        });
+        try { return await fs.writeFile(filePath, content, options) === true; }
+        catch (_) { return false; }
     }
 
     // ── ① mode 白名单 + 未命中时**显式失败** ──
@@ -127,6 +65,84 @@
         'script': true, 'agent': true, 'shader': true, 'comfyui': true,
         'team-director': true, 'team-ae': true, 'team-glsl': true, 'team-asset': true
     };
+
+    // 清扫同时覆盖已装配会话和磁盘上的未装配会话、无索引消息及归档。扫描不创建 store。
+    async function collectChatImgRefs(stores, root, getStores) {
+        var active = Array.isArray(stores) ? stores.slice() : [stores];
+        var refs = Object.create(null);
+        var scanned = new Set();
+        var fs = global.AEFS;
+        function addMessages(messages) {
+            if (messages === null) return;
+            if (!Array.isArray(messages) || messages.__readFailed) throw new Error('Unreadable messages');
+            for (var msg of messages) {
+                if (!msg || typeof msg !== 'object') throw new Error('Invalid message');
+                for (var images of [msg.images, msg.visibleImages, msg.detailImages]) {
+                    if (images == null) continue;
+                    if (!Array.isArray(images)) throw new Error('Invalid images');
+                    for (var image of images) {
+                        if (typeof image !== 'string') throw new Error('Invalid image path');
+                        if (/^data:/i.test(image)) continue;
+                        var name = image.split(/[\\/]/).pop().toLowerCase();
+                        if (name.startsWith('chat_img_')) refs[name] = true;
+                    }
+                }
+            }
+        }
+        async function scanStore(store) {
+            var sessions = store.listSessions();
+            if (!Array.isArray(sessions)) throw new Error('Invalid sessions');
+            var dir = store.getSessionsDir && store.getSessionsDir().replace(/\\/g, '/');
+            for (var session of sessions) {
+                if (!session || !session.id || /[\\/:]/.test(session.id)) throw new Error('Invalid session');
+                var main = await store.load(session.id, { scan: true });
+                var archive = await store.loadArchive(session.id, { scan: true });
+                addMessages(main);
+                addMessages(archive);
+                if (dir && main) scanned.add(dir + '/' + session.id + '.json');
+                if (dir && archive) scanned.add(dir + '/' + session.id + '.archive.json');
+            }
+        }
+        async function scanMode(mode) {
+            var base = root.replace(/\\/g, '/').replace(/\/+$/, '');
+            var dir = base + (mode === 'comfyui' ? '/comfyui' : '/agent') + '/sessions/' + mode;
+            var list = await fs.listFilesResult(dir, { quiet: true });
+            if (list && list.ok === false && list.error && list.error.code === 'NOT_FOUND') return;
+            if (!list || list.ok !== true || !Array.isArray(list.data)) throw new Error('Unreadable sessions');
+            for (var name of list.data) {
+                if (!name || typeof name !== 'string' || /[\\/:]/.test(name)) throw new Error('Invalid filename');
+                var source = name.replace(/\.(?:tmp|bak|recovery-[\w-]+|corrupt(?:-[\w-]+)?\.bak)$/i, '');
+                if (!/\.json$/i.test(source) || /\.(?:tokens|plan)\.json$/i.test(source)) continue;
+                var file = dir + '/' + name;
+                if (scanned.has(file)) continue;
+                var result = await fs.readFileResult(file);
+                if (!result || result.ok !== true) throw new Error('Unreadable history');
+                var parsed = JSON.parse(result.data);
+                if (!parsed || !Array.isArray(parsed.messages)) throw new Error('Invalid history');
+                addMessages(parsed.messages);
+            }
+        }
+        try {
+            if (!active.length) return null;
+            await Promise.all(active.map(function (s) { return s.whenReady ? s.whenReady() : true; }));
+            var versions = active.map(function (s) { return s.getWriteRevision && s.getWriteRevision(); });
+            function isCurrent() {
+                var current = getStores ? getStores() : active;
+                return (!root || global.AEShared.getDataDir().dir === root) && current.length === active.length &&
+                    active.every(function (s, i) {
+                        return current[i] === s && (!s.isIndexReadFailed || !s.isIndexReadFailed()) &&
+                            (!s.canScanImages || s.canScanImages()) &&
+                            (!s.getWriteRevision || s.getWriteRevision() === versions[i]);
+                    });
+            }
+            if (!isCurrent()) return null;
+            await Promise.all(active.map(scanStore));
+            if (root) await Promise.all(Object.keys(_ALLOWED_MODES).map(scanMode));
+            if (!isCurrent()) return null;
+            Object.defineProperty(refs, 'isCurrent', { value: isCurrent });
+            return refs;
+        } catch (_) { return null; }
+    }
 
     function assertSupportedMode(mode, warn) {
         if (_ALLOWED_MODES[mode]) return;
@@ -176,6 +192,8 @@
         // 直写（appendTo/saveNow/saveArchive 链）复写已删会话文件。id 含时间戳+随机
         // 段，新建会话不会与已删 id 碰撞；重启后集合清空（磁盘索引亦无该会话）。
         var _deletedIds = {};
+        var _deletions = Object.create(null);
+        var _failedDeletes = Object.create(null);
         // 最近一次 load(id) 是否返回读失败哨兵（__readFailed）——flushSync **与 _doSave** 消费：
         // 读不出的消息文件是唯一副本，任何整包写（同步兜底 / 防抖 save / 直写链）都不得覆盖。
         // 正常读到/确认不存在（含损坏已备份的 null）会清除该标记。
@@ -198,22 +216,59 @@
         //   · **非空**内容照常写入（用户此后新发的消息必须能落盘，否则保护态本身变成另一种
         //     静默丢数据），写入成功后解除保护态（磁盘上已是一份合法 JSON），索引上的
         //     __corrupt 一并撤下。
-        // 边界（有意保留的既有语义）：合法 JSON 但结构异常（无 messages 数组）仍按 null 处理，
-        // **不**算损坏——它不写 .corrupt 副本，也不进保护态（既有语义；appendTo 的起步
-        // 判据依赖它，改动会波及既有链路）。
+        // 合法 JSON 但无 messages 数组时普通读取仍返回 null。追加和迁移重试需要覆盖原件，
+        // 因此读取时将这种结构异常视为失败，不允许从空档起步。
         var _corruptIds = {};
         var _corruptWarned = {};
         var _corruptBlockWarned = {};
         var _corruptRaw = {};   // 已留副本的损坏原文（同一份原文只留一份副本，见 _backupCorruptOnce）
 
-        // 索引 persist 串行链——_atomicWriteJson 的 tmp 路径全模块共用
-        //（indexFile + '.tmp'），而 _doSave 每次消息保存都会 persist 索引、索引本身
-        // 无 per-file 链：快速连发消息时两次 persist 交叠，后完成者 rename 时 tmp 已被
-        // 对方消费 → 该次快照静默丢失（返回 false 无上报，用户可见 updatedAt/lastActiveId
-        // 偶发回退），失败分支还可能把在途 tmp 挪成 .recovery-* 残骸。串行链保证同一
-        // 时刻只有一次 .tmp → rename（对齐素材库 refStore._serialized / 本文件
-        // _archiveChains 写法）；前一步成败都不影响本步执行，队列不断裂。
+        // 同一索引的写入按快照提交顺序执行。
         var _indexWriteQueue = Promise.resolve();
+        var _writeRevision = 0;
+        var _indexBackup = Promise.resolve();
+        var _auxWriteChains = {};
+        var _auxSnapshots = {};
+        var _retryWrites = Object.create(null);
+        var _failedOriginals = Object.create(null);
+        var _loadedOriginals = Object.create(null);
+        var _attempted = Object.create(null);
+        var _deleteCaptures = Object.create(null);
+
+        function _observePublication(file) {
+            function observe(version) {
+                observe.version = version;
+                var capture = _deleteCaptures[file];
+                if (capture && version) capture.published = version;
+            }
+            return observe;
+        }
+
+        function _recordSaved(file, text, version) {
+            _loadedOriginals[file] = { status: 'ok', text: text };
+            if (version) _loadedOriginals[file].expectedVersion = version;
+            delete _failedOriginals[file];
+            delete _attempted[file];
+        }
+
+        function _expectedOriginal(file, current) {
+            if (current.status === 'ok' && current.text === _attempted[file]) _recordSaved(file, current.text);
+            return _failedOriginals[file] || _loadedOriginals[file];
+        }
+        var _syncEpoch = Object.create(null);
+
+        // 只有当前链尾的失败仍需迁移重试。消息和归档的待合并内容由各自的串行任务维护，
+        // 这里仅登记重试入口，避免在新写入、显式清空或删除后重放过期任务。
+        function _trackWrite(chains, file, run, retry) {
+            delete _retryWrites[file];
+            function finish(ok) {
+                if (ok === false && chains[file] === tail) _retryWrites[file] = retry;
+                return ok;
+            }
+            var tail = run.then(finish, function () { return finish(false); });
+            chains[file] = tail;
+            return run;
+        }
 
         function _generateId() {
             var ts = Date.now();
@@ -247,16 +302,73 @@
         // loadPlan/loadArchive 的消费方据此把「读不出」与「尚无归档/空计划」分开。
         function _readFailedSentinel() { return { __readFailed: true }; }
 
+        // 只为未落盘的整份快照保留原件。读取失败或盘面已变化时，保留冲突两端。
+        async function _writeSnapshot(file, payload, epoch) {
+            function superseded() { return epoch !== undefined && epoch !== (_syncEpoch[file] || 0); }
+            var original = _failedOriginals[file] || _loadedOriginals[file];
+            var current;
+            try { current = await _readTextTri(file); } catch (_) { current = { status: 'failed' }; }
+            if (current.status === 'failed' && (!original || original.status !== 'ok') && await _confirmedMissing(file)) {
+                current = { status: 'missing' };
+                original = current;
+            }
+            if (superseded()) return true;
+            if (current.status === 'failed') {
+                if (!original) _failedOriginals[file] = current;
+                return false;
+            }
+            original = _expectedOriginal(file, current);
+            if (original && original.status === 'failed' && current.status === 'missing') original = current;
+            if (original) {
+                if (_failedOriginals[file] && current.status === 'ok' && current.text === payload) {
+                    _recordSaved(file, payload);
+                    return true;
+                }
+                if (current.status !== original.status || current.text !== original.text) {
+                    console.warn('[SessionStore] 无法确认原件未变化，暂停写入:', file);
+                    return false;
+                }
+            }
+            if (original && original.expectedVersion) current.expectedVersion = original.expectedVersion;
+            _attempted[file] = payload;
+            var observe = file !== indexFile && _observePublication(file);
+            var ok = await _atomicWriteJson(fs, file, payload, current, observe);
+            if (superseded()) return true;
+            if (ok) _recordSaved(file, payload, observe && observe.version);
+            else if (!_failedOriginals[file]) _failedOriginals[file] = current;
+            return ok;
+        }
+
+        function _preserveCorrupt(file, raw) {
+            var name = file + '.corrupt-' + Date.now() + '-' + Math.random().toString(36).slice(2) + '.bak';
+            return fs.writeFile(name, raw, { exclusive: true });
+        }
+
+        // 后台重放整份快照前先确认原件状态。通道不可读就停下，格式损坏则先保留原文。
+        async function _prepareRetry(file, arrayKey) {
+            var res = await _readTextTri(file);
+            if (res.status !== 'ok') return res.status === 'missing';
+            try {
+                if (Array.isArray(JSON.parse(res.text)[arrayKey])) return true;
+            } catch (_) {}
+            return !!await _preserveCorrupt(file, res.text);
+        }
+
         function _emptyIndex() { return { version: 1, lastActiveId: null, sessions: [] }; }
 
         // ── 损坏会话保护态的两个入口（语义见 _corruptIds 注释）──
         // 损坏原文副本：**同一份原文只留一份** .corrupt-<ts>.bak。若不去重，每次 load 命中解析失败
         // 都会再写一份（同一份坏内容在盘上堆出 N 个副本，重启后又从头数起）；内容变了
         //（用户又写坏了/人工改过）才再留一份——副本的用途是「原文可恢复」，重复副本没有信息量。
-        function _backupCorruptOnce(id, msgFile, raw) {
-            if (id && _corruptRaw[id] === raw) return;
-            if (id) _corruptRaw[id] = raw;
-            try { fs.writeFile(msgFile + '.corrupt-' + Date.now() + '.bak', raw).catch(function () {}); } catch (_) {}
+        async function _backupCorruptOnce(id, msgFile, raw) {
+            if (id && _corruptRaw[id] === raw) return true;
+            delete _corruptRaw[id];
+            try {
+                if (await _preserveCorrupt(msgFile, raw) !== true) return false;
+                if (!_corruptIds[id]) return false;
+                _corruptRaw[id] = raw;
+                return true;
+            } catch (_) { return false; }
         }
 
         // 置位：索引里确有这条会话时打 __corrupt 并落盘（可观测、跨重启留存）；索引里没有
@@ -278,7 +390,7 @@
             if (!_corruptWarned[id]) {
                 _corruptWarned[id] = true;
                 _warn('[SessionStore] 会话消息 JSON 损坏: ' + msgFile
-                    + '（已留 .corrupt 副本；该会话的空内容不再覆写原文件，索引已标记 __corrupt）');
+                    + '（索引标记 __corrupt；备份成功前禁止写入，空内容不覆写原文件）');
             }
         }
 
@@ -302,27 +414,25 @@
         // 这次写入会不会用**空内容**覆盖（保护态只拦这一种；非空写入是用户的新内容，必须放行）
         function _corruptBlocks(id, messages) {
             if (!_corruptIds[id]) return false;
-            return !(Array.isArray(messages) && messages.length > 0);
+            return !_corruptRaw[id] || !(Array.isArray(messages) && messages.length > 0);
         }
 
         function _noteCorruptWriteBlocked(id, where) {
             if (_corruptBlockWarned[id]) return;
             _corruptBlockWarned[id] = true;
             _warn('[SessionStore] ' + where + ': 会话 ' + id
-                + ' 的消息文件损坏且本次写入为空内容，已跳过（不覆写原文件；原内容在 .corrupt 副本里）');
+                + ' 的消息文件损坏，备份未完成或写入为空内容，已保留原文件');
         }
 
         // 索引 JSON 文本 → 索引对象；损坏时先留 .corrupt 副本再返 null（由调用方走备份兜底）
-        function _tryParseIndex(text, sourceFile) {
-            try {
-                var parsed = JSON.parse(text);
-                if (!parsed.sessions) parsed.sessions = [];
-                return parsed;
-            } catch (_) {
-                console.warn('[SessionStore] 会话索引 JSON 损坏: ' + sourceFile);
-                try { fs.writeFile(sourceFile + '.corrupt-' + Date.now() + '.bak', text).catch(function () {}); } catch (_) {}
-                return null;
-            }
+        async function _tryParseIndex(text, sourceFile) {
+            var parsed = _parseIndexPlain(text);
+            if (parsed) return parsed;
+            console.warn('[SessionStore] 会话索引 JSON 损坏: ' + sourceFile);
+            var saved = false;
+            try { saved = await _preserveCorrupt(sourceFile, text) === true; } catch (_) {}
+            if (!saved) _indexReadFailed = true;
+            return null;
         }
 
         // init 读失败哨兵——索引读取通道故障且 .bak 也拿不到时置位，
@@ -346,8 +456,7 @@
         function _parseIndexPlain(text) {
             try {
                 var parsed = JSON.parse(text);
-                if (!parsed.sessions) parsed.sessions = [];
-                return parsed;
+                return parsed && Array.isArray(parsed.sessions) ? parsed : null;
             } catch (_) { return null; }
         }
 
@@ -393,6 +502,7 @@
                     console.warn('[SessionStore] 索引重读仍失败，保持读失败保护态: ' + indexFile);
                     return false;
                 }
+                _loadedOriginals[indexFile] = res;
                 _index = _mergeRecoveredIndex(diskIndex);
                 _indexReadFailed = false;
                 console.warn('[SessionStore] 索引重读成功，磁盘条目与内存条目已合并，恢复索引落盘: ' + indexFile);
@@ -400,7 +510,21 @@
             }, function () { return false; });
         }
 
-        function _persistIndex() {
+        // 备份只在原位置空缺，或仍是上一次写出的有效索引时更新。
+        var _lastIndexBackup;
+        async function _updateIndexBackup(previous, payload) {
+            var path = indexFile + '.bak';
+            var current = await _readTextTri(path);
+            if (current.status === 'failed' && await _confirmedMissing(path)) current = { status: 'missing' };
+            if (current.status === 'ok') {
+                var known = previous && previous.status === 'ok' && previous.text === current.text && _parseIndexPlain(current.text);
+                if (!known && current.text !== _lastIndexBackup) return;
+            }
+            if (await _atomicWriteJson(fs, path, payload, current)) _lastIndexBackup = payload;
+        }
+
+        function _persistIndex(alreadyTracked) {
+            if (!alreadyTracked) _writeRevision++;
             if (!fs) return Promise.resolve(false);
             if (_indexReadFailed) {
                 // 先惰性重读（冷却窗口内只试一次）；成功则合并恢复后
@@ -414,22 +538,18 @@
                 console.warn('[SessionStore] 索引处于读失败保护态，本次写请求尝试重读恢复: ' + indexFile);
                 return _tryRecoverIndexFromDisk().then(function (recovered) {
                     if (!recovered) return false;
-                    return _persistIndex();
+                    return _persistIndex(true);
                 });
             }
             // 快照在调用时刻取（本次 persist 记录本次调用时的 _index）
             var payload = JSON.stringify(_index);
             function _writeIndexAtomic() {
-                // 索引改走 .tmp → rename 原子写（见文件头 _atomicWriteJson 注释；
-                // AEFS 确有 renameFile：client/shared/aefs.js:3011，Bridge 侧 renameFileAsync）。
-                // 直写 fs.writeFile(indexFile) 非原子：写盘窗口内进程被杀 → 索引截断 →
-                // 下次启动只能从 .bak 恢复，恒落后一次 persist（最后一次建会话/改名/updatedAt
-                // 丢失，对应消息文件成索引外孤儿）。
-                return _atomicWriteJson(fs, indexFile, payload).then(function (ok) {
-                    // 索引备份：主文件写成功后同步刷一份 .bak，供损坏时兜底恢复
-                    //（顺序与时机保持不变：仅在主文件落位成功后 fire-and-forget）
+                var previous = _loadedOriginals[indexFile];
+                return _writeSnapshot(indexFile, payload).then(function (ok) {
                     if (ok) {
-                        try { fs.writeFile(indexFile + '.bak', payload).catch(function () {}); } catch (_) {}
+                        _indexBackup = _indexBackup.then(function () {
+                            return _updateIndexBackup(previous, payload);
+                        }).catch(function () {});
                     } else {
                         // 写失败必须可见（return false 无人上报时，
                         // 索引回退只能靠用户察觉列表顺序异常）——留一行告警供排障
@@ -438,8 +558,19 @@
                     return ok;
                 });
             }
-            var run = _indexWriteQueue.then(_writeIndexAtomic, _writeIndexAtomic);
-            _indexWriteQueue = run.then(function () {}, function () {});
+            async function retryIndex() {
+                return await _prepareRetry(indexFile, 'sessions') && _writeIndexAtomic();
+            }
+            // 消息保存也会更新索引，故按上一笔实际结果判断是否需要先复核原件。
+            var run = _indexWriteQueue.then(function (ok) {
+                return ok === false ? retryIndex() : _writeIndexAtomic();
+            });
+            delete _retryWrites[indexFile];
+            var tail = run.catch(function () { return false; }).then(function (ok) {
+                if (ok === false && _indexWriteQueue === tail) _retryWrites[indexFile] = _persistIndex;
+                return ok;
+            });
+            _indexWriteQueue = tail;
             return run;
         }
 
@@ -475,10 +606,12 @@
                     // 且 .bak 不可用时不得当空表（后续 persist 会用「空表+新会话」覆盖盘上
                     // 仍完好的主索引），只有主读 ok 但解析损坏（已留 .corrupt 副本）才维持
                     // 「空表」既有语义。
-                    return _readTextTri(indexFile + '.bak').then(function (bres) {
+                    return _readTextTri(indexFile + '.bak').then(async function (bres) {
                         if (bres.status === 'ok') {
-                            var bak = _tryParseIndex(bres.text, indexFile + '.bak');
+                            var bak = await _tryParseIndex(bres.text, indexFile + '.bak');
                             if (bak) {
+                                _lastIndexBackup = bres.text;
+                                if (mainStatus === 'failed') _indexReadFailed = true;
                                 console.warn('[SessionStore] 已从备份恢复会话索引: ' + indexFile + '.bak');
                                 return _finish(bak);
                             }
@@ -494,13 +627,14 @@
                     });
                 }
                 // 优先异步读取索引，避免同步 Bridge XHR 阻塞主线程（模块挂载时 3 个 store 并发 init）
-                _readTextTri(indexFile).then(function (res) {
+                _readTextTri(indexFile).then(async function (res) {
+                    if (res.status !== 'failed') _loadedOriginals[indexFile] = res;
                     if (res.status === 'missing') {
                         // 仅「确定不存在」视为空表（首启正常态）
                         return _finish(_emptyIndex());
                     }
                     if (res.status === 'ok') {
-                        var parsed = _tryParseIndex(res.text, indexFile);
+                        var parsed = await _tryParseIndex(res.text, indexFile);
                         if (parsed) return _finish(parsed);
                         return _recoverFromBak('parse_failed');
                     }
@@ -610,6 +744,7 @@
                 // 索引未就绪（init 的异步读索引尚未完成）⇒ 显式失败、零副作用：与
                 // _doSave / deleteSession / flushSync 的 `!_index` 守卫同源（push 直接 TypeError）
                 if (!_index) return { ok: false, reason: 'not_ready', detail: 'index_not_initialized' };
+                if (_deletions[id] || _failedDeletes[id]) return { ok: false, reason: 'not_ready', detail: 'delete_pending' };
                 // 幂等：索引里已有全等 id ⇒ 零写入返回（不刷 updatedAt、不重复 push、不落盘）
                 for (var i = 0; i < _index.sessions.length; i++) {
                     if (_index.sessions[i] && _index.sessions[i].id === id) {
@@ -650,60 +785,270 @@
             }
         }
 
-        function deleteSession(id) {
+        async function _confirmedMissing(file) {
+            if (!fs || typeof fs.existsResult !== 'function') return false;
+            try {
+                var r = await fs.existsResult(file);
+                return !!(r && r.ok === false && r.error && r.error.code === 'NOT_FOUND');
+            } catch (_) { return false; }
+        }
+
+        async function _captureFileVersion(file) {
+            try { return await fs.realpathAsync(file, { fileVersion: true }); } catch (_) { return null; }
+        }
+
+        function _deleteOriginal(file) {
+            return _failedOriginals[file] || _loadedOriginals[file] || (_archivePending[file] && _archivePending[file].original);
+        }
+
+        async function _loadedVersion(file, original, originals) {
+            var archive = _archivePending[file];
+            var attempted = archive ? archive.attempted : _attempted[file];
+            var version = await _captureFileVersion(file);
+            if (archive && archive.readVersion !== undefined &&
+                (archive.readVersion ? version !== archive.readVersion : !original && !attempted)) return null;
+            if (!version || (!original && !attempted && !originals)) return version;
+            var changed = original && original.expectedVersion && original.expectedVersion !== version;
+            if (changed && (!attempted || original.text === attempted)) return null;
+            try {
+                var current = await _readTextTri(file);
+                if (current.status !== 'ok' || typeof current.text !== 'string') return null;
+                if (changed && current.text !== attempted) return null;
+                if ((original || attempted) && current.text !== attempted &&
+                    (!original || original.status !== 'ok' || current.text !== original.text)) return null;
+                if (originals) originals[file] = { status: 'ok', text: current.text, expectedVersion: version };
+                return version;
+            } catch (_) { return null; }
+        }
+
+        function sessionFiles(id) {
+            return ['.json', '.tokens.json', '.plan.json', '.archive.json'].map(function (suffix) {
+                return sessionsDir + '/' + id + suffix;
+            });
+        }
+
+        // 弹窗前记录整组文件。缺失、无法读取和未加载是三种不同的状态。
+        async function prepareRemoval(id, options) {
+            if (!_index || _indexReadFailed || _hasSessionConflict(id) || _deletions[id] || _failedDeletes[id]) return null;
+            var clear = options && options.clear;
+            if (clear && (!getSession(id) || _readFailedIds[id] || _corruptIds[id])) return null;
+            var revision = _writeRevision;
+            var files = sessionFiles(id);
+            var originals = Object.create(null);
+            async function snapshot(file, checkLoaded) {
+                var original = checkLoaded && _deleteOriginal(file);
+                var bind = checkLoaded && clear && file !== files[3];
+                var value = checkLoaded ? await _loadedVersion(file, original, bind && originals) : await _captureFileVersion(file);
+                if (typeof value === 'string' && value) return value;
+                if (original && original.status === 'ok' || !await _confirmedMissing(file)) return undefined;
+                if (bind) originals[file] = { status: 'missing' };
+                return null;
+            }
+            var versions = await Promise.all(files.map(function (file) { return snapshot(file, true); }));
+            if (versions.includes(undefined) || _writeRevision !== revision) return null;
+
+            async function checkEach() {
+                var now = await Promise.all(files.map(function (file) { return snapshot(file, false); }));
+                return now.every(function (v, i) { return v === versions[i]; });
+            }
+
+            // 并发请求的回执可能跨越其他文件的变动，最后再按同一份目录清单核对。
+            async function matches() {
+                try {
+                    if (options && options.isMounted && !options.isMounted()) return false;
+                    var valid = await filesMatch();
+                    return valid && (!options || !options.isMounted || options.isMounted());
+                } catch (_) { return false; }
+            }
+
+            async function filesMatch() {
+                if (!fs.listFilesWithSize) return await checkEach();
+                var list = await fs.listFilesWithSize(sessionsDir, { fileVersion: true });
+                if (!Array.isArray(list)) return versions.every(function (v) { return v === null; }) && await checkEach();
+                var names = files.map(function (file) { return file.slice(sessionsDir.length + 1).toLowerCase(); });
+                var found = new Set();
+                for (var item of list) {
+                    var i = names.indexOf(item.name.toLowerCase());
+                    if (i < 0) continue;
+                    if (found.has(i) || !item.fileVersion || item.fileVersion !== versions[i]) return false;
+                    found.add(i);
+                }
+                return versions.every(function (v, i) { return found.has(i) === (v !== null); });
+            }
+
+            function current() {
+                return _writeRevision === revision && !_indexReadFailed && !_hasSessionConflict(id) && !_deletions[id] &&
+                    (!options || !options.isActive || options.isActive());
+            }
+
+            var verified = false;
+            return {
+                versionOf: function (file) { return versions[files.indexOf(file)]; },
+                matches: matches,
+                isActive: options && options.isActive,
+                isMounted: options && options.isMounted,
+                isCurrent: async function () {
+                    verified = current() && await checkEach() && await matches() && current();
+                    return verified;
+                },
+                bindClear: function () {
+                    if (!clear || !verified || !current() || _readFailedIds[id] || _corruptIds[id]) return false;
+                    verified = false;
+                    for (var file of Object.keys(originals)) {
+                        _loadedOriginals[file] = originals[file];
+                        if (_failedOriginals[file]) _failedOriginals[file] = originals[file];
+                        delete _attempted[file];
+                    }
+                    return true;
+                }
+            };
+        }
+
+        function _captureDeleteTarget(file, guard) {
+            if (guard) return { initial: guard.versionOf(file) };
+            var initial = _loadedVersion(file, _deleteOriginal(file));
+            var capture = { initial: initial };
+            _deleteCaptures[file] = capture;
+            return capture;
+        }
+
+        async function _deleteIfPresent(file, capture) {
+            if (!fs || typeof fs.deleteFile !== 'function') return false;
+            var version = capture.published || await capture.initial;
+            if (!version || typeof version !== 'string') return _confirmedMissing(file);
+            try { if (await fs.deleteFile(file, { strict: true, expectedVersion: version })) return true; } catch (_) {}
+            return _confirmedMissing(file);
+        }
+
+        // 删除失败只保留冲突记录。原路径可能已对应其他文件，迁移仅复核是否已移走。
+        async function _checkFailedDeletes() {
+            for (var id of Object.keys(_failedDeletes)) {
+                var files = _failedDeletes[id];
+                for (var file of files) {
+                    if (!await _confirmedMissing(file)) return false;
+                }
+                if (_failedDeletes[id] === files) delete _failedDeletes[id];
+            }
+            return true;
+        }
+
+        // 文件名不区分大小写。消息主文件不能与另一条记录的归档、统计或计划同名。
+        function _hasSessionConflict(id) {
+            if (_badIdDetail(id)) return true;
+            var key = id.toLowerCase(), found = false;
+            var suffix = /\.(?:archive|tokens|plan)$/;
+            return !!_index && _index.sessions.some(function (session) {
+                if (!session || _badIdDetail(session.id)) return true;
+                if (session.id === id && !found) { found = true; return false; }
+                var other = session.id.toLowerCase();
+                return other === key || other.replace(suffix, '') === key || key.replace(suffix, '') === other;
+            });
+        }
+
+        function deleteSession(id, guard, group) {
             if (!_index) return Promise.resolve(false);
-            // 清掉该会话挂起的防抖写入：否则删除后 flush/_doSave 会把已删会话的
-            // 消息文件复活为孤儿文件（索引中已无该会话）
-            if (_pendingSave && _pendingSave.id === id) {
+            if (_deletions[id]) return _deletions[id];
+            if (_indexReadFailed || _hasSessionConflict(id) || !getSession(id) || _failedDeletes[id]) return Promise.resolve(false);
+
+            var files = sessionFiles(id);
+            var revision = _writeRevision;
+            async function checkedDelete() {
+                if (files.some(function (file) { return guard.versionOf(file) === undefined; })) return false;
+                function ready() {
+                    return revision === _writeRevision && !_indexReadFailed && !_hasSessionConflict(id) &&
+                        !!getSession(id) && (!guard.isActive || guard.isActive());
+                }
+                var approved = group ? await group.beforeIndex.wait(guard, ready) : await guard.matches() && ready();
+                return approved && _commitDeleteSession(id, files, guard, group);
+            }
+            var deletion = (guard ? checkedDelete() : _commitDeleteSession(id, files)).catch(function (err) {
+                console.warn('[SessionStore] 无法完成会话删除:', id, err);
+                return false;
+            }).finally(function () { delete _deletions[id]; });
+            _deletions[id] = deletion;
+            return deletion;
+        }
+
+        async function _commitDeleteSession(id, files, guard, group) {
+            var [msgFile, tokensFile, planFile, archiveFile] = files;
+            var writes = [_msgWriteChains[msgFile], _archiveChains[archiveFile],
+                _auxWriteChains[tokensFile], _auxWriteChains[planFile]];
+            var versions = files.map(function (file) { return _captureDeleteTarget(file, guard); });
+            var pending = _pendingSave && _pendingSave.id === id ? _pendingSave : null;
+            if (pending) {
                 _pendingSave = null;
                 if (_writeTimer) { clearTimeout(_writeTimer); _writeTimer = null; }
             }
-            // 标记已删除：阻断在途/后续直写链（appendTo/saveNow/saveArchive）在删除
-            // 落地后复写该会话文件（_doSave/_doAppend 入口据此跳过）
             _deletedIds[id] = true;
-            delete _readFailedIds[id];
-            // 会话已删：损坏保护态与去重告警标记一并作废（文件即将删除，不必再拦写入）
-            delete _corruptIds[id];
-            delete _corruptWarned[id];
-            delete _corruptBlockWarned[id];
-            delete _corruptRaw[id];
-            for (var i = 0; i < _index.sessions.length; i++) {
-                if (_index.sessions[i].id === id) {
-                    _index.sessions.splice(i, 1);
-                    break;
+            var position = _index.sessions.findIndex(function (s) { return s.id === id; });
+            var removed = _index.sessions.splice(position, 1)[0];
+            var wasActive = _index.lastActiveId === id;
+            if (wasActive) {
+                var latest = null;
+                for (var session of _index.sessions) {
+                    if (!latest || (session.updatedAt || 0) > (latest.updatedAt || 0)) latest = session;
                 }
+                _index.lastActiveId = latest ? latest.id : null;
             }
-            if (_index.lastActiveId === id) {
-                // 兜底选「最近更新」的会话而非创建序第一个（最旧）——与 listSessions
-                // 按 createdAt 降序展示的语义一致，避免 store 层与 UI 排序相反埋雷
-                var _latest = null;
-                for (var d = 0; d < _index.sessions.length; d++) {
-                    if (!_latest || ((_index.sessions[d].updatedAt || 0) > (_latest.updatedAt || 0))) {
-                        _latest = _index.sessions[d];
-                    }
+            var fallbackId = _index.lastActiveId;
+            var indexSaved = _persistIndex();
+            try {
+                await Promise.all(writes);
+                var ok = await indexSaved === true && !_indexReadFailed && !_hasSessionConflict(id);
+                function ready() {
+                    return ok && !_indexReadFailed && !_hasSessionConflict(id) && (!guard.isMounted || guard.isMounted());
                 }
-                _index.lastActiveId = _latest ? _latest.id : null;
+                if (guard) {
+                    try {
+                        ok = group ? await group.beforeFiles.wait(guard, ready) : ok && await guard.matches() && ready();
+                    } catch (_) { ok = false; }
+                }
+                if (guard && !ok) {
+                    // 尚未请求任何物理删除。只恢复本条记录，保留并发产生的其他索引修改。
+                    delete _deletedIds[id];
+                    if (!getSession(id)) _index.sessions.splice(position, 0, removed);
+                    if (wasActive && _index.lastActiveId === fallbackId) _index.lastActiveId = id;
+                    if (pending) save(id, pending.messages);
+                    await _persistIndex();
+                    return false;
+                }
+                delete _readFailedIds[id];
+                delete _backgroundAppends[id];
+                delete _corruptIds[id];
+                delete _corruptWarned[id];
+                delete _corruptBlockWarned[id];
+                delete _corruptRaw[id];
+                files.forEach(function (file) { delete _retryWrites[file]; });
+                delete _retryMessages[msgFile];
+                delete _msgWriteChains[msgFile];
+                delete _archiveChains[archiveFile];
+                delete _auxWriteChains[tokensFile];
+                delete _auxWriteChains[planFile];
+                delete _auxSnapshots[tokensFile];
+                delete _auxSnapshots[planFile];
+                if (!ok) {
+                    _failedDeletes[id] = files;
+                    console.warn('[SessionStore] deleteSession: 索引落盘失败，保留会话文件: ' + id + ' @ ' + indexFile);
+                    return false;
+                }
+                delete _archivePending[archiveFile];
+                var results = await Promise.all(files.map(function (file, i) {
+                    delete _failedOriginals[file];
+                    delete _loadedOriginals[file];
+                    delete _attempted[file];
+                    return _deleteIfPresent(file, versions[i]).catch(function () { return false; });
+                }));
+                var failed = files.filter(function (_, i) { return results[i] === false; });
+                if (failed.length) {
+                    _failedDeletes[id] = failed;
+                    console.warn('[SessionStore] 删除未完成，保留冲突文件:', failed);
+                }
+                return !failed.length;
+            } finally {
+                files.forEach(function (file, i) {
+                    if (_deleteCaptures[file] === versions[i]) delete _deleteCaptures[file];
+                });
             }
-            var msgFile = sessionsDir + '/' + id + '.json';
-            var tokensFile = sessionsDir + '/' + id + '.tokens.json';
-            var planFile = sessionsDir + '/' + id + '.plan.json';
-            var archiveFile = sessionsDir + '/' + id + '.archive.json';
-            // 会话已删，归档读失败暂存的批次一并作废（不再有合法写入方）
-            delete _archivePending[archiveFile];
-            var p1 = _persistIndex();
-            var p2 = fs && fs.deleteFile ? fs.deleteFile(msgFile) : Promise.resolve(true);
-            var p3 = fs && fs.deleteFile ? fs.deleteFile(tokensFile) : Promise.resolve(true);
-            var p4 = fs && fs.deleteFile ? fs.deleteFile(planFile) : Promise.resolve(true);
-            var p5 = fs && fs.deleteFile ? fs.deleteFile(archiveFile) : Promise.resolve(true);
-            return Promise.all([p1, p2, p3, p4, p5]).then(function (results) {
-                // p1（索引落盘）失败时如实告警——消息/统计/计划/归档文件
-                // 已删而索引未更新（或哨兵态下未落盘），重启后可能残留「有索引无文件」
-                // 条目。返回值语义保持 true（文件删除已尽力，调用方按成功处理）。
-                if (results && results[0] === false) {
-                    console.warn('[SessionStore] deleteSession: 索引落盘失败（本次删除未反映到索引，重启后可能残留空条目）: ' + id + ' @ ' + indexFile);
-                }
-                return true;
-            });
         }
 
         function renameSession(id, title) {
@@ -779,33 +1124,56 @@
             _persistIndex();
         }
 
-        // ── 消息文件写入统一串行链──
-        // _doSave 改走 .tmp → rename 原子写（对齐索引/归档）后，同一文件的原子写
-        // **必须串行**（tmp 路径共用，并发两次会互相消费对方 tmp，见文件头
-        // _atomicWriteJson 注释）。四个入口若不同链，就会出现
-        // 防抖 save 与 flush 在链外直调 _doSave——正是原子写最怕的并发形态。现把
-        // 四条入口（save 定时器/flush/saveNow/appendTo）全部排进同一条 per-file 链：
-        // appendTo 的读-改-写整体在链内（防并发追加丢批次），不同会话互不阻塞。
+        // 保存和后台追加按文件排队，读、合并、提交属于同一个操作。
         var _msgWriteChains = {};
-        function _enqueueMsgWrite(id, fn) {
+        var _retryMessages = {};
+        // 后台追加不会同步更新离开模式时保留的上下文。仅会话激活时的成功回读可解除标记。
+        var _backgroundAppends = Object.create(null);
+        function _enqueueMsgWrite(id, messages, append) {
+            if (_deletedIds[id] || _hasSessionConflict(id)) return Promise.resolve(false);
+            _writeRevision++;
             var file = sessionsDir + '/' + id + '.json';
-            var prev = _msgWriteChains[file];
-            var run;
-            if (!prev) {
-                // 链空闲（该会话尚无在途写）：同步起步——保持 flush()/saveNow()
-                // 的同步入口时序（降级 fs/旧 mock 下同步可观测；也不多一次微任务跳转）。
-                // 单线程语义保证本赋值先于任何后续调用，同 tick 内的并发写仍按链排队。
-                try { run = fn(); } catch (e) { run = Promise.reject(e); }
-            } else {
-                run = prev.then(fn, fn);
+            var epoch = _syncEpoch[file] || 0;
+            async function write() {
+                if (epoch !== (_syncEpoch[file] || 0)) return true;
+                if (_deletedIds[id]) return false;
+                // 重试读失败期间，已有完整快照的会话可继续编辑，落盘前仍须复核原件。
+                var pending = _retryMessages[file];
+                var recheck = !messages || _readFailedIds[id];
+                if (messages) {
+                    if ((_readFailedIds[id] && !(pending && pending.messages)) ||
+                        _corruptBlocks(id, messages)) {
+                        return _doSave(id, messages, epoch);
+                    }
+                    // 完整快照上的清空同时作废此前尚未合并的追加。
+                    pending = { messages: messages, appends: recheck && messages.length ? pending.appends : [] };
+                }
+                // 纯保护性拒写没有可重放的内容，后续正常读取解除保护即可放行。
+                if (!pending && !append) return !_readFailedIds[id] && !_corruptIds[id];
+                if (!pending) pending = { messages: null, appends: [] };
+                _retryMessages[file] = pending;
+                if (append) pending.appends.push(append);
+                if (recheck) {
+                    // 追加与迁移重试都先确认原件可读。整包写失败时内存快照比盘面新，
+                    // 读失败时只缓存增量，恢复后再从原件起步，不把失败当空会话。
+                    var existing = await load(id, { forWrite: true });
+                    if (epoch !== (_syncEpoch[file] || 0)) return true;
+                    if ((existing && existing.__readFailed) || _corruptIds[id] || _deletedIds[id]) return false;
+                    var base = pending.messages || existing || [];
+                    pending.messages = base.concat(pending.appends);
+                    pending.appends = [];
+                }
+                var ok = await _doSave(id, pending.messages, epoch);
+                if (epoch !== (_syncEpoch[file] || 0)) return true;
+                if (ok) delete _retryMessages[file];
+                return ok;
             }
-            if (!run || typeof run.then !== 'function') run = Promise.resolve(run);
-            // 防止链断裂：吞掉 run 中的错误，由调用方自行处理（对齐 saveArchive 模式）
-            _msgWriteChains[file] = run.catch(function () {});
-            return run;
+            var prev = _msgWriteChains[file];
+            var run = prev ? prev.then(write) : write();
+            return _trackWrite(_msgWriteChains, file, run, function () { return _enqueueMsgWrite(id); });
         }
 
-        function _doSave(id, messages) {
+        function _doSave(id, messages, epoch) {
             // _index 未就绪（init 异步读索引未完成）时跳过：与 deleteSession 等方法的
             // !_index 守卫对齐，防 init 窗口内的 save/flush 触发 null 引用崩溃；
             // 消息仍在内存 cm 中，init 完成后的下一次防抖 save 会正常落盘。
@@ -818,7 +1186,7 @@
             // 读失败保护：该 id 最近一次 load 返回 __readFailed 哨兵时，原文件是
             // **唯一副本**——整包写（哪怕只有一条新消息）都会把它覆盖掉。与 flushSync 的同款
             // 守卫对齐，并**显式告警一次**：静默 return false 会让用户看不到「消息没落盘」。
-            // 成功 load 一次后自动解除（见 _trackLoadResult）。
+            // 用户成功读回后解除，后台清扫不改变保护状态。
             if (_readFailedIds[id]) {
                 if (!_readFailedWarned[id]) {
                     _readFailedWarned[id] = true;
@@ -846,12 +1214,9 @@
                     break;
                 }
             }
-            // 消息文件改走原子写（.tmp → rename，见文件头 _atomicWriteJson）。
-            // 直写 fs.writeFile(msgFile)：写盘窗口内进程被杀/断电 → 文件截断，
-            // 下次 load 只能留 .corrupt 副本并按空会话导入（截断前整段对话不可达）。
-            // 同文件并发写已由调用侧 _enqueueMsgWrite 串行化（原子写前提）。
-            var p1 = _atomicWriteJson(fs, msgFile, payload);
-            var p2 = _persistIndex();
+            var p1 = _writeSnapshot(msgFile, payload, epoch);
+            // 消息入队已登记这次变更，关联的索引更新属于同一笔写入。
+            var p2 = _persistIndex(true);
             // ② 消息文件写失败不得静默（不能恒 resolve(true)）：返回值上报
             //（saveNow/appendTo/flush 透传 false）+ 一次性可见提示；成功写入清除
             // 失败标记。只认显式 false（AEFS 约定），真值/undefined 按既有语义算成功，
@@ -874,10 +1239,14 @@
         }
 
         function save(id, messages) {
+            if (_deletedIds[id]) return Promise.resolve(false);
+            _writeRevision++;
             var msgs = Array.isArray(messages) ? messages : [];
             if (debounceMs <= 0) {
-                return _doSave(id, msgs);
+                return saveNow(id, msgs);
             }
+            // 只有同一会话的下一份完整快照可以替换待写内容。
+            if (_pendingSave && _pendingSave.id !== id) flush();
             _pendingSave = { id: id, messages: msgs };
             if (_writeTimer) clearTimeout(_writeTimer);
             _writeTimer = setTimeout(function () {
@@ -885,58 +1254,88 @@
                 if (_pendingSave) {
                     var pending = _pendingSave;
                     _pendingSave = null;
-                    // 防抖写同样进 per-file 链（原子写前提；直调 _doSave 会与
-                    // 链上在途的 saveNow/appendTo 并发踩同一个 .tmp）
-                    _enqueueMsgWrite(pending.id, function () {
-                        return _doSave(pending.id, pending.messages);
-                    });
+                    saveNow(pending.id, pending.messages);
                 }
             }, debounceMs);
             return Promise.resolve(true);
         }
 
-        // flushSync 守卫支持：跟踪 load 各返回分支，读失败哨兵置位、其余（读到/确认
-        // 不存在/损坏已备份按空）清除——只被 flushSync 读取，不改变 load 自身返回值。
-        function _trackLoadResult(id, p) {
-            return Promise.resolve(p).then(function (msgs) {
-                if (msgs && msgs.__readFailed) _readFailedIds[id] = true;
-                else { delete _readFailedIds[id]; delete _readFailedWarned[id]; }
-                return msgs;
-            });
+        // 切回会话前等待同文件的在途写入。未落盘的消息不能被盘上的旧历史取代。
+        async function load(id, options) {
+            if (!fs) return Promise.resolve(null);
+            var forWrite = options && options.forWrite;
+            var scan = options && options.scan;
+            var msgFile = sessionsDir + '/' + id + '.json';
+            if (!forWrite && !scan && _pendingSave && _pendingSave.id === id) {
+                if (!await flush().catch(function () { return false; })) return SESSION_READ_FAILED;
+            }
+            if (!forWrite && _msgWriteChains[msgFile]) {
+                var tail;
+                do {
+                    tail = _msgWriteChains[msgFile];
+                    await tail;
+                } while (tail !== _msgWriteChains[msgFile]);
+                if (_deletedIds[id]) return null;
+                if (_retryMessages[msgFile]) {
+                    if (scan) return SESSION_READ_FAILED;
+                    var retry = _pendingSave && _pendingSave.id === id ? flush() : _enqueueMsgWrite(id);
+                    if (!await retry.catch(function () { return false; })) return SESSION_READ_FAILED;
+                }
+            }
+            // 引用扫描只读，不触发消息重试或改变用户读保护。快照不完整时跳过清理。
+            if (scan && _pendingSave && _pendingSave.id === id) return SESSION_READ_FAILED;
+            var readTail = _msgWriteChains[msgFile];
+            var observed = {}, readEpoch = _syncEpoch[msgFile];
+            var version = !scan && _captureFileVersion(msgFile);
+            var msgs = await _readSession(id, msgFile, forWrite, scan, observed);
+            if (observed.original && observed.original.status === 'ok' && version) observed.original.expectedVersion = await version;
+            if (readTail !== _msgWriteChains[msgFile] && (scan || (options && options.activate))) return SESSION_READ_FAILED;
+            if (scan) return msgs;
+            // 后台追加首次读取的原文也约束后面的合并提交。旁路读取不刷新活跃会话的基线。
+            if (observed.original && readEpoch === _syncEpoch[msgFile] && !_failedOriginals[msgFile] &&
+                (!_loadedOriginals[msgFile] || (!forWrite && ((options && options.activate) ||
+                    (_corruptIds[id] && _corruptRaw[id] === observed.original.text)) &&
+                    readTail === _msgWriteChains[msgFile] && !_retryMessages[msgFile]))) {
+                _loadedOriginals[msgFile] = observed.original;
+            }
+            if (options && options.activate && _backgroundAppends[id] && msgs === null) return SESSION_READ_FAILED;
+            if (msgs && msgs.__readFailed) _readFailedIds[id] = true;
+            else { delete _readFailedIds[id]; delete _readFailedWarned[id]; }
+            if (options && options.activate && Array.isArray(msgs)) delete _backgroundAppends[id];
+            return msgs;
         }
 
-        function load(id) {
-            if (!fs) return Promise.resolve(null);
-            var msgFile = sessionsDir + '/' + id + '.json';
+        function _readSession(id, msgFile, forWrite, scan, observed) {
             // 注入的 fs 带 readFileResult（真实 AEFS）时走三态直判——读失败
             // （CHANNEL_FAILURE/REJECTED）与「文件不存在」（NOT_FOUND）由通道一次
             // 判定，不再依赖 existsSync 二次复核（间接判定：existsSync 自身失败时
             // 会把「文件在但读不出」误判回 null，哨兵失效）。旧式 fs
             //（无 readFileResult，测试 mock/旧 AEFS）回退原路径。
             if (typeof fs.readFileResult === 'function') {
-                return _trackLoadResult(id, fs.readFileResult(msgFile).then(function (r) {
+                return fs.readFileResult(msgFile).then(function (r) {
                     if (r && r.ok === true) {
                         // 空文件 ok('')：0 字节会话 JSON 本就是可疑形态（合法会话至少
                         // {"messages":[]}）——与旧路径 existsSync 复核口径一致，按读失败哨兵
                         if (!r.data) return SESSION_READ_FAILED;
-                        return _parseSessionRaw(r.data, msgFile, id);
+                        observed.original = { status: 'ok', text: r.data };
+                        return _parseSessionRaw(r.data, msgFile, id, forWrite, scan);
                     }
                     // NOT_FOUND（真没有）→ null 新会话语义；CHANNEL_FAILURE（拿不到）
                     // /REJECTED（不该读）→ 哨兵，调用方中止覆盖性写入
                     if (r && r.error && r.error.code === 'NOT_FOUND') {
                         // 文件确实不在 ⇒ 无原文件可保护，损坏保护态一并解除
-                        _clearCorrupt(id);
+                        if (!scan) { _clearCorrupt(id); observed.original = { status: 'missing' }; }
                         return null;
                     }
                     return SESSION_READ_FAILED;
                 }).catch(function () {
                     return SESSION_READ_FAILED;
-                }));
+                });
             }
             // 优先异步读取（Bridge.readFileAsync）：大会话文件不阻塞主线程，避免进入模块卡顿。
             // 无 readFileAsync 时回退原 readFile（同步 Bridge XHR）。
             var readFn = (fs && typeof fs.readFileAsync === 'function') ? fs.readFileAsync : fs.readFile;
-            return _trackLoadResult(id, readFn.call(fs, msgFile).then(function (raw) {
+            return readFn.call(fs, msgFile).then(function (raw) {
                 if (!raw) {
                     // 读出空但文件仍存在 → 读失败（通道异常）而非「新会话」：
                     // 返回哨兵让调用方中止覆盖性写入。existsSync 不可用（或返回 false）
@@ -944,34 +1343,36 @@
                     var _exists = false;
                     try { _exists = (typeof fs.existsSync === 'function') ? !!fs.existsSync(msgFile) : false; } catch (_) {}
                     if (_exists) return SESSION_READ_FAILED;
-                    _clearCorrupt(id);   // 确认文件不存在 ⇒ 损坏保护态解除（同 readFileResult 的 NOT_FOUND 分支）
+                    if (!scan) { _clearCorrupt(id); observed.original = { status: 'missing' }; }
                     return null;
                 }
-                return _parseSessionRaw(raw, msgFile, id);
+                observed.original = { status: 'ok', text: raw };
+                return _parseSessionRaw(raw, msgFile, id, forWrite, scan);
             }).catch(function () {
                 // 读取通道 reject 同为读失败——原样折叠为 null 会被调用方
                 // 当空会话导入，切走时整包覆盖原文件（会话静默丢失）。
                 return SESSION_READ_FAILED;
-            }));
+            });
         }
 
         // 原文解析收口（两条读路径共用）——JSON 损坏留 .corrupt 副本后按空会话（null）处理
         // **并置损坏保护态**（见 _corruptIds 注释：空内容不再覆写原文件）；
-        // 结构异常（无 messages 数组）同样 null，但不置保护态（既有语义，见上）。
-        function _parseSessionRaw(raw, msgFile, id) {
+        async function _parseSessionRaw(raw, msgFile, id, forWrite, scan) {
             try {
                 var parsed = JSON.parse(raw);
-                if (!Array.isArray(parsed.messages)) return null;
+                if (!Array.isArray(parsed.messages)) throw new Error('Invalid messages');
+                if (scan) return parsed.messages;
                 // 读到合法会话 ⇒ 该 id 不再是「损坏态」（幂等；也覆盖「外部修好文件」的情况）
                 _clearCorrupt(id);
                 return parsed.messages;
             } catch (_) {
+                if (scan) return SESSION_READ_FAILED;
                 // 消息文件损坏：留 .corrupt 副本供人工排查（对齐索引文件的损坏保护；同一份原文
                 // 只留一份，见 _backupCorruptOnce）。返回 null 后调用方按空会话处理，但保护态
                 // 已置位：空内容不会再覆盖原文件（没有这条防线时，下一条消息触发的防抖
                 // save 就把会话静默清空了）。
-                _backupCorruptOnce(id, msgFile, raw);
                 _markCorrupt(id, msgFile);
+                if (!await _backupCorruptOnce(id, msgFile, raw)) _noteSaveFailure();
                 return null;
             }
         }
@@ -985,11 +1386,30 @@
                 var pending = _pendingSave;
                 _pendingSave = null;
                 // flush 与链上在途写串行（同 _enqueueMsgWrite 注释）
-                return _enqueueMsgWrite(pending.id, function () {
-                    return _doSave(pending.id, pending.messages);
-                });
+                return saveNow(pending.id, pending.messages);
             }
             return Promise.resolve(true);
+        }
+
+        // 先消费防抖槽，再重试各链仍未落盘的内容。每次迁移仅重试一次。
+        async function flushForMigration() {
+            if (_readyPromise) await _readyPromise;
+            if (Object.keys(_failedDeletes).length && !await _checkFailedDeletes()) return false;
+            if (_indexReadFailed && !await _persistIndex()) return false;
+            var saving = [flush()];
+            Object.values(_retryWrites).forEach(function (retry) {
+                saving.push(retry());
+            });
+            var saved = await Promise.all(saving).catch(function () { return [false]; });
+            if (saved.includes(false)) return false;
+            var revision = _writeRevision;
+            var writes = Object.values(_msgWriteChains).concat(Object.values(_archiveChains),
+                Object.values(_auxWriteChains), Object.values(_deletions));
+            var results = await Promise.all(writes);
+            var indexOk = await _indexWriteQueue;
+            await _indexBackup;
+            return indexOk !== false && !_indexReadFailed && !_pendingSave &&
+                !Object.keys(_failedDeletes).length && !results.includes(false) && revision === _writeRevision;
         }
 
         // ── 关面板同步兜底（收口，可选接口，仅画布卸载钩子调用）──
@@ -1002,7 +1422,8 @@
         // 无同步写通道（旧 mock/降级 fs）返回 false，调用方自行退回异步 flush（尽力而为）。
         // 边界：仅本接口走同步；save/saveNow/appendTo 等普通保存路径仍全异步，不受影响。
         function flushSync(id, messages) {
-            if (!fs || !_index) return false;
+            _writeRevision++;
+            if (!fs || !_index || _hasSessionConflict(id)) return false;
             if (_deletedIds[id]) return false;
             if (_readFailedIds[id]) {
                 console.warn('[SessionStore] flushSync: 会话 ' + id + ' 消息读取失败，跳过同步写（不覆盖原文件）');
@@ -1015,13 +1436,20 @@
                 return false;
             }
             if (typeof fs.writeFileSync !== 'function') return false;
-            // 清掉该会话挂起的防抖写：其异步链在卸载窗口内会随页面销毁中断，
-            // 留着只会在（未销毁的模拟/降级场景）以旧快照晚到覆盖本次同步写。
-            if (_pendingSave && _pendingSave.id === id) {
-                _pendingSave = null;
-                if (_writeTimer) { clearTimeout(_writeTimer); _writeTimer = null; }
-            }
             var msgFile = sessionsDir + '/' + id + '.json';
+            var original = _failedOriginals[msgFile] || _loadedOriginals[msgFile];
+            var current = { status: 'failed' };
+            try {
+                var raw = fs.readFileSync && fs.readFileSync(msgFile, { quietNotFound: true });
+                if (typeof raw === 'string') current = { status: 'ok', text: raw };
+                else if (!fs.existsSync || !fs.existsSync(msgFile)) current = { status: 'missing' };
+            } catch (_) {}
+            if (current.status === 'failed') {
+                if (!original) _failedOriginals[msgFile] = current;
+                return false;
+            }
+            original = _expectedOriginal(msgFile, current);
+            if (original && (original.status !== current.status || original.text !== current.text)) return false;
             var payload = JSON.stringify({
                 version: 1,
                 sessionId: id,
@@ -1038,10 +1466,31 @@
             }
             try {
                 // AEFS 约定：显式 false 才算失败（undefined/真值按既有语义算成功）
-                var _ok = fs.writeFileSync(msgFile, payload) !== false;
+                var options = current.status === 'missing'
+                    ? { atomic: true, exclusive: true } : { atomic: true, expectedContent: current.text };
+                if (original && original.expectedVersion) options.expectedVersion = original.expectedVersion;
+                options.onPublished = _observePublication(msgFile);
+                _attempted[msgFile] = payload;
+                var _ok = fs.writeFileSync(msgFile, payload, options) === true;
+                if (!_ok && !original) _failedOriginals[msgFile] = current;
+                if (_ok && _pendingSave && _pendingSave.id === id) {
+                    _pendingSave = null;
+                    if (_writeTimer) { clearTimeout(_writeTimer); _writeTimer = null; }
+                }
+                if (_ok) {
+                    _syncEpoch[msgFile] = (_syncEpoch[msgFile] || 0) + 1;
+                    _recordSaved(msgFile, payload, options.onPublished.version);
+                    delete _retryMessages[msgFile];
+                }
+                if (_ok && _retryWrites[msgFile]) {
+                    delete _retryWrites[msgFile];
+                    delete _retryMessages[msgFile];
+                    delete _msgWriteChains[msgFile];
+                }
                 if (_ok) _clearCorrupt(id);   // 非空内容落盘成功 ⇒ 损坏保护态解除（同 _doSave）
                 return _ok;
             } catch (_) {
+                if (!original) _failedOriginals[msgFile] = current;
                 return false;
             }
         }
@@ -1061,17 +1510,15 @@
             return flushSync(pending.id, pending.messages) === true;
         }
 
-        // 直写接口：后台任务结果落回非当前会话（injectSystemMessage/injectSystemResult
-        // 失配分支）用。防抖 save 的 _pendingSave 是单槽：失配分支 save(A) 排队后，
-        // 当前会话 B 的防抖 save 会覆盖槽位并重置定时器，A 的写入被静默丢弃（切回
-        // A 永远看不到结果）。直写绕过单槽立即落盘；per-file promise 链排队（对齐
-        // saveArchive._archiveChains 模式）保证同会话并发直写不交错。
-        // 链已统一为 _enqueueMsgWrite（save/flush/appendTo 共用同一条）。
+        // 直写用较新的完整快照替代本会话尚未入链的防抖内容。
         function saveNow(id, messages) {
+            if (!_index || !fs) return Promise.resolve(false);
+            if (_pendingSave && _pendingSave.id === id) {
+                _pendingSave = null;
+                if (_writeTimer) { clearTimeout(_writeTimer); _writeTimer = null; }
+            }
             var msgs = Array.isArray(messages) ? messages : [];
-            return _enqueueMsgWrite(id, function () {
-                return _doSave(id, msgs);
-            });
+            return _enqueueMsgWrite(id, msgs);
         }
 
         // 原子追加（load→push→落盘 整体进 per-file 串行链）。
@@ -1080,31 +1527,54 @@
         // 都在先到者写盘前完成 load，各自 push 后排队整包写盘，后写者覆盖先写者，
         // 先落盘的结果 JSON 从会话文件永久丢失。appendTo 把读-改-写整体排进
         // _enqueueMsgWrite 同一条链（与 saveNow/save/flush 互斥），并发追加逐条落盘不互相覆盖。
-        // load 返回 null（文件不存在/损坏兜底）时以 [msg] 起步创建——
-        // 与旧调用方 if (!msgs) msgs = [] 的语义一致，不引入新行为。
-        // load 返回读失败哨兵时拒绝起步——以 [msg] 起步会在链尾 _doSave
-        // 整包覆盖读不出的原会话文件，返回 false 落空本次追加并告警。
+        // 同会话此前尚未入链的防抖快照必须在追加之前消费，否则它稍后会覆盖这次追加。
         function appendTo(id, msg) {
-            if (!msg) return Promise.resolve(false);
-            return _enqueueMsgWrite(id, function () {
-                return load(id).then(function (existing) {
-                    if (existing && existing.__readFailed) {
-                        console.warn('[SessionStore] appendTo: 会话 ' + id + ' 消息读取失败，跳过追加（不覆盖原文件）');
-                        return false;
-                    }
-                    var msgs = Array.isArray(existing) ? existing : [];
-                    msgs.push(msg);
-                    return _doSave(id, msgs);
-                });
+            if (!msg || _deletedIds[id]) return Promise.resolve(false);
+            _backgroundAppends[id] = true;
+            if (_pendingSave && _pendingSave.id === id) flush();
+            return _enqueueMsgWrite(id, null, msg);
+        }
+
+        // 同一会话的计划与统计各自按保存顺序落盘，迁移等待每个文件的最后一次写入。
+        function _saveAuxFile(id, suffix, contents) {
+            if (!fs || _deletedIds[id] || _hasSessionConflict(id)) return Promise.resolve(false);
+            _writeRevision++;
+            var file = sessionsDir + '/' + id + suffix;
+            var snapshot = { status: 'ok', text: contents };
+            _auxSnapshots[file] = snapshot;
+            async function write(previousOk) {
+                if (previousOk === false && !await _prepareRetry(file, suffix === '.tokens.json' ? 'records' : 'steps')) return false;
+                if (_deletedIds[id]) return false;
+                var ok = await _writeSnapshot(file, contents);
+                if (ok !== false && _auxSnapshots[file] === snapshot) delete _auxSnapshots[file];
+                return ok;
+            }
+            var prev = _auxWriteChains[file];
+            var run = prev ? prev.then(write) : write();
+            return _trackWrite(_auxWriteChains, file, run, function () {
+                return _saveAuxFile(id, suffix, contents);
             });
+        }
+
+        // 切回会话时优先读待写或写失败的快照，防止旧盘面在下次保存时覆盖最新内容。
+        async function _readAuxFile(id, suffix) {
+            var file = sessionsDir + '/' + id + suffix;
+            var tail, res;
+            do {
+                if (!fs || _deletedIds[id]) return { status: 'missing' };
+                tail = _auxWriteChains[file];
+                var version = !_auxSnapshots[file] && _captureFileVersion(file);
+                res = _auxSnapshots[file] || await _readTextTri(file);
+                if (version && res.status === 'ok') res.expectedVersion = await version;
+            } while (tail !== _auxWriteChains[file]);
+            if (!_auxSnapshots[file] && !_failedOriginals[file] && res.status !== 'failed') _loadedOriginals[file] = res;
+            return res;
         }
 
         // token 统计独立文件持久化：避免会话切换/模式切换 reset 后切回丢统计。
         // 与消息文件分离，避免每次防抖 save 都序列化 token 记录。
         function saveTokenStats(id, records) {
-            if (!fs) return Promise.resolve(false);
-            var file = sessionsDir + '/' + id + '.tokens.json';
-            return fs.writeFile(file, JSON.stringify({ records: records || [] }));
+            return _saveAuxFile(id, '.tokens.json', JSON.stringify({ records: records || [] }));
         }
 
         // 读失败哨兵（对齐 load() 的 __readFailed 约定）：文件在但读不出/解析不了时返回它。
@@ -1114,15 +1584,12 @@
         function _statsReadFailed() { return { __readFailed: true }; }
 
         function loadTokenStats(id) {
-            if (!fs) return Promise.resolve(null);
-            var file = sessionsDir + '/' + id + '.tokens.json';
-            // 优先异步读取，避免同步 Bridge XHR 阻塞主线程（与 load 保持一致）
-            var readFn = (typeof fs.readFileAsync === 'function') ? fs.readFileAsync : fs.readFile;
-            return readFn.call(fs, file).then(function (raw) {
-                if (!raw) return null;   // 文件不存在 = 无记录（合法空态）
+            return _readAuxFile(id, '.tokens.json').then(function (res) {
+                if (res.status === 'missing') return null;
+                if (res.status !== 'ok') return _statsReadFailed();
                 try {
-                    var parsed = JSON.parse(raw);
-                    return Array.isArray(parsed.records) ? parsed.records : null;
+                    var parsed = JSON.parse(res.text);
+                    return Array.isArray(parsed.records) ? parsed.records : _statsReadFailed();
                 } catch (_) {
                     return _statsReadFailed();   // 内容损坏 ≠ 空
                 }
@@ -1133,20 +1600,16 @@
         // 替代 localStorage 方案——CEP 重启/扩展升级时 localStorage 可能被清，
         // 导致 sessionStore 恢复了会话但 plan 丢失。改用 AEFS 磁盘文件确保可靠性。
         function savePlan(id, plan) {
-            if (!fs) return Promise.resolve(false);
-            var file = sessionsDir + '/' + id + '.plan.json';
-            return fs.writeFile(file, JSON.stringify({ steps: (plan && plan.steps) || [] }));
+            return _saveAuxFile(id, '.plan.json', JSON.stringify({ steps: (plan && plan.steps) || [] }));
         }
 
         function loadPlan(id) {
-            if (!fs) return Promise.resolve(null);
-            var file = sessionsDir + '/' + id + '.plan.json';
             // 读失败/解析失败返回 __readFailed 哨兵（对齐 load/loadTokenStats 约定）。
             // 如实说明消费现状（勿再宣称存在按哨兵分支的消费方）：当前唯一消费方
             // controller.restorePlan 只判 Array.isArray，非数组（含本哨兵与 null）一律
             // 按「无计划」处理，不会清空也不会落盘；本哨兵是对齐同族接口的约定保留
             // （供将来消费方区分「读不出」与「确无计划」），本身不改变 restorePlan 行为。
-            return _readTextTri(file).then(function (res) {
+            return _readAuxFile(id, '.plan.json').then(function (res) {
                 if (res.status === 'missing') return null;   // 确定不存在 = 无计划（合法空态）
                 if (res.status !== 'ok') return _readFailedSentinel();
                 try {
@@ -1177,99 +1640,142 @@
         var _archiveReadRetryDelayMs = (opts.archiveReadRetryDelayMs !== undefined) ? Number(opts.archiveReadRetryDelayMs) : 200;
         if (!isFinite(_archiveReadRetryDelayMs) || _archiveReadRetryDelayMs < 0) _archiveReadRetryDelayMs = 200;
 
-        function _readArchiveWithRetry(file, attempt) {
-            return _readTextTri(file).then(function (res) {
-                if (res.status !== 'failed' || attempt >= _archiveReadRetries) return res;
-                return new Promise(function (resolve) { setTimeout(resolve, _archiveReadRetryDelayMs); })
-                    .then(function () { return _readArchiveWithRetry(file, attempt + 1); });
-            });
+        async function _readArchiveWithRetry(file, pending) {
+            var initial = pending.original ? null : _captureFileVersion(file);
+            for (var attempt = 0; ; attempt++) {
+                var res = await _readTextTri(file);
+                if (res.status !== 'failed') return res;
+                if (await _confirmedMissing(file)) return { status: 'missing' };
+                if (!pending.original && pending.readVersion === undefined) {
+                    pending.readVersion = await initial || null;
+                }
+                if (attempt >= _archiveReadRetries) return res;
+                await new Promise(function (resolve) { setTimeout(resolve, _archiveReadRetryDelayMs); });
+            }
         }
 
         function saveArchive(id, olderMessages) {
             if (!fs) return Promise.resolve(false);
-            var msgs = Array.isArray(olderMessages) ? olderMessages : [];
-            if (!msgs.length) return Promise.resolve(true);
-            var file = sessionsDir + '/' + id + '.archive.json';
-            function _doAppend() {
-                // 已删除会话的归档直写拦截（与 _doSave 同因）：压缩归档与 pruneByTokens
-                // 归档均为 fire-and-forget，链上排队的读-改-写会在 deleteSession 落地后
-                // 把 .archive.json 复活为孤儿文件
-                if (_deletedIds[id]) return Promise.resolve(true);
-                return _readArchiveWithRetry(file, 0).then(function (res) {
-                    // 归档读通道失败（重试后仍拿不到）时整包覆盖会毁掉磁盘上
-                    // 唯一一份归档副本——本批暂存内存 pending（下次成功读到盘后并入一起写），
-                    // 不写盘。调用方 fire-and-forget 不会自己重试，故不能只返回 false 了事。
-                    if (res.status === 'failed') {
-                        console.warn('[SessionStore] 会话归档读取失败（重试 ' + _archiveReadRetries + ' 次仍拿不到），本批暂存待下次追加合并: ' + file);
-                        var pend = _archivePending[file] || (_archivePending[file] = []);
-                        pend.push(msgs);
-                        return false;
-                    }
-                    var existing = [];
-                    if (res.status === 'ok') {
-                        try {
-                            var parsed = JSON.parse(res.text);
-                            if (Array.isArray(parsed.messages)) existing = parsed.messages;
-                        } catch (_) {
-                            // 解析失败：先留 .corrupt 副本（对齐索引/消息文件的损坏保护），
-                            // 再按空档合并——不备份就会在本次整包覆盖后彻底无法恢复
-                            console.warn('[SessionStore] 会话归档 JSON 损坏: ' + file);
-                            try { fs.writeFile(file + '.corrupt-' + Date.now() + '.bak', res.text).catch(function () {}); } catch (_) {}
-                        }
-                    }
-                    // pending 批次（读失败时暂存的更旧批次，按暂存顺序）先于本批、后于盘上已有
-                    var merged = existing;
-                    var pendingBatches = _archivePending[file] || [];
-                    for (var pb = 0; pb < pendingBatches.length; pb++) {
-                        merged = merged.concat(pendingBatches[pb]);
-                    }
-                    merged = merged.concat(msgs);
-                    if (merged.length > maxArchiveMessages) {
-                        merged = merged.slice(merged.length - maxArchiveMessages);
-                    }
-                    var payload = JSON.stringify({ version: 1, sessionId: id, messages: merged });
-                    // 改走既有原子写（.tmp → rename，写盘崩溃不留半截 JSON）；
-                    // 同文件读-改-写已在 _archiveChains 串行化，满足 _atomicWriteJson 的
-                    // 「同一文件原子写须串行」前提。
-                    return _atomicWriteJson(fs, file, payload).then(function (ok) {
-                        if (ok === false) {
-                            console.warn('[SessionStore] 会话归档写入失败（本次追加未落盘）: ' + file);
-                            return false;
-                        }
-                        // 写成功才清 pending（失败时保留，等待下次追加重试合并）
-                        delete _archivePending[file];
-                        return true;
-                    });
-                }).catch(function () { return false; });
-            }
-            var chain = _archiveChains[file] || Promise.resolve();
-            var run = chain.then(_doAppend, _doAppend);
-            // 防止链断裂：吞掉 run 中的错误，由调用方自行处理（对齐 settingsStore 模式）
-            _archiveChains[file] = run.catch(function () {});
-            return run;
+            if (!Array.isArray(olderMessages) || !olderMessages.length) return Promise.resolve(true);
+            return _queueArchive(id, olderMessages, false);
         }
 
-        function loadArchive(id) {
+        // 追加、清空和重试共用一条链。只有初次入链才放入新消息，重试只消费积压内容。
+        function _queueArchive(id, batch, clear, guard) {
+            if (_deletedIds[id]) return Promise.resolve(true);
+            if ((clear && _indexReadFailed) || _hasSessionConflict(id)) return Promise.resolve(false);
+            _writeRevision++;
+            var file = sessionsDir + '/' + id + '.archive.json';
+            var version = clear && _captureDeleteTarget(file, guard);
+            async function write() {
+                if (_deletedIds[id]) return true;
+                var pending = _archivePending[file];
+                if (clear && pending && !version.published && !await version.initial && !await _confirmedMissing(file)) return false;
+                if (clear || !pending) {
+                    pending = _archivePending[file] = { clear: clear, messages: [], attempted: null, sent: 0 };
+                }
+                if (batch) pending.messages = pending.messages.concat(batch);
+                if (pending.clear) {
+                    if (_indexReadFailed || _hasSessionConflict(id)) return false;
+                    // 只有显式清空可执行删除，追加和迁移不得重放清空动作。
+                    if (!(clear ? await _deleteIfPresent(file, version) : await _confirmedMissing(file))) return false;
+                    delete _loadedOriginals[file];
+                    pending.clear = false;
+                }
+                if (pending.messages.length) {
+                    if (!await _appendArchive(id, file, pending)) return false;
+                }
+                delete _archivePending[file];
+                return true;
+            }
+            var chain = _archiveChains[file] || Promise.resolve();
+            var run = chain.then(write).catch(function () { return false; }).finally(function () {
+                if (version && _deleteCaptures[file] === version) delete _deleteCaptures[file];
+            });
+            return _trackWrite(_archiveChains, file, run, function () { return _queueArchive(id); });
+        }
+
+        async function _appendArchive(id, file, pending) {
+            var res = await _readArchiveWithRetry(file, pending);
+            if (res.status === 'failed') {
+                console.warn('[SessionStore] 会话归档读取失败（重试 ' + _archiveReadRetries + ' 次仍拿不到），本批暂存待重试: ' + file);
+                return false;
+            }
+            var known = pending.original || _loadedOriginals[file];
+            var delivered = pending.sent && res.status === 'ok' && res.text === pending.attempted;
+            if (!delivered && known && (pending.original || res.status !== 'missing') &&
+                (res.status !== known.status || res.text !== known.text)) return false;
+            if (pending.readVersion !== undefined) {
+                if (pending.readVersion) {
+                    if (await _captureFileVersion(file) !== pending.readVersion) return false;
+                    res.expectedVersion = pending.readVersion;
+                } else if (res.status !== 'missing' && !known) return false;
+                delete pending.readVersion;
+            }
+            if (known && known.expectedVersion && !delivered && res.status === 'ok') {
+                if (await _captureFileVersion(file) !== known.expectedVersion) return false;
+                res.expectedVersion = known.expectedVersion;
+            }
+            pending.original = res;
+            var existing = [];
+            if (res.status === 'ok') {
+                // 通道报失败时文件可能已落位。只在整份原文与上次提交完全相同时，
+                // 才消去已写入部分，以免对正常重复的同文消息去重。
+                if (delivered) {
+                    _recordSaved(file, res.text);
+                    pending.messages.splice(0, pending.sent);
+                    pending.sent = 0;
+                    pending.attempted = null;
+                    if (!pending.messages.length) return true;
+                }
+                var parsed;
+                try { parsed = JSON.parse(res.text); } catch (_) {}
+                if (parsed && Array.isArray(parsed.messages)) {
+                    existing = parsed.messages;
+                } else {
+                    console.warn('[SessionStore] 会话归档 JSON 损坏: ' + file);
+                    if (!await _preserveCorrupt(file, res.text)) return false;
+                }
+            }
+            var merged = existing.concat(pending.messages);
+            if (merged.length > maxArchiveMessages) merged = merged.slice(merged.length - maxArchiveMessages);
+            pending.attempted = JSON.stringify({ version: 1, sessionId: id, messages: merged });
+            pending.sent = pending.messages.length;
+            var observe = _observePublication(file);
+            var ok = await _atomicWriteJson(fs, file, pending.attempted, res, observe);
+            if (ok) _recordSaved(file, pending.attempted, observe.version);
+            else console.warn('[SessionStore] 会话归档写入失败，暂存待重试: ' + file);
+            return ok !== false;
+        }
+
+        function loadArchive(id, options) {
             if (!fs) return Promise.resolve(null);
             var file = sessionsDir + '/' + id + '.archive.json';
+            var scan = options && options.scan;
+            if (scan && _archivePending[file]) return Promise.resolve(SESSION_READ_FAILED);
+            // 压缩回放与归档写入可同时开始，历史抽屉读取本次追加完成后的记录。
+            if (options && options.afterPending && _archiveChains[file]) {
+                return _archiveChains[file].then(function () { return loadArchive(id); });
+            }
             // 读通道失败返回 __readFailed 哨兵——消费方（read_early_history /
             // 清图引用收集器）不得把「拿不到」当「无归档」，否则挨个谎报「尚无归档」
             // 或在清图时按不完整引用集删文件。
-            // 解析失败（文件在、内容坏了）与通道失败分开——先留
-            // .corrupt-<ts>.bak 备份再返回 null（当无归档）。理由：坏档本来就读不出任何
-            // 消息；若返回哨兵，清图收集器会把整轮引用集判为不完整（null）→ 龄清扫与
-            // 2GB 预算清扫每 30 分钟直接跳过，temp 无界增长（仅 console.warn）。
-            // read_early_history 对坏档报「无归档可读」同样诚实（原文已备份可人工恢复）。
-            return _readTextTri(file).then(function (res) {
+            // 交互读取为损坏原文留副本。图片扫描只读，解析失败时返回哨兵。
+            var version = !scan && _captureFileVersion(file);
+            return _readTextTri(file).then(async function (res) {
+                if (version && res.status === 'ok') res.expectedVersion = await version;
+                if (!scan && !_archivePending[file] && !_loadedOriginals[file] && res.status !== 'failed') {
+                    _loadedOriginals[file] = res;
+                }
                 if (res.status === 'missing') return null;
                 if (res.status !== 'ok') return _readFailedSentinel();
                 try {
                     var parsed = JSON.parse(res.text);
-                    // 合法 JSON 但无 messages 数组：同样无归档可读 → null（不算通道故障）
-                    return Array.isArray(parsed.messages) ? parsed.messages : null;
+                    return Array.isArray(parsed.messages) ? parsed.messages : (scan ? SESSION_READ_FAILED : null);
                 } catch (_) {
+                    if (scan) return SESSION_READ_FAILED;
                     console.warn('[SessionStore] 会话归档 JSON 损坏（已留副本，按无归档处理）: ' + file);
-                    try { fs.writeFile(file + '.corrupt-' + Date.now() + '.bak', res.text).catch(function () {}); } catch (_) {}
+                    try { _preserveCorrupt(file, res.text).catch(function () {}); } catch (_) {}
                     return null;
                 }
             });
@@ -1282,20 +1788,9 @@
         // 记录的一部分）。deleteSession 一直有清归档文件，本入口补上清空路径的同款。
         // 排进 _archiveChains 同一条链：与在途 saveArchive（读-改-写）串行——否则
         // 在途追加会在删除后把文件复活；同时作废该文件的待合并 pending 批次。
-        function clearArchive(id) {
+        function clearArchive(id, guard) {
             if (!fs) return Promise.resolve(false);
-            var file = sessionsDir + '/' + id + '.archive.json';
-            function _doClear() {
-                delete _archivePending[file];
-                if (_deletedIds[id]) return Promise.resolve(true);
-                if (typeof fs.deleteFile !== 'function') return Promise.resolve(true);
-                return fs.deleteFile(file);
-            }
-            var chain = _archiveChains[file] || Promise.resolve();
-            var run = chain.then(_doClear, _doClear);
-            // 防止链断裂：吞掉 run 中的错误，由调用方自行处理（对齐 saveArchive 模式）
-            _archiveChains[file] = run.catch(function () {});
-            return run;
+            return _queueArchive(id, null, true, guard);
         }
 
         return {
@@ -1306,13 +1801,20 @@
             // 为真即整轮 fail-closed（哨兵态下 listSessions() 为空，枚举不到任何会话，
             // 零 task 会返回空引用集，清扫据此会删掉仍被旧会话引用的图）。
             isIndexReadFailed: function () { return _indexReadFailed; },
+            getSessionsDir: function () { return sessionsDir; },
+            canScanImages: function () {
+                return _ready && !_pendingSave && !Object.keys(_retryMessages).length && !Object.keys(_archivePending).length &&
+                    !Object.keys(_deletions).length && !Object.keys(_failedDeletes).length;
+            },
             listSessions: listSessions,
             getSession: getSession,
+            isDeleted: function (id) { return _deletedIds[id] === true; },
             getLastActiveId: getLastActiveId,
             createSession: createSession,
             // 团队会话落点：按**显式 id** 落空会话（id 由 binder 生成，三条 lane 共用一个；
             // controller.adoptSession 第 1 步的能力探测名单见 controller._ENSURE_API_NAMES）
             ensureSession: ensureSession,
+            prepareRemoval: prepareRemoval,
             deleteSession: deleteSession,
             renameSession: renameSession,
             // 会话级 goal：读写索引条目的 goal 字段（与 title 同层）
@@ -1322,12 +1824,15 @@
             save: save,
             load: load,
             flush: flush,
+            flushForMigration: flushForMigration,
+            getWriteRevision: function () { return _writeRevision; },
             // 收口：卸载专用同步兜底（canvasIndex beforeunload 钩子调用）
             flushSync: flushSync,
             // 卸载专用——把挂起的防抖快照同步落盘（bootstrap beforeunload 调用）
             flushSyncNow: flushSyncNow,
             saveNow: saveNow,
             appendTo: appendTo,
+            hasBackgroundAppends: function (id) { return !!_backgroundAppends[id]; },
             saveTokenStats: saveTokenStats,
             loadTokenStats: loadTokenStats,
             savePlan: savePlan,
@@ -1378,5 +1883,6 @@
 
     global.AEEngine = global.AEEngine || {};
     global.AEEngine.createSessionStore = createSessionStore;
+    global.AEEngine.collectChatImgRefs = collectChatImgRefs;
     global.AEEngine.parseLegacySessionMessages = parseLegacyMessages;
 })(window);

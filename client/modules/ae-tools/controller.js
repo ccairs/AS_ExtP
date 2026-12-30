@@ -141,6 +141,8 @@
             return toolRegistry.register({
                 name: def.name,
                 description: def.description,
+                modelDescription: def.modelDescription || '',
+                modelParameterDescriptions: def.modelParameterDescriptions,
                 // 外接短描述分叉：与 bootstrap.registerToolsFromConfig 同款，
                 // 否则 UI 保存/启停后注册条目丢失 buildDescription，外接又拿长文被 2048 截断。
                 buildDescription: (global.AE_LLM && typeof global.AE_LLM._aeBuildExternalDescription === 'function')
@@ -222,6 +224,26 @@
             }
             var original = getAllTools();   // 失败时回滚
             var all = original.slice();
+            // 表单只编辑完整说明。工具和各参数分别沿用未改动部分的模型短文。
+            for (var mi = 0; mi < original.length; mi++) {
+                var previous = original[mi];
+                if (previous.name !== toolDef.name) continue;
+                if (previous.description === toolDef.description && toolDef.modelDescription === undefined && previous.modelDescription !== undefined) {
+                    toolDef = Object.assign({}, toolDef, { modelDescription: previous.modelDescription });
+                }
+                if (previous.modelParameterDescriptions && toolDef.modelParameterDescriptions === undefined) {
+                    var oldProps = (previous.input_schema && previous.input_schema.properties) || {};
+                    var newProps = (toolDef.input_schema && toolDef.input_schema.properties) || {};
+                    var hints = Object.create(null);
+                    Object.keys(previous.modelParameterDescriptions).forEach(function (key) {
+                        if (newProps[key] && JSON.stringify(oldProps[key]) === JSON.stringify(newProps[key])) {
+                            hints[key] = previous.modelParameterDescriptions[key];
+                        }
+                    });
+                    toolDef = Object.assign({}, toolDef, { modelParameterDescriptions: hints });
+                }
+                break;
+            }
             if (oldName && oldName !== toolDef.name) {
                 all = all.filter(function(t) { return t.name !== oldName; });
             }
@@ -431,6 +453,8 @@
                                 toolRegistry.register({
                                     name: tool.name,
                                     description: tool.description,
+                                    modelDescription: tool.modelDescription || '',
+                                    modelParameterDescriptions: tool.modelParameterDescriptions,
                                     // 回滚重注册路径同样保留外接短描述分叉（漏写会让一次失败的
                                     // 启停切换把外接描述退回长文，被客户端 2048 截断）。
                                     buildDescription: (global.AE_LLM && typeof global.AE_LLM._aeBuildExternalDescription === 'function')

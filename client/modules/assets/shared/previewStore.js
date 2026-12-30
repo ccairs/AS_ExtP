@@ -60,9 +60,17 @@
         return (ld && ID_RE.test(i)) ? ld + '/' + i : '';
     }
 
+    // 引用库的版本随重新定位递增。未重新定位的条目沿用 id 目录。
+    function refCoverId(id, revision) {
+        if (!id || !Number.isSafeInteger(revision) || revision <= 0) return id;
+        return String(id) + '--r' + revision;
+    }
+
     // 条目预览图绝对路径。item 需带 id；带 previewFrame.file 时用它，否则用默认名。
     function buildPath(dataDir, lib, item) {
-        var dir = itemDir(dataDir, lib, item && item.id);
+        var id = item && item.id;
+        if (lib === 'asset-refs' && item) id = refCoverId(id, item.coverRevision);
+        var dir = itemDir(dataDir, lib, id);
         if (!dir) return '';
         var f = (item && item.previewFrame && item.previewFrame.file) ? String(item.previewFrame.file) : PREVIEW_FILE;
         // 文件名同样不得含分隔符（记录可能被外部改写）
@@ -79,9 +87,7 @@
         return (typeof toUrl === 'function') ? toUrl(p) : '';
     }
 
-    // 条目预览图的 file:// URL（不要求 previewFrame 字段）：路径由 lib + id 决定，
-    // 文件名缺省即 preview.jpg。引用库的封面即走这条——它没有 AE 截帧记录，
-    // 也就不为封面写索引字段（省掉每条目一次索引写）。
+    // 引用库无 previewFrame 字段，使用封面版本对应目录内的 preview.jpg。
     function coverUrlFor(dataDir, lib, item) {
         var p = buildPath(dataDir, lib, item);
         if (!p) return '';
@@ -168,22 +174,20 @@
     // 注意 capturedAt 字段名是历史遗留，它的值是**合成时间（秒）**而非墙钟时间
     // （aeTools.jsx:5406 `capturedAt: time`，time 即 comp.time）——预览记的是
     // 「这一帧取自合成的哪个时刻」，故直接用它。
-    // 缩图成功后立即删临时帧（不等 tempSweep 的 7 天龄清扫）；失败返回 null 并 warn 一行。
     // deps: { aefs, createImage, createCanvas }（测试注入；默认取 global.AEFS / 浏览器 DOM）
-    function prepareFrame(frame, deps) {
+    async function prepareFrame(frame, deps) {
         deps = deps || {};
         var aefs = deps.aefs || global.AEFS;
         if (!frame || frame.status !== 'success' || !frame.filePath) return Promise.resolve(null);
         if (!aefs || typeof aefs.readImageBase64 !== 'function') return Promise.resolve(null);
-        return Promise.resolve(aefs.readImageBase64(frame.filePath)).then(function (r) {
+        var path = frame.filePath;
+        var cleanup = global.AETempSweep && typeof global.AETempSweep.capturePreviewCleanup === 'function'
+            ? await global.AETempSweep.capturePreviewCleanup(aefs, path, 'ae-tools') : null;
+        return Promise.resolve(aefs.readImageBase64(path)).then(function (r) {
             if (!r || r.success !== true || !r.base64) throw new Error(AEI18n.t('预览帧读取失败'));
             return downscaleToJpeg(r.base64, r.mime, deps);
-        }).then(function (blob) {
-            // 临时帧用完即删（不等 tempSweep 的 7 天龄清扫）；删失败不阻断——tempSweep 兜底
-            try {
-                var dp = aefs.deleteFile(frame.filePath);
-                if (dp && typeof dp.catch === 'function') dp.catch(function () {});
-            } catch (_) {}
+        }).then(async function (blob) {
+            if (cleanup) await cleanup();
             return { blob: blob, time: Number(frame.capturedAt) || 0 };
         }).catch(function (e) {
             console.warn('[previewStore] 预览缩图失败: ' + (e && e.message ? e.message : e));
@@ -208,30 +212,43 @@
     var CANCELED = {};
     var _coverQueue = [];
     var _coverActive = 0;
-    // 暂停闸（由素材引用库注入：「正在滚动」）：true 时不启动新任务，任务留在队列里，
-    // 由 resume() 续跑。滚动期间抽帧/缩图与滚动帧争 CPU 是掉帧的直接来源。
-    var _pauseProvider = null;
+    var _coverIdle = null;
+    var _wakeCoverRetries = null;
+
+    // 同批取消的格子共用一次唤醒，队列排空后由视图重新检查可见性。
+    function _whenCoverIdle() {
+        if (!_coverQueue.length) return Promise.resolve();
+        if (!_coverIdle) _coverIdle = new Promise(function (resolve) { _wakeCoverRetries = resolve; });
+        return _coverIdle;
+    }
+
+    function _readyCover(job) {
+        try { return !job.owner.shouldPause || !job.owner.shouldPause(); }
+        catch (_) { return true; }
+    }
 
     function _pumpCoverQueue() {
-        if (_pauseProvider) {
-            var paused = false;
-            try { paused = !!_pauseProvider(); } catch (_) { paused = false; }
-            if (paused) return;
-        }
         while (_coverActive < COVER_CONCURRENCY && _coverQueue.length) {
-            var job = _coverQueue.shift();
+            var index = _coverQueue.findIndex(_readyCover);
+            if (index < 0) break;
+            let job = _coverQueue.splice(index, 1)[0];
             _coverActive++;
             var p;
             try { p = job.task(); } catch (e) { p = Promise.reject(e); }
             // 失败统一收敛成 null（调用方保持图标态），队列不因单个失败停摆
-            p.then(function (v) { job.resolve(v); }, function () { job.resolve(null); })
+            Promise.resolve(p).then(function (v) { job.resolve(v); }, function () { job.resolve(null); })
                 .then(function () { _coverActive--; _pumpCoverQueue(); });
+        }
+        if (!_coverQueue.length && _wakeCoverRetries) {
+            _wakeCoverRetries();
+            _wakeCoverRetries = null;
+            _coverIdle = null;
         }
     }
 
-    function _enqueueCover(task) {
+    function _enqueueCover(task, owner, isVisible) {
         return new Promise(function (resolve) {
-            _coverQueue.push({ task: task, resolve: resolve });
+            _coverQueue.push({ task: task, resolve: resolve, owner: owner, isVisible: isVisible });
             // 队列超限丢最旧的任务（哨兵 = 取消，不记冷却；调用方保持图标态，下次进视口再试）
             while (_coverQueue.length > COVER_QUEUE_MAX) {
                 _coverQueue.shift().resolve(CANCELED);
@@ -241,24 +258,40 @@
     }
 
     // ── store 工厂 ──
-    // opts: { AEFS, dataDir, lib, createImage, createCanvas, extractFrame }
+    // opts: { AEFS, dataDir, lib, createImage, createCanvas, extractFrame, shouldPause, retryCanceled }
     function createPreviewStore(opts) {
         opts = opts || {};
         var _AEFS = opts.AEFS || global.AEFS;
         var dataDir = opts.dataDir || (global.AEShared && global.AEShared.getDataDir ? global.AEShared.getDataDir().dir : '');
         var lib = String(opts.lib || '');
         var deps = { createImage: opts.createImage, createCanvas: opts.createCanvas };
-        // 暂停闸（可选）：视图侧传入「正在滚动」谓词；为 true 时不启动新任务，
-        // 由返回对象的 resume() 在滚动停止后继续
-        if (typeof opts.shouldPause === 'function') _pauseProvider = opts.shouldPause;
+        var owner = { shouldPause: opts.shouldPause, disposed: false };
+        // 滚动停止时保留视口内的待办任务，取消的条目交由视图按可见性重新触发。
+        function resume() {
+            _coverQueue = _coverQueue.filter(function (job) {
+                if (job.owner !== owner) return true;
+                if (!owner.disposed) {
+                    if (!opts.retryCanceled || !job.isVisible) return true;
+                    try { if (job.isVisible()) return true; } catch (_) { return true; }
+                }
+                job.resolve(CANCELED);
+                return false;
+            });
+            _pumpCoverQueue();
+        }
+        function dispose() {
+            owner.disposed = true;
+            owner.shouldPause = null;
+            resume();
+        }
         // 抽帧通道：默认走 Bridge（AEShared.extractVideoFrame），测试可注入
         var _extractFrame = opts.extractFrame || null;
 
         function _dir(id) { return itemDir(dataDir, lib, id); }
-        var _coverInflight = {};   // itemId → 在途/已成功的封面 Promise（见 ensureVideoCover）
+        var _coverInflight = Object.create(null);
         // 失败冷却表（条目 id → 最近失败时刻）：在途表只表示「有请求在跑/已成功」，
         // 冷却期内的重复询问直接返回 null，不排进队列。取消（队列丢弃）不记冷却。
-        var _retryAt = {};
+        var _retryAt = Object.create(null);
         function _cooling(itemId) {
             var t = _retryAt[itemId];
             return !!t && (Date.now() - t) < FAIL_RETRY_MS;
@@ -295,135 +328,133 @@
                 });
         }
 
-        // 删单个条目的预览目录（先删文件再 rmdir——AEFS.rmdir 非递归、只接受空目录）。
-        // 返回「本次是否确实删掉了东西」：文件删成功或目录 rmdir 成功都算成功；两者都失败
-        // 才返回 false（gc 的 failed 列表据此才有意义——恒 true 会让失败被吞成假成功）。
-        function deleteOne(id) {
+        var panelIo = global.AEFS;
+        function canDelete() {
+            var active = global.AEAssetsShared && global.AEAssetsShared.assetCleanupActive;
+            return !owner.disposed && panelIo === global.AEFS && !!active && active(_AEFS, dataDir);
+        }
+
+        async function capturePreview(id) {
             var dir = _dir(id);
-            if (!dir) return Promise.resolve(false);
-            if (!_AEFS || typeof _AEFS.deleteFile !== 'function') return Promise.resolve(false);
-            var fileOk = false;
-            return Promise.resolve()
-                .then(function () { return _AEFS.deleteFile(dir + '/' + PREVIEW_FILE); })
-                .then(function (r) { fileOk = (r !== false); }, function () { fileOk = false; })
-                .then(function () {
-                    if (typeof _AEFS.rmdir !== 'function') return false;
-                    try { return _AEFS.rmdir(dir); } catch (_) { return false; }
-                })
-                .then(function (dirOk) { return !!(dirOk !== false || fileOk); },
-                    function () { return fileOk; });
+            if (!dir || !canDelete()) return null;
+            var file = dir + '/' + PREVIEW_FILE;
+            try {
+                var version = await _AEFS.realpathAsync(file, { fileVersion: true });
+                if (typeof version === 'string' && version) return { dir: dir, file: file, version: version };
+            } catch (_) {}
+            return null;
         }
 
-        // 视频封面：磁盘命中直接给 URL；没有则排队抽帧。返回 URL 或 null（调用方据此
-        // 保持图标态）。同一条目在途只抽一次——格子滚动重渲染会反复问同一批条目。
-        // 失败不留在途表并记冷却（见 FAIL_RETRY_MS），成功留着（省掉重复 exists 往返）。
-        function ensureVideoCover(itemId, videoPath) {
-            var dir = _dir(itemId);
-            var url = coverUrlFor(dataDir, lib, { id: itemId });
-            if (!dir || !url || !videoPath) return Promise.resolve(null);
-            if (_coverInflight[itemId]) return _coverInflight[itemId];
-            var dst = dir + '/' + PREVIEW_FILE;
-            var canceled = false;
-            var cooled = false;
-            var p = Promise.resolve()
-                .then(function () { return _AEFS.exists(dst); })
-                .then(function (has) {
-                    if (has === true) return true;       // 磁盘命中优先于冷却（缓存可能已由别的入口写入）
-                    if (_cooling(itemId)) { cooled = true; return false; }   // 冷却拒绝不算新的失败
-                    var ex = _extractFrame || (global.AEAssetsShared && global.AEAssetsShared.extractVideoFrame);
-                    // 通道缺失（老面板/测试桩）→ 无封面，不假装成功
-                    if (typeof ex !== 'function') return false;
-                    return _enqueueCover(function () { return ex(videoPath, dst, COVER_MAX_WIDTH); })
-                        .then(function (v) {
-                            if (v === CANCELED) { canceled = true; return false; }
-                            return v;
-                        });
-                })
-                .then(function (ok) { return ok ? url : null; }, function () { return null; });
-            _coverInflight[itemId] = p;
-            p.then(function (u) {
-                if (!u) { delete _coverInflight[itemId]; if (!canceled && !cooled) _markFailed(itemId); }
-            }, function () {
-                delete _coverInflight[itemId];
-                if (!canceled && !cooled) _markFailed(itemId);
-            });
-            return p;
-        }
-
-        // 图片缩略图：源图在面板侧解码后缩到 MAX_WIDTH 落成同目录 preview.jpg。
-        // 网格缩略图直接挂原图会整批解码（序列帧首帧常见 4K PNG，实测滚动帧间隔 100ms+），
-        // 故大图一律先降采样缓存；命中磁盘直接给 URL，未命中走缩图队列（并发同封面闸）。
-        // 与视频封面共用一个落点与在途表口径：同一条目同时只会产出一张 preview.jpg。
-        var _imageCoverInflight = {};   // itemId → 在途/已成功的缩略图 Promise
-        function ensureImageCover(itemId, srcPath) {
-            var dir = _dir(itemId);
-            var url = coverUrlFor(dataDir, lib, { id: itemId });
-            if (!dir || !url || !srcPath) return Promise.resolve(null);
-            if (_imageCoverInflight[itemId]) return _imageCoverInflight[itemId];
-            var dst = dir + '/' + PREVIEW_FILE;
-            var canceled = false;
-            var cooled = false;
-            var p = Promise.resolve()
-                .then(function () { return _AEFS.exists(dst); })
-                .then(function (has) {
-                    if (has === true) return true;       // 磁盘命中优先于冷却
-                    if (_cooling(itemId)) { cooled = true; return false; }   // 冷却拒绝不算新的失败
-                    if (!_AEFS || typeof _AEFS.readImageBase64 !== 'function') return false;
-                    return _enqueueCover(function () {
-                        return Promise.resolve(_AEFS.readImageBase64(srcPath)).then(function (r) {
-                            if (!r || r.success !== true || !r.base64) throw new Error(AEI18n.t('源图读取失败'));
-                            return downscaleToJpeg(r.base64, r.mime, deps);
-                        }).then(function (blob) {
-                            return savePrepared({ blob: blob, time: 0 }, itemId);
-                        }).then(function (rec) { return !!rec; });
-                    }).then(function (v) {
-                        if (v === CANCELED) { canceled = true; return false; }
-                        return v;
-                    });
-                })
-                .then(function (ok) { return ok ? url : null; }, function () { return null; });
-            _imageCoverInflight[itemId] = p;
-            p.then(function (u) {
-                if (!u) { delete _imageCoverInflight[itemId]; if (!canceled && !cooled) _markFailed(itemId); }
-            }, function () {
-                delete _imageCoverInflight[itemId];
-                if (!canceled && !cooled) _markFailed(itemId);
-            });
-            return p;
-        }
-
-        // 载入期回收：删掉预览根下不在保留集合内的条目目录。
-        // 保留集合由调用方给出（存活 ∪ 已归档的条目 id），故不依赖各删除路径是否挂全——
-        // 崩溃中断的删除、cleanMissing、missing 分支的归档、addMeta 覆盖旧 id、
-        // _dedupById 重发 id、索引损坏后重建，都由这里兜住。
-        function gc(keepIds) {
-            var ld = libDir(dataDir, lib);
-            if (!ld || !_AEFS || typeof _AEFS.listDirsAsync !== 'function') {
-                return Promise.resolve({ removed: 0, failed: [] });
+        async function removePreview(target) {
+            if (!target || !canDelete()) return false;
+            try {
+                if (await _AEFS.deleteFile(target.file, { strict: true, expectedVersion: target.version }) !== true) return false;
+            } catch (_) { return false; }
+            if (canDelete() && _AEFS.rmdir) {
+                try { await _AEFS.rmdir(target.dir, { strict: true }); } catch (_) {}
             }
-            var keep = {};
-            var list = Array.isArray(keepIds) ? keepIds : [];
-            for (var i = 0; i < list.length; i++) keep[String(list[i])] = true;
-            return Promise.resolve(_AEFS.listDirsAsync(ld)).then(function (dirs) {
-                var names = Array.isArray(dirs) ? dirs : [];
-                var removed = 0;
-                var failed = [];
-                return names.reduce(function (chain, name) {
-                    return chain.then(function () {
-                        var n = String(name);
-                        if (keep[n] || !ID_RE.test(n)) return;   // 保留中 / 非条目目录名（不动）
-                        return deleteOne(n).then(function (ok) {
-                            if (ok) removed++;
-                            else failed.push(n);
-                        });
-                    });
-                }, Promise.resolve()).then(function () {
-                    return { removed: removed, failed: failed };
+            return true;
+        }
+
+        var generated = lib === 'presets' ? /^pr_\d{13}_[a-z0-9]{1,8}$/i :
+            lib === 'project-assets' ? /^pa_\d{13}_[a-z0-9]{1,8}$/i : /^ref_\d{13}_[a-z0-9]{1,8}(?:--r\d+)?$/i;
+
+        async function deleteOne(id, manifest, items) {
+            var target = await capturePreview(id);
+            if (!target) return false;
+            if (manifest) {
+                if (!generated.test(id) || !Array.isArray(items) || items.some(function (it) {
+                    return !it || typeof it.id !== 'string' || it.id.toLowerCase() === id.toLowerCase();
+                })) return false;
+                var scope = await global.AEAssetsShared.prepareManifestCleanup(_AEFS, dataDir, manifest, items);
+                if (!scope || !await scope.current()) return false;
+            }
+            return removePreview(target);
+        }
+
+        // 每个版本独立去重、冷却和写盘。队列取消不算失败，视图可等队列排空后再请求。
+        function _ensureCover(itemId, revision, isVisible, produce) {
+            var key = lib === 'asset-refs' ? refCoverId(itemId, revision) : itemId;
+            var dir = _dir(key);
+            var url = coverUrlFor(dataDir, lib, { id: key });
+            if (owner.disposed || !dir || !url) return Promise.resolve(null);
+            if (_coverInflight[key]) return _coverInflight[key];
+            var dst = dir + '/' + PREVIEW_FILE;
+            var cooled = false;
+            var p = Promise.resolve()
+                .then(function () { return _AEFS.exists(dst); })
+                .then(function (has) {
+                    if (owner.disposed) return CANCELED;
+                    if (has === true) return true;
+                    if (_cooling(key)) { cooled = true; return false; }
+                    return _enqueueCover(function () { return produce(key, dst); }, owner, isVisible);
+                })
+                .catch(function () { return null; })
+                .then(function (result) {
+                    if (result && result !== CANCELED) return url;
+                    delete _coverInflight[key];
+                    if (result === CANCELED) {
+                        return opts.retryCanceled && !owner.disposed ? { retryWhenIdle: _whenCoverIdle() } : null;
+                    }
+                    if (!cooled) _markFailed(key);
+                    return null;
                 });
-            }).catch(function () {
-                // 列目录失败不抛：GC 是机会式清扫，不能阻断 load
-                return { removed: 0, failed: [] };
+            _coverInflight[key] = p;
+            return p;
+        }
+
+        function ensureVideoCover(itemId, videoPath, revision, isVisible) {
+            if (!videoPath) return Promise.resolve(null);
+            return _ensureCover(itemId, revision, isVisible, function (key, dst) {
+                var ex = _extractFrame || (global.AEAssetsShared && global.AEAssetsShared.extractVideoFrame);
+                if (typeof ex !== 'function') return false;
+                return ex(videoPath, dst, COVER_MAX_WIDTH);
             });
+        }
+
+        // 序列首帧按需降采样，缩图任务与视频抽帧共用并发上限。
+        function ensureImageCover(itemId, srcPath, revision, isVisible) {
+            if (!srcPath) return Promise.resolve(null);
+            return _ensureCover(itemId, revision, isVisible, function (key) {
+                if (!_AEFS || typeof _AEFS.readImageBase64 !== 'function') return false;
+                return Promise.resolve(_AEFS.readImageBase64(srcPath)).then(function (r) {
+                    if (!r || r.success !== true || !r.base64) throw new Error(AEI18n.t('源图读取失败'));
+                    return downscaleToJpeg(r.base64, r.mime, deps);
+                }).then(function (blob) {
+                    return savePrepared({ blob: blob, time: 0 }, key);
+                });
+            });
+        }
+
+        // 载入期只回收索引不再持有的预览，归档条目也参与保留。
+        async function gc(keepIds, manifest, items) {
+            var result = { removed: 0, failed: [] };
+            var ld = libDir(dataDir, lib);
+            if (!ld || !canDelete() || typeof _AEFS.listDirsAsync !== 'function') return result;
+            var keep = Object.create(null);
+            if (!Array.isArray(keepIds) || keepIds.some(function (id) { return typeof id !== 'string' || !ID_RE.test(id); })) {
+                return result;
+            }
+            for (var id of keepIds) keep[id.toLowerCase()] = true;
+            var scope = manifest && await global.AEAssetsShared.prepareManifestCleanup(_AEFS, dataDir, manifest, items);
+            if (manifest && !scope) return result;
+            var dirs;
+            try { dirs = await _AEFS.listDirsAsync(ld); } catch (_) { return result; }
+            if (!Array.isArray(dirs) || !canDelete()) return result;
+            var names = dirs.filter(function (n) {
+                return typeof n === 'string' && generated.test(n) && !keep[n.toLowerCase()];
+            });
+            var targets = [];
+            for (var i = 0; i < names.length; i += 8) {
+                if (!canDelete()) return result;
+                targets.push(...await Promise.all(names.slice(i, i + 8).map(capturePreview)));
+            }
+            for (var j = 0; j < names.length && canDelete(); j++) {
+                if (scope && !await scope.current()) break;
+                if (await removePreview(targets[j])) result.removed++;
+                else result.failed.push(names[j]);
+            }
+            return result;
         }
 
         return {
@@ -434,8 +465,8 @@
             ensureImageCover: ensureImageCover,
             deleteOne: deleteOne,
             gc: gc,
-            // 滚动停止后恢复被暂停的队列（与 shouldPause 成对；未提供时是空操作）
-            resume: function () { _pumpCoverQueue(); }
+            resume: resume,
+            dispose: dispose
         };
     }
 
@@ -447,6 +478,7 @@
     global.AEAssetsShared.previewPathFor = buildPath;
     global.AEAssetsShared.previewUrlFor = buildUrl;
     global.AEAssetsShared.coverUrlFor = coverUrlFor;
+    global.AEAssetsShared.refCoverId = refCoverId;
     global.AEAssetsShared.downscaleToJpeg = downscaleToJpeg;
     global.AEAssetsShared.captureCurrentFrame = captureCurrentFrame;
     global.AEAssetsShared.preparePreviewFrame = prepareFrame;

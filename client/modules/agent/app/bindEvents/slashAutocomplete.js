@@ -1,12 +1,10 @@
 // 斜杠命令自动补全
 // 从 app/main.js 的 bindEvents 闭包拆出：
-//   - 工厂接收 agentInput + 两个惰性回调（renderCodeChipOverlay / updatePreviewParticleBrightness）
 //   - _slashHideTimer（失焦延迟隐藏）由本模块内部管理
 (function (global) {
     function createSlashAutocomplete(opts) {
         var agentInput = opts.agentInput;
         var renderCodeChipOverlay = opts.renderCodeChipOverlay || function () {};
-        var updatePreviewParticleBrightness = opts.updatePreviewParticleBrightness || function () {};
         var _slashHideTimer = null;
 
         var slashAutocomplete = document.createElement('div');
@@ -128,7 +126,7 @@
             hideAutocomplete();
             agentInput.focus();
             renderCodeChipOverlay();
-            updatePreviewParticleBrightness();
+            if (typeof global.aeBeep === 'function') global.aeBeep('select');
             // 命令名补全且带出了分隔符（如 `/go ` → `/goal `）时，直接接着展示该命令的
             // 参数补全，少按一次键就能看到 edit/pause/…（无参数表的命令保持收起）。
             if (!isParamItem && newVal.charAt(newVal.length - 1) === ' ') {

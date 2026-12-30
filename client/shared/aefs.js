@@ -33,8 +33,7 @@
 //   ① 拒 %（URL 编码攻击，合法路径无需编码）
 //   ② 控制字符 + 引号
 //   ③ . 和 .. 段边界检测
-//   ④ 绝对路径 + 压缩连续斜杠；唯一例外=已登记的数据根 UNC 本身及其子路径
-// （登记见 setAllowedUncRoot / dataDir.js）
+//   ④ 绝对路径 + 压缩连续斜杠，UNC 仅接受已登记的数据根、迁移目标和宿主指针
 //   ⑤ DOS 设备名（全路径段，去扩展名）
 // _safeForDelete — deleteFile/rmdir/removeDirRecursive 共用白名单命名空间
 //   skills/memories/ae-tools/agent/temp/scripts/workflows/comfyui/_comfyui_output
@@ -207,10 +206,12 @@
   // ── 数据根 UNC 白名单 ────────────────────────
   // 企业域环境 %APPDATA% 常被重定向到文件服务器，数据根变成 UNC（\\server\share\...）；
   // _checkPath 只认盘符路径时，记忆/技能/素材索引/会话缓存全部静默写不进去。
-  // 放行面最小化：仅「数据根 UNC 本身及其子路径」，其余 UNC 一律照旧拒绝。
+  // 数据根和迁移目标只允许各自的子树。重定向的默认目录单独保留宿主指针写入。
   // 单点真相源：dataDir.js 解析出实际数据根后经 setAllowedUncRoot() 登记（唯一写入方），
   // 面板侧读取走 getAllowedUncRoot()；bridge 侧由面板经 POST /api/set-data-dir 同步。
   var _allowedUncRoot = '';
+  var _defaultUncRoot = '';
+  var _migrationUncRoot = '';
 
   // UNC 判定 + 规范化（\\server\share\x 与 //server/share/x 等价两种写法）：
   //   统一正斜杠、小写、压缩斜杠、去尾斜杠 → //server/share/x；尾部无斜杠为根形态。
@@ -241,12 +242,43 @@
 
   function getAllowedUncRoot() { return _allowedUncRoot; }
 
+  // 默认根来自 CEP userData 或宿主 APPDATA，切换活动目录不改变指针位置。
+  function setDefaultUncRoot(root) {
+    var norm = _normUncPath(root);
+    _defaultUncRoot = /\/adobe\/cep\/extensions\/as_extp$/.test(norm) && _depthOk(root, 6) ? norm : '';
+  }
+
+  // 仅同步迁移范围，不切换活动目录。清除时本地立即收回，登记时等 Bridge 确认。
+  async function setMigrationUncRoot(root) {
+    var norm = _normUncPath(root);
+    if (root !== '') {
+      if (!/\/as_extp$/.test(norm) || !_depthOk(root, 4)) return false;
+      var previous = _migrationUncRoot;
+      try {
+        _migrationUncRoot = norm;
+        if (!isDataDirSafe(root) || !_safeForDelete(root) || _isSensitivePath(root)) return false;
+      } finally {
+        _migrationUncRoot = previous;
+      }
+    } else {
+      _migrationUncRoot = '';
+    }
+    try {
+      if (typeof Bridge === 'undefined' || typeof Bridge.setMigrationUncRoot !== 'function') return false;
+      if (!await Bridge.setMigrationUncRoot(root)) return false;
+      _migrationUncRoot = norm;
+      return true;
+    } catch (_) { return false; }
+  }
+
   // 路径是否等于允许根或以「根 + '/'」开头（大小写不敏感；比较用规范化形态）
   function _isUnderAllowedUncRoot(p) {
-    if (!_allowedUncRoot) return false;
     var norm = _normUncPath(p);
     if (!norm) return false;
-    return norm === _allowedUncRoot || norm.indexOf(_allowedUncRoot + '/') === 0;
+    if (_allowedUncRoot && (norm === _allowedUncRoot || norm.indexOf(_allowedUncRoot + '/') === 0)) return true;
+    if (_migrationUncRoot && (norm === _migrationUncRoot || norm.indexOf(_migrationUncRoot + '/') === 0)) return true;
+    return !!_defaultUncRoot && norm.startsWith(_defaultUncRoot + '/') &&
+      /^data-dir\.txt(?:\.tmp(?:-[a-z0-9]+_[a-z0-9]+)?)?$/.test(norm.slice(_defaultUncRoot.length + 1));
   }
 
   // 路径安全校验（防穿越 / 注入 / 空 / 非字符串）
@@ -310,7 +342,7 @@
         return _rejectPath(p, 'file:/// 形态非法');
       }
     } else if (_isUnderAllowedUncRoot(p)) {
-      // 数据根 UNC 白名单：仅 setAllowedUncRoot 登记的数据根本身/子路径。
+      // UNC 数据根、迁移目标和宿主指针的登记范围由 _isUnderAllowedUncRoot 判定。
       // 用原始 p 判定——上面的 cleaned 已把 //server 压成 /server，无法与
       // 单斜杠盘根相对路径（\server\share）区分，会误放行非 UNC 路径。
       // ①②③（% / 控制字符 / 引号 / . 与 .. 段）已先行执行，UNC 放行不豁免。
@@ -365,33 +397,28 @@
   function _canStat()  { return _hasCepFs() && typeof window.cep.fs.stat === 'function'; }
   function _canRmdir() { return _hasCepFs() && typeof window.cep.fs.rmdir === 'function'; }
 
-  // cep.fs 回退写一律走**原子写**（临时件 + rename），与桥侧 .part 语义对齐。
-  // 背景：桥侧写是 .part+rename（盘满时旧文件完好并如实 500），但 5xx 不在 4xx 白名单里 →
-  // 面板把它当「通道失败」落本回退通道，而 cep.fs.writeFile 是「先截断再写」——盘满时写不进去、
-  // 旧内容也没了（旧的记忆/会话/配置被清成半截）。临时件命名对齐 bridge 的拷贝族
-  //（<名>.<ts>-<seq>-<rand>.part）：/fs/list 会隐藏、桥的陈旧清扫（>24h）会回收，不留可见垃圾。
-  // cep.fs.rename 不可用或 rename 失败 → 清理临时件后回退直写（可用性优先；直写只在 rename 通道
-  // 坏时残留截断风险）。
+  // 元数据写入须能在同一目录改名；不确定临时路径是否空闲时保留原件。
   var _atomicSeq = 0;
-  function _atomicTempPath(fp) {
-    return fp + '.' + Date.now() + '-' + (++_atomicSeq) + '-' + Math.random().toString(36).slice(2, 10) + '.part';
+  function _atomicTempPath(fp, atomic) {
+    var unique = Date.now() + '-' + (++_atomicSeq) + '-' + Math.random().toString(36).slice(2, 10);
+    return atomic ? fp + '.recovery-' + unique : fp + '.' + unique + '.part';
   }
-  function _writeCepFsAtomic(fp, data, encoding) {
+  function _writeCepFsAtomic(fp, data, encoding, atomic) {
     if (!_canRename()) {
+      if (atomic) return false;
       var r0 = window.cep.fs.writeFile(fp, data, encoding);
       return !!(r0 && r0.err === 0);
     }
-    var tmp = _atomicTempPath(fp);
-    var w = window.cep.fs.writeFile(tmp, data, encoding);
-    if (!w || w.err !== 0) {
-      try { window.cep.fs.deleteFile(tmp); } catch (_) {}
-      return false;   // 内容没落盘 → 目标文件保持旧内容（这正是原子写的意义）
+    var tmp = _atomicTempPath(fp, atomic);
+    if (atomic || _canStat()) {
+      if (!_canStat()) return false;
+      var state = window.cep.fs.stat(tmp);
+      if (!state || state.err !== _cepNotFoundCode()) return false;
     }
+    var w = window.cep.fs.writeFile(tmp, data, encoding);
+    if (!w || w.err !== 0) return false;
     var rn = window.cep.fs.rename(tmp, fp);
-    if (rn && rn.err === 0) return true;
-    try { window.cep.fs.deleteFile(tmp); } catch (_) {}
-    var r2 = window.cep.fs.writeFile(fp, data, encoding);
-    return !!(r2 && r2.err === 0);
+    return !!(rn && rn.err === 0);
   }
   function _hasCS() {
     try { return typeof CSInterface !== 'undefined'; }
@@ -428,7 +455,7 @@
     for (var i = 0; i < SAFE_NAMESPACES.length; i++) {
       var ns = SAFE_NAMESPACES[i].toLowerCase();
       var slashNs = '/' + ns;
-      var idx = fwd.indexOf(slashNs);
+      var idx = fwd.lastIndexOf(slashNs);
       if (idx !== -1 && (fwd.indexOf(slashNs + '/') !== -1 || idx === fwd.length - ns.length - 1)) {
         return true;
       }
@@ -776,15 +803,30 @@
     return null;
   }
 
-  function writeFileSync(path, content) {
+  function _exclusiveWriteAllowed(path, opts) {
+    if (!_depthOk(path, 2) || _isSensitivePath(path)) return false;
+    var peer = opts.peer;
+    return !peer || (opts.probe === true && _checkPath(peer) && _safeForDelete(peer)
+      && _depthOk(peer, 2) && !_isSensitivePath(peer));
+  }
+
+  function writeFileSync(path, content, opts) {
     if (!_checkPath(path)) return false;
     if (!_safeForDelete(path)) return false;
     if (_isSensitivePath(path)) { _lastError = '安全拒绝: 敏感路径 — ' + path; console.warn('[AEFS] ' + _lastError); return false; }
     if (content === null || content === undefined) return false;
     var fp = _toWin(path);
     var bridgeAvailable = _bridgeOkSync();
+    var atomic = !!(opts && opts.atomic);
+    if (atomic && !_depthOk(path, 2)) return false;
+    if (opts && (opts.exclusive || opts.probe || Object.prototype.hasOwnProperty.call(opts, 'expectedContent'))) {
+      if (!_exclusiveWriteAllowed(path, opts)) return false;
+      if (bridgeAvailable && Bridge.writeFile && Bridge.writeFile(fp, content, opts) === true) return true;
+      _lastError = (bridgeAvailable ? 'Bridge 条件写入失败: ' : 'Bridge 暂时无法验证写入: ') + path;
+      return false;
+    }
     if (bridgeAvailable) {
-      if (Bridge.writeFile(fp, content)) return true;
+      if (Bridge.writeFile(fp, content, opts) === true) return true;
       // Bridge 4xx「真拒绝」（403 symlink 逃逸/敏感路径/命名空间）：明确失败，
       // 不回退 cep.fs——否则绕过 bridge 的 symlink 解析防护本地直写（同步面）。
       // 网络异常/5xx（getLastSyncRejection 为 null）仍照旧回退 cep.fs；
@@ -814,7 +856,7 @@
             return false;
           }
         }
-        if (_writeCepFsAtomic(fp, content, _getEncoding())) return true;
+        if (_writeCepFsAtomic(fp, content, _getEncoding(), atomic)) return true;
       } catch (_) {}
     }
     _lastError = 'writeFileSync 全部通道失败: ' + path + ' (Bridge=' + bridgeAvailable + ', cep.fs=' + canCepWrite + ')';
@@ -1086,10 +1128,13 @@
     return [];
   }
 
-  function rmdirSync(path) {
+  function rmdirSync(path, opts) {
     if (!_checkPath(path)) return false;
     if (!_safeForDelete(path)) return false;
     if (!_depthOk(path, 2)) return false;
+    if (opts && opts.strict) {
+      return !_isSensitivePath(path) && !!(_bridgeOkSync() && Bridge.rmdir && Bridge.rmdir(_toWin(path), opts) === true);
+    }
     if (_bridgeOkSync()) {
       if (Bridge.rmdir(_toWin(path))) return true;
       // 4xx 真拒绝不回退（防 bridge 拒绝的删除被 cep.fs 本地执行绕过）；
@@ -1590,23 +1635,30 @@
    * @param {string} content — 文件内容
    * @returns {Promise<boolean>}
    */
-  function writeFile(path, content) {
+  function writeFile(path, content, opts) {
     if (!_checkPath(path)) return Promise.resolve(false);
     if (!_safeForDelete(path)) return Promise.resolve(false);
     if (content === null || content === undefined) return Promise.resolve(false);
-    return _writeFileNormal(path, content);
+    if (opts && (opts.exclusive || opts.probe || Object.prototype.hasOwnProperty.call(opts, 'expectedContent'))) {
+      if (!_exclusiveWriteAllowed(path, opts) || !_bridgeOk() || !Bridge.writeFileAsync) return Promise.resolve(false);
+      return Bridge.writeFileAsync(_toWin(path), content, opts).then(function (ok) { return ok === true; }, function () { return false; });
+    }
+    var atomic = !!(opts && opts.atomic);
+    if (atomic && (!_depthOk(path, 2) || _isSensitivePath(path))) return Promise.resolve(false);
+    return _writeFileNormal(path, content, atomic);
   }
 
   // writeFile 的常规通道链（bridge → cep.fs/ES 回退）
-  function _writeFileNormal(path, content) {
+  function _writeFileNormal(path, content, atomic) {
     if (_bridgeOk() && typeof Bridge.writeFileAsync === 'function') {
       // 异步 XHR，不阻塞主线程；Bridge 不可用/失败时走 _writeFileFallback
-      return Bridge.writeFileAsync(_toWin(path), content).then(function (bRes) {
+      return Bridge.writeFileAsync(_toWin(path), content, atomic ? { atomic: true } : undefined).then(function (bRes) {
         // Bridge 4xx「真拒绝」：403 symlink 逃逸/敏感路径/命名空间。
         // 明确失败（记 _lastError），不回退 cep.fs——否则绕过 bridge 的 symlink 解析防护本地直写。
         // 审计：bodyLimit（413/readBody 超限 400）内容未落盘，非业务真拒绝 → 继续回退
         // 目标不是 UTF-8（GBK）——桥拒绝按 UTF-8 覆盖，这里改走 ES 按原编码写回
         if (bRes && typeof bRes === 'object' && bRes.code === 'TARGET_NOT_UTF8') {
+          if (atomic) return false;
           return _writeViaEsGbk(path, content).then(function (m) { return m === 'written'; });
         }
         if (bRes && typeof bRes === 'object' && bRes.__bridgeRejected && !bRes.bodyLimit) {
@@ -1616,10 +1668,10 @@
         }
         if (bRes === true) return true;
         // false = 通道失败（网络异常/5xx）→ 回退 cep.fs/ExtendScript
-        return _writeFileFallback(path, content);
+        return _writeFileFallback(path, content, atomic);
       });
     }
-    return _writeFileFallback(path, content);
+    return _writeFileFallback(path, content, atomic);
   }
 
   // LLM 专用写文件：可写任意非系统绝对路径（不强制命名空间白名单），供 writeFile 工具 → /fs/write-llm。
@@ -1666,7 +1718,7 @@
   }
 
   // writeFile 的 cep.fs / ExtendScript 回退通道（Bridge 不可用或 Bridge 失败时）
-  function _writeFileFallback(path, content) {
+  function _writeFileFallback(path, content, atomic) {
     return new Promise(function (resolve) {
       if (_isSensitivePath(path)) {
         _lastError = '安全拒绝: 敏感路径 — ' + path;
@@ -1696,7 +1748,9 @@
 
           // 写文件：cep.fs 优先，不行切 ExtendScript
           if (_canWrite()) {
-            resolve(_writeCepFsAtomic(fp, content, _getEncoding()));
+            resolve(_writeCepFsAtomic(fp, content, _getEncoding(), atomic));
+          } else if (atomic) {
+            resolve(false);
           } else {
             console.warn('[AEFS] writeFile cep.fs.writeFile 不可用，切 ExtendScript');
             _writeFileES(fp, content).then(resolve);
@@ -2006,7 +2060,7 @@
    * @param {string} path — 绝对路径
    * @returns {Promise<{ok:boolean, method?:string, reason?:string}>}
    */
-  function deleteFileToRecycle(path) {
+  function deleteFileToRecycle(path, opts) {
     if (!_checkPath(path)) return Promise.resolve({ ok: false, reason: 'invalid path' });
     if (!_safeForDelete(path)) return Promise.resolve({ ok: false, reason: 'not in safe namespace' });
     if (!_depthOk(path, 2)) { _lastError = '安全拒绝: 路径深度不足 — ' + path; return Promise.resolve({ ok: false, reason: 'depth' }); }
@@ -2014,7 +2068,7 @@
       _lastError = 'deleteFileToRecycle 桥不可用: ' + path;
       return Promise.resolve({ ok: false, reason: 'bridge unavailable' });
     }
-    var _bp = Bridge.deleteFileRecycleAsync(_toWin(path));
+    var _bp = Bridge.deleteFileRecycleAsync(_toWin(path), opts);
     return _bp.then(function (res) {
       if (res && res.ok) return { ok: true, method: res.method || 'recyclebin' };
       var _rej = _bridgeAsyncRejection('delete', _bp);
@@ -2022,15 +2076,37 @@
     }, function () { return { ok: false, reason: 'channel failure' }; });
   }
 
-  function deleteFile(path) {
+  function _checkedCopyPaths(copy) {
+    if (!copy || !copy.version || !copy.manifestVersion) return null;
+    for (var file of [copy.path, copy.manifest]) {
+      if (!_checkPath(file) || !_safeForDelete(file) || !_depthOk(file, 2) || _isSensitivePath(file)) return null;
+    }
+    return { path: _toWin(copy.path), version: copy.version,
+      manifest: _toWin(copy.manifest), manifestVersion: copy.manifestVersion };
+  }
+
+  function deleteFile(path, opts) {
     if (!_checkPath(path)) return Promise.resolve(false);
     if (!_safeForDelete(path)) return Promise.resolve(false);
     if (!_depthOk(path, 2)) { _lastError = '安全拒绝: 路径深度不足 — ' + path; console.warn('[AEFS] deleteFile ' + _lastError); return Promise.resolve(false); }
+    if (opts && opts.exportTarget !== undefined) {
+      var target = opts.exportTarget;
+      if (opts.strict !== true || opts.copiedTo !== undefined || !opts.expectedVersion || !target || !target.version ||
+          !_checkPath(target.path) || !_safeForDelete(target.path) || !_depthOk(target.path, 2) ||
+          _isSensitivePath(target.path)) return Promise.resolve(false);
+      opts = { strict: true, expectedVersion: opts.expectedVersion, exportTarget: { path: _toWin(target.path), version: target.version } };
+    }
+    if (opts && opts.copiedTo !== undefined) {
+      var copy = _checkedCopyPaths(opts.copiedTo);
+      if (opts.strict !== true || !opts.expectedVersion || !copy) return Promise.resolve(false);
+      opts = { strict: true, expectedVersion: opts.expectedVersion, copiedTo: copy };
+    }
     if (_bridgeOk()) {
       // 异步 XHR，不阻塞主线程；Bridge 不可用/失败时返回 false，走下方 cep.fs / ExtendScript 回退
       // 捕获 promise 经 per-seq 二分（并发同 method 不交叉污染）
-      var _bp = Bridge.deleteFileAsync(_toWin(path));
+      var _bp = Bridge.deleteFileAsync(_toWin(path), opts);
       return _bp.then(function (bOk) {
+        if (opts && opts.strict) return bOk === true;
         if (bOk) return true;
         // Bridge 4xx「真拒绝」（403 symlink 逃逸/命名空间/深度不足）→ 明确失败，
         // 不回退 cep.fs/ExtendScript——否则绕过 bridge 防护本地直删。
@@ -2044,7 +2120,7 @@
         return _deleteFallback(path);
       });
     }
-    return _deleteFallback(path);
+    return opts && opts.strict ? Promise.resolve(false) : _deleteFallback(path);
   }
 
   // deleteFile 的 cep.fs / ExtendScript 回退通道（Bridge 不可用或 Bridge 删除失败时）。
@@ -2097,9 +2173,9 @@
   // 下落 cep.fs/ExtendScript 复核链。bridge.js 包装把失败与真空折叠成同一个 [] 时，
   // AEFS 无法信任空答案——每个空目录都复核一遍，启动期大预设库全树扫描（两遍）产生
   // 上百次 evalScript 洪泛（81 叶子目录 × listDirs 空 → ES 复核），AE 主线程被启动 IO 占用。
-  function _listViaBridgeAsync(dirPath, kind) {
+  function _listViaBridgeAsync(dirPath, kind, opts) {
     var call = (kind === 'dirs') ? Bridge.listDirsAsync : Bridge.listFilesAsync;
-    var p = call(_toWin(dirPath));
+    var p = call(_toWin(dirPath), opts);
     var seq = (p && typeof p.__callSeq === 'number') ? p.__callSeq : 0;
     return p.then(function (names) {
       var rejected = null;
@@ -2150,7 +2226,7 @@
       // ok([]) 采信，不再下落复核（空结果复核洪泛的根源，见 _listViaBridgeAsync 注释）；
       // 仅 names===null（通道失败/路径不存在）才复核。复核链的 NOT_FOUND 语义经
       // notFound 标记保留在 null 分支
-      return _listViaBridgeAsync(dirPath, 'files').then(function (res) {
+      return _listViaBridgeAsync(dirPath, 'files', opts).then(function (res) {
         if (res.names && res.names.length) return _resultOk(res.names);
         if (res.rejected) {
           _lastError = 'listFiles Bridge 拒绝 (HTTP ' + res.rejected + '): ' + dirPath;
@@ -2182,16 +2258,14 @@
   }
 
   /**
-   * 列文件 + 体积/龄（供 temp 缓存体积预算量体积）。**只走 Bridge**，不做 ExtendScript 回退：
-   * 体积只有 Node 侧 statSync 拿得到——CEP 的 cep.fs.stat 不带 size 字段（AEFS.stat().size
-   * 恒 0，见 _cepMtimeMs 注释），fileSize 是**每文件一次 evalScript**（占 AE 主线程）。
-   * 拿不到就 resolve null，消费方（tempSweep.enforceBudget）按「未知 → 本次跳过」处理：
-   * 不按 0 字节累加，否则整棵树会被误判超限并开始删文件。
-   * @param {string} dirPath — 绝对目录路径
-   * @returns {Promise<Array<{name:string,size:number,mtimeMs:number}>|null>} null = 拿不到（非「空目录」）
+   * 通过 Bridge 读取文件大小和修改时间。无法核实时返回 null，缓存清理跳过该目录。
+   * @param {string} dirPath 绝对目录路径
+   * @param {object} [opts] fileVersion 请求扫描时的文件版本
+   * @returns {Promise<Array<{name:string,size:number|null,mtimeMs:number,fileVersion?:string|null}>|null>}
    */
-  function listFilesWithSize(dirPath) {
+  function listFilesWithSize(dirPath, opts) {
     if (!_checkPath(dirPath)) return Promise.resolve(null);
+    if (opts && opts.fileVersion === true && (!_safeForDelete(dirPath) || !_depthOk(dirPath, 2))) return Promise.resolve(null);
     if (_isSensitivePath(dirPath)) {
       _lastError = '安全拒绝: 敏感路径 — ' + dirPath;
       console.warn('[AEFS] ' + _lastError);
@@ -2199,7 +2273,7 @@
     }
     if (_bridgeOk() && typeof Bridge.listSizesAsync === 'function') {
       try {
-        return Bridge.listSizesAsync(_toWin(dirPath)).then(function (list) {
+        return Bridge.listSizesAsync(_toWin(dirPath), opts).then(function (list) {
           return Array.isArray(list) ? list : null;
         }).catch(function () { return null; });
       } catch (_) {
@@ -2323,26 +2397,28 @@
 
   /**
    * 递归拷贝目录（二进制安全，全文件类型）。
-   * ① Bridge.copyDirAsync（Node fs.copyFileSync，异步 XHR 不阻塞主线程）
-   * → ② 逐个文件 readFile→writeFile（cep.fs/ExtendScript 回退，仅文本）
+   * ① Bridge.copyDirAsync 批量复制
+   * → ② ExtendScript 枚举，逐项 mkdir / copyFile，已有文件保留
    * @param {string} srcDir — 源目录（绝对路径）
    * @param {string} dstDir — 目标目录（绝对路径）
    * @returns {Promise<boolean>} — 全成功才 true，部分/全部失败返 false
    */
-  function copyDir(srcDir, dstDir) {
+  function copyDir(srcDir, dstDir, opts) {
+    var strict = !!(opts && opts.strict);
     if (!_checkPath(srcDir) || !_checkPath(dstDir)) return Promise.resolve(false);
     // src 是读语义：敏感路径入口即拒（与 readFile 同口径，Bridge/cep.fs/ExtendScript 全链拒）
     if (_isSensitivePath(srcDir)) { _lastError = '安全拒绝: 敏感路径 — ' + srcDir; console.warn('[AEFS] ' + _lastError); return Promise.resolve(false); }
     if (!_safeForDelete(dstDir)) return Promise.resolve(false);
     var srcWin = _toWin(srcDir);
     var dstWin = _toWin(dstDir);
-    // ① Bridge 批量拷贝（最快，Node 侧直接 fs.copyFileSync）——异步 XHR 不阻塞主线程
+    // ① Bridge 批量拷贝
     if (_bridgeOk() && typeof Bridge.copyDirAsync === 'function') {
       // 捕获 promise 经 per-seq 二分（并发同 method 不交叉污染）
-      var _bp = Bridge.copyDirAsync(srcWin, dstWin);
+      var _bp = Bridge.copyDirAsync(srcWin, dstWin, opts);
       return _bp.then(function (res) {
-        // 新响应形状 {copied, failed}——failed > 0 = 部分文件拷贝失败 → 整体
-        // false（对齐回退链 totalOk === rels.length 的严格语义，不再部分失败假成功）
+        // 迁移需要独占创建和完整回执，降级复制无法保证目标未被同时写入。
+        if (strict) return !!res && res.failed === 0 && Number.isInteger(res.copied) && res.copied >= 0;
+        // 部分文件复制失败时整次复制失败。
         if (res && typeof res === 'object' && typeof res.copied === 'number') {
           if (res.failed > 0) {
             _lastError = 'copyDir 部分文件拷贝失败 (' + res.failed + ' 个): ' + srcDir + ' → ' + dstDir;
@@ -2354,8 +2430,7 @@
         // 旧形状（number，向后兼容旧服务端/测试 mock）：copied >= 0 视为成功
         if (typeof res === 'number' && res >= 0) return true;
         // null = Bridge 返回失败。4xx「真拒绝」（403 symlink 逃逸/敏感路径/
-        // 命名空间）→ 明确失败不回退——否则逐文件 read→write 回退链会绕过 bridge
-        // 防护直读 symlink 目标。通道失败（网络异常/5xx）照旧走回退链
+        // 命名空间）→ 明确失败不回退。通道失败（网络异常/5xx）才允许逐项复制。
         var _rej = _bridgeAsyncRejection('copy-dir', _bp);
         if (_rej) {
           _lastError = 'copyDir Bridge 拒绝 (HTTP ' + _rej.status + '): ' + srcDir + ' → ' + dstDir;
@@ -2365,76 +2440,50 @@
         return _copyDirFallback(srcDir, dstDir);
       });
     }
-    return _copyDirFallback(srcDir, dstDir);
+    return strict ? Promise.resolve(false) : _copyDirFallback(srcDir, dstDir);
   }
 
-  // copyDir 回退链：逐个文件 read→write（cep.fs/ExtendScript 通道，Bridge 不可用或 Bridge 失败时）
-  function _copyDirFallback(srcDir, dstDir) {
+  // 目录先于子项创建。文件经 copyFile 按字节复制，文本读写会改变二进制素材和原始编码。
+  async function _copyDirFallback(srcDir, dstDir) {
     var srcFwd = _toFwd(srcDir);
-    var dstWin = _toWin(dstDir);
-
-    // _listAllFilesRecursive 返回 { ok, rels } 形态——遍历失败（超时/
-    // 异常/evalScript 无有效结果）不再与「空源」折叠为同一个空列表。若失败也
-    // resolve([])，此处按空源 mkdir 返回 true，Bridge 掉线窗口内 migrateData 逐
-    // 子目录假成功、main.js 提示「可删旧目录」后用户删旧目录 = 数据永久丢失
-    return _listAllFilesRecursive(srcFwd).then(function (listRes) {
-      if (!listRes || !listRes.ok) {
-        _lastError = 'copyDir 失败: 源目录遍历失败 (' + srcFwd + ')';
+    var dstFwd = _toFwd(dstDir);
+    var listRes = await _listAllFilesRecursive(srcFwd);
+    if (!listRes || !listRes.ok) {
+      _lastError = 'copyDir 失败: 源目录遍历失败 (' + srcFwd + ')';
+      console.warn('[AEFS] ' + _lastError);
+      return false;
+    }
+    if (!await mkdir(dstFwd)) return false;
+    var rels = listRes.rels;
+    for (var i = 0; i < rels.length; i++) {
+      var rel = rels[i].replace(/\\/g, '/');
+      var isDir = rel.endsWith('/');
+      if (isDir) rel = rel.slice(0, -1);
+      var srcAbs = srcFwd + '/' + rel;
+      var dstAbs = dstFwd + '/' + rel;
+      if (!_checkPath(srcAbs) || !_checkPath(dstAbs) || !_safeForDelete(dstAbs)) return false;
+      if (_isSensitivePath(srcAbs) || _isSensitivePath(dstAbs)) {
+        _lastError = 'copyDir 拒绝敏感路径: ' + rel;
         console.warn('[AEFS] ' + _lastError);
         return false;
       }
-      var rels = listRes.rels || [];
-      if (rels.length === 0) {
-        // 空源目录（含源目录不存在）：只确保目标目录存在
-        console.warn('[AEFS] copyDir 空源: ' + srcFwd + ' → mkdir 目标');
-        return mkdir(dstWin).then(function (ok) { return ok; });
+      if (isDir) {
+        if (!await mkdir(dstAbs)) return false;
+        continue;
       }
-
-      console.warn('[AEFS] copyDir: ' + srcFwd + ' → ' + dstWin + ' (' + rels.length + ' 个文件)');
-      var copied = 0, skipped = 0;
-      var promises = [];
-
-      for (var i = 0; i < rels.length; i++) {
-        (function (rel) {
-          var relFwd = rel.replace(/\\/g, '/');
-          var srcAbs = srcFwd + '/' + relFwd;
-          var dstAbs = dstWin + '\\' + rel.replace(/\//g, '\\');
-          promises.push(
-            exists(dstAbs).then(function (dstExists) {
-              if (dstExists) {
-                // exists 无 bridge 时走 ExtendScript，可能与 cep.fs 视图不一致；
-                // 用 existsSync（Bridge/cep.fs）复核目标确实存在，否则视为误报继续拷贝
-                if (_bridgeOk() || existsSync(dstAbs)) { skipped++; return true; }
-                console.warn('[AEFS] copyDir exists 误报（existsSync 复核失败），重拷: ' + dstAbs);
-              }
-              return readFile(srcAbs).then(function (content) {
-                if (content === null) {
-                  console.warn('[AEFS] copyDir read FAIL: ' + srcAbs);
-                  return false;
-                }
-                return writeFile(dstAbs, content).then(function (written) {
-                  if (!written) console.warn('[AEFS] copyDir write FAIL: ' + dstAbs);
-                  else copied++;
-                  return written;
-                });
-              });
-            })
-          );
-        })(rels[i]);
+      var probe = await existsResult(dstAbs);
+      if (probe.ok) continue;
+      if (!probe.error || probe.error.code !== RESULT_CODES.NOT_FOUND) return false;
+      if (!await copyFile(srcAbs, dstAbs)) {
+        _lastError = 'copyDir 文件复制失败: ' + srcAbs + ' → ' + dstAbs;
+        console.warn('[AEFS] ' + _lastError);
+        return false;
       }
-
-      return Promise.all(promises).then(function () {
-        var totalOk = copied + skipped;
-        console.warn('[AEFS] copyDir: ' + copied + ' 拷, ' + skipped + ' 跳, ' + (rels.length - totalOk) + ' 败');
-        return totalOk === rels.length;
-      });
-    });
+    }
+    return true;
   }
 
-  // 递归列全部文件（含子目录）
-  // 返回 { ok:boolean, rels:[...] }——遍历成功（含真空目录/源目录不
-  // 存在，rels:[]）与遍历失败（超时/异常/evalScript 无有效结果，ok:false）显式
-  // 区分，不再把失败折叠成空列表（_copyDirFallback 会当空源 mkdir 假成功）
+  // 深度优先列出相对路径，目录以 / 结尾。fsName 保留中文和空格，fullName 会做 URI 编码。
   function _listAllFilesRecursive(dirFwd) {
     return new Promise(function (resolve) {
       if (!_hasCS()) {
@@ -2447,8 +2496,9 @@
         'var out=[];' +
         'var list=folder.getFiles();' +
         'for(var i=0;i<list.length;i++){' +
-        'if(list[i] instanceof Folder){out=out.concat(walk(list[i],base));}' +
-        'else{var rel=list[i].fullName.substring(base.length+1);out.push(rel);}' +
+        'var rel=list[i].fsName.substring(base.length+1);' +
+        'if(list[i] instanceof Folder){out.push(rel+"/");out=out.concat(walk(list[i],base));}' +
+        'else{out.push(rel);}' +
         '}' +
         'return out;' +
         '}' +
@@ -2459,8 +2509,8 @@
         // 成功路径必须回传非空哨兵（源不存在/真空目录 → __AEFS_NO_FILES__），
         // 使「遍历成功但无文件」与「evalScript 空串（无有效结果，按失败）」可区分
         'if(!d.exists){"__AEFS_NO_FILES__";}else{' +
-        'var rels=walk(d,d.fullName);' +
-        'rels.length===0?"__AEFS_NO_FILES__":rels.join("\\n");}';
+        'var rels=walk(d,d.fsName);' +
+        'rels.length===0?"__AEFS_NO_FILES__":rels.join("\\n")+"\\n";}';
       var timeout = setTimeout(function () {
         _lastError = 'copyDir 遍历超时 (10s): ' + dirFwd;
         console.warn('[AEFS] ' + _lastError);
@@ -2609,19 +2659,11 @@
   }
 
   /**
-   * 批量探测路径是否存在（真异步，不阻塞主线程）。① Bridge.existsBatch（异步 fetch，一次往返）
-   * → ② 批量通道失败时逐条 exists 复查 → ③ Bridge 批量不可用时逐条 exists。
-   * 用于遍历几万素材（_checkMissing / quickBar 扫描）时避免逐条同步 XHR 冻结 UI。
-   * 语义与 exists 对齐：非法路径按不存在（false）处理。
-   * Bridge.existsBatch 通道故障（网络异常/非 ok）为 reject——此处 catch 后走
-   * 逐条 exists 复查（单条 exists 自带 Bridge→ExtendScript 回退链，掉线窗口仍能给出
-   * 真实答案）。折叠成 [] 会映射为「等长全 false」，绕过调用方
-   * 全部「无法校验按存在」防护（quickBarScanner 三层/store 层 catch），掉线窗口内
-   * 全部素材被误标 missing。
-   * @param {string[]} paths — 绝对路径数组
-   * @returns {Promise<boolean[]>} 与输入等长，index 一一对应
-   */
-  function existsBatch(paths) {
+     * 返回与 paths 等长的存在性结果。批量通道异常时按单条路径复核。
+     * preserveUnknown 模式将拒绝、通道故障和缺项保留为 null。
+     */
+  function existsBatch(paths, opts) {
+    var strict = !!(opts && opts.preserveUnknown);
     if (!Array.isArray(paths) || !paths.length) return Promise.resolve([]);
     // 逐条过 _checkPath（与单点 exists 一致），非法路径直接标 false
     var checked = [];
@@ -2629,23 +2671,26 @@
     for (var i = 0; i < paths.length; i++) {
       if (_checkPath(paths[i])) { validIdx.push(i); checked.push(paths[i]); }
     }
-    var result = new Array(paths.length).fill(false);
+    var result = new Array(paths.length).fill(strict ? null : false);
     if (!checked.length) return Promise.resolve(result);
     // 逐条 exists 回退（Bridge 批量不可用或批量通道失败时）——并发，仍优于串行 await
     function perItem() {
       var ps = validIdx.map(function (vi) {
-        return exists(paths[vi]).then(function (ok) { result[vi] = !!ok; });
+        return existsResult(paths[vi]).then(function (r) {
+          if (r.ok) result[vi] = true;
+          else if (r.error.code === RESULT_CODES.NOT_FOUND) result[vi] = false;
+        });
       });
       return Promise.all(ps).then(function () { return result; });
     }
     if (_bridgeOk() && typeof Bridge.existsBatch === 'function') {
       var winChecked = checked.map(function (p) { return _toWin(p); });
-      var p = Bridge.existsBatch(winChecked);
+      var p = Bridge.existsBatch(winChecked, opts);
       if (p && typeof p.then === 'function') {
         return p.then(function (arr) {
           if (Array.isArray(arr)) {
             for (var k = 0; k < validIdx.length && k < arr.length; k++) {
-              result[validIdx[k]] = !!arr[k];
+              if (typeof arr[k] === 'boolean') result[validIdx[k]] = arr[k];
             }
           }
           return result;
@@ -2755,21 +2800,50 @@
   /**
    * 真实路径探测（只读；桥 /fs/realpath）——消解 junction/symlink/
    * 8.3 短名/映射盘。迁移前用它判断「新旧数据根是不是同一物理目录 / 物理上互相嵌套」。
-   * 行为：junction 归一成真实目录；不存在的路径原样返回。
-   * 失败语义：Bridge 不可用 / 通道失败 / 4xx 真拒绝（逃逸/敏感凭据）/ 旧版 bridge 无此端点
-   * → null（调用方按「探不到」放行既有流程，不阻断迁移）。
+   * 迁移需要目录身份及祖先标识，覆盖时还需递归清单摘要。探测失败返回 null。
    * @param {string} path — 绝对路径
-   * @returns {Promise<string|null>}
+   * @param {{fileVersion?: boolean, expectedVersion?: string, verifyCopy?: Object, migration?: boolean, inventory?: Object}} [opts]
+   * @returns {Promise<string|Object|null>}
    */
-  function realpathAsync(path) {
+  function realpathAsync(path, opts) {
     if (!_checkPath(path)) return Promise.resolve(null);
+    if (opts && opts.fileVersion && (!_safeForDelete(path) || !_depthOk(path, 2) || _isSensitivePath(path))) return Promise.resolve(null);
+    if (opts && opts.verifyCopy !== undefined) {
+      var copy = _checkedCopyPaths(opts.verifyCopy);
+      if (opts.fileVersion !== true || !copy || !opts.expectedVersion || opts.migration) return Promise.resolve(null);
+      opts = { fileVersion: true, expectedVersion: opts.expectedVersion, verifyCopy: copy, signal: opts.signal };
+    }
     if (_bridgeOk() && typeof Bridge.realpathAsync === 'function') {
-      var _bp = Bridge.realpathAsync(_toWin(path));
+      var _bp = Bridge.realpathAsync(_toWin(path), opts);
       return _bp.then(function (rp) {
+        if (opts && opts.migration) return rp && Array.isArray(rp.ancestry) && rp.ancestry.length ? rp : null;
         return (typeof rp === 'string' && rp) ? rp : null;
       }, function () { return null; });
     }
     return Promise.resolve(null);
+  }
+
+  function _validDataDirSwap(path, plan) {
+    if (!_checkPath(path) || !_safeForDelete(path) || !_depthOk(path, 2) || !isDataDirSafe(path) ||
+        !/[\\/]AS_ExtP$/i.test(path) || !plan || !/^[a-z0-9]+_[a-z0-9]+$/.test(plan.nonce)) return false;
+    return [plan.previous, plan.incoming].every(function (items) {
+      if (!items || !Array.isArray(items.dirs) || !Array.isArray(items.files)) return false;
+      return items.dirs.concat(items.files).every(function (name) {
+        var p = path + '\\' + name;
+        return typeof name === 'string' && !!name && !/[\\/:]/.test(name) &&
+          _checkPath(p) && _safeForDelete(p) && _depthOk(p, 2) && !_isSensitivePath(p);
+      });
+    });
+  }
+
+  async function swapDataDir(path, plan) {
+    if (!_validDataDirSwap(path, plan) || !_bridgeOk() || !Bridge.swapDataDirAsync) return { ok: false, restored: !(plan && plan.undo) };
+    try { return await Bridge.swapDataDirAsync(_toWin(path), plan); } catch (_) { return null; }
+  }
+
+  function swapDataDirSync(path, plan) {
+    if (!_validDataDirSwap(path, plan) || !_bridgeOkSync() || !Bridge.swapDataDir) return { ok: false, restored: !(plan && plan.undo) };
+    try { return Bridge.swapDataDir(_toWin(path), plan); } catch (_) { return null; }
   }
 
   /**
@@ -3108,10 +3182,14 @@
     });
   }
 
-  function rmdir(dirPath) {
+  function rmdir(dirPath, opts) {
     if (!_checkPath(dirPath)) return Promise.resolve(false);
     if (!_safeForDelete(dirPath)) return Promise.resolve(false);
     if (!_depthOk(dirPath, 2)) return Promise.resolve(false);
+    if (opts && opts.strict) {
+      if (_isSensitivePath(dirPath) || !_bridgeOk() || !Bridge.rmdirAsync) return Promise.resolve(false);
+      return Bridge.rmdirAsync(_toWin(dirPath), opts).then(function (ok) { return ok === true; }, function () { return false; });
+    }
     if (_bridgeOk() && typeof Bridge.rmdirAsync === 'function') {
       // 异步 XHR，不阻塞主线程；Bridge 不可用/失败时走 _rmdirFallback
       // 捕获 promise 经 per-seq 二分（并发同 method 不交叉污染）
@@ -3193,10 +3271,11 @@
     if (!_depthOk(dirPath, 2)) return Promise.resolve(false);
     var preConfirmed = !!(opts && opts.preConfirmed === true);
     if (!_bridgeOk()) {
+      if (opts && opts.strict) return Promise.resolve(false);
       // Bridge 不可用 → 回退逐个删除（无回收站保护，降级模式）
       return _removeDirRecursiveFallback(dirPath, { preConfirmed: preConfirmed });
     }
-    return _removeDirRecursiveWithConfirm(dirPath, { preConfirmed: preConfirmed });
+    return _removeDirRecursiveWithConfirm(dirPath, { preConfirmed: preConfirmed, strict: !!(opts && opts.strict) });
   }
 
   // removeDirRecursive 的回收站 + 弹窗流程（Bridge 可用时）。
@@ -3211,7 +3290,7 @@
     // 阶段 1: 首次调用（无特殊参数；preConfirmed 时带 forceCountConfirm，跳过 >50 文件弹窗）。
     // 异步 XHR，不阻塞主线程；失败时 resolve(null，非用户取消）→ 回退逐个删除
     // 捕获 promise 经 per-seq 二分（并发同 method 不交叉污染）
-    var _bp = Bridge.removeDirRecursiveAsync(winPath, preConfirmed ? { forceCountConfirm: true } : {});
+    var _bp = Bridge.removeDirRecursiveAsync(winPath, { forceCountConfirm: preConfirmed, strict: opts.strict });
     return _bp.then(function (r) {
       if (!r) {
         // Bridge 4xx「真拒绝」（403 symlink 逃逸/命名空间/深度不足）→ 不回退
@@ -3223,7 +3302,7 @@
           console.warn('[AEFS] ' + _lastError);
           return false;
         }
-        return _removeDirRecursiveFallback(dirPath);
+        return opts.strict ? false : _removeDirRecursiveFallback(dirPath);
       }
       if (r.ok) return true;
 
@@ -3236,7 +3315,7 @@
         return _countGate.then(function (ok) {
           if (!ok) throw _cancelledError();  // 用户取消 → 抛异常阻止调用方回退物理删除
           // 带 forceCountConfirm 重调（异步）；promise 透传给下游二分
-          var _bp2 = Bridge.removeDirRecursiveAsync(winPath, { forceCountConfirm: true });
+          var _bp2 = Bridge.removeDirRecursiveAsync(winPath, { forceCountConfirm: true, strict: opts.strict });
           return _bp2.then(function (r2) {
             return _rmDirHandlePermanent(winPath, r2, dirPath, _bp2, opts);
           });
@@ -3264,7 +3343,7 @@
         return false;
       }
       // Bridge 调用失败 → 回退逐个删除
-      return _removeDirRecursiveFallback(originalDirPath, opts);
+      return opts.strict ? false : _removeDirRecursiveFallback(originalDirPath, opts);
     }
     if (r.ok) return Promise.resolve(true);
     if (r.needPermanentConfirm) {
@@ -3279,7 +3358,7 @@
       return _permGate.then(function (ok) {
         if (!ok) throw _cancelledError();  // 用户取消 → 抛异常阻止调用方回退物理删除
         // 带 permanent 重调（异步）
-        return Bridge.removeDirRecursiveAsync(winPath, { permanent: true }).then(function (r2) {
+        return Bridge.removeDirRecursiveAsync(winPath, { permanent: true, strict: opts.strict }).then(function (r2) {
           if (!r2 || !r2.ok) {
             _lastError = 'removeDirRecursive 永久删除失败: ' + (r2 && r2.error ? r2.error : 'unknown');
             console.warn('[AEFS] ' + _lastError);
@@ -3386,18 +3465,24 @@
    * @param {string} dstPath — 目标文件绝对路径
    * @returns {Promise<boolean>}
    */
-  function copyFile(srcPath, dstPath) {
+  function copyFile(srcPath, dstPath, opts) {
+    var strict = !!(opts && opts.strict);
     if (!_checkPath(srcPath)) return Promise.resolve(false);
     if (!_checkPath(dstPath)) return Promise.resolve(false);
     // src 是读语义：敏感路径入口即拒（与 readFile 同口径），否则可把 .ssh/id_rsa 拷到
     // 数据目录再用 readFile 读出（dst 文件名非敏感名，读侧防线拦不住）
     if (_isSensitivePath(srcPath)) { _lastError = '安全拒绝: 敏感路径 — ' + srcPath; console.warn('[AEFS] ' + _lastError); return Promise.resolve(false); }
     if (!_safeForDelete(dstPath)) return Promise.resolve(false);
+    if (opts && opts.newParent) {
+      var parent = _toFwd(dstPath).replace(/\/[^/]+$/, '');
+      if (!strict || !_checkPath(parent) || !_safeForDelete(parent) || !_depthOk(parent, 2)) return Promise.resolve(false);
+    }
     if (_bridgeOk() && typeof Bridge.copyFileAsync === 'function') {
       // 异步 XHR，不阻塞主线程；Bridge 不可用/失败时走 _copyFileFallback
       // 捕获 promise 经 per-seq 二分（并发同 method 不交叉污染）
-      var _bp = Bridge.copyFileAsync(_toWin(srcPath), _toWin(dstPath));
+      var _bp = Bridge.copyFileAsync(_toWin(srcPath), _toWin(dstPath), opts);
       return _bp.then(function (bOk) {
+        if (strict) return bOk === true;
         if (bOk) return true;
         // Bridge 4xx「真拒绝」（403 symlink 逃逸/敏感路径/命名空间）→ 明确失败，
         // 不回退 ExtendScript——否则 File.copy 跟随 symlink 把私钥/凭据拷到数据目录
@@ -3411,7 +3496,7 @@
         return _copyFileFallback(srcPath, dstPath);
       });
     }
-    return _copyFileFallback(srcPath, dstPath);
+    return strict ? Promise.resolve(false) : _copyFileFallback(srcPath, dstPath);
   }
 
   // copyFile 的 ExtendScript 回退通道（Bridge 不可用或 Bridge 返回 false 时）
@@ -3459,8 +3544,8 @@
    * @param {string} dstPath — 目标文件绝对路径
    * @returns {Promise<boolean>}
    */
-  function copyFileAsync(srcPath, dstPath) {
-    return copyFile(srcPath, dstPath);
+  function copyFileAsync(srcPath, dstPath, opts) {
+    return copyFile(srcPath, dstPath, opts);
   }
 
   /**
@@ -3470,8 +3555,8 @@
    * @param {string} dstDir — 目标目录（绝对路径）
    * @returns {Promise<boolean>} — 全成功才 true
    */
-  function copyDirAsync(srcDir, dstDir) {
-    return copyDir(srcDir, dstDir);
+  function copyDirAsync(srcDir, dstDir, opts) {
+    return copyDir(srcDir, dstDir, opts);
   }
 
   /**
@@ -3483,7 +3568,7 @@
    * @param {string} dstPath
    * @returns {boolean}
    */
-  function copyFileSync(srcPath, dstPath) {
+  function copyFileSync(srcPath, dstPath, opts) {
     if (!_checkPath(srcPath)) return false;
     if (!_checkPath(dstPath)) return false;
     // src 是读语义：敏感路径入口即拒（与 readFileSync 同口径，含 cep.fs Base64 读源分支）
@@ -3493,6 +3578,9 @@
     var dstWin = _toWin(dstPath);
     // 同步族统一过 _bridgeOkSync 门禁（原 _bridgeOk() 会在半死桥下发同步 XHR）
     var bridgeAvailable = _bridgeOkSync();
+    if (opts && opts.strict) {
+      return !!(bridgeAvailable && typeof Bridge.copyFile === 'function' && Bridge.copyFile(srcWin, dstWin, opts) === true);
+    }
     if (bridgeAvailable) {
       if (Bridge.copyFile(srcWin, dstWin)) return true;
       // Bridge 4xx「真拒绝」（403 symlink 逃逸/敏感路径/命名空间、400 非法路径）
@@ -3562,7 +3650,7 @@
    * @param {string} dstPath — 目标文件绝对路径（必须同父目录）
    * @returns {Promise<boolean>}
    */
-  function renameFile(srcPath, dstPath) {
+  function renameFile(srcPath, dstPath, opts) {
     if (!_checkPath(srcPath)) return Promise.resolve(false);
     if (!_checkPath(dstPath)) return Promise.resolve(false);
     // 同目录校验
@@ -3577,6 +3665,11 @@
     if (!_safeForDelete(srcPath)) return Promise.resolve(false);
     if (!_depthOk(srcPath, 2)) return Promise.resolve(false);
     // dst 已存在（覆盖场景）= 删旧文件，需 dst 过 _safeForDelete + _depthOk（与 bridge rename 对齐）
+    if (opts && opts.align) {
+      if (!_safeForDelete(dstPath) || !_depthOk(dstPath, 2) || _isSensitivePath(srcPath) || _isSensitivePath(dstPath) ||
+          !_bridgeOk() || typeof Bridge.renameFileAsync !== 'function') return Promise.resolve(false);
+      return Bridge.renameFileAsync(_toWin(srcPath), _toWin(dstPath), opts).then(function (ok) { return ok === true; }, function () { return false; });
+    }
     if (existsSync(dstPath)) {
       if (!_safeForDelete(dstPath)) return Promise.resolve(false);
       if (!_depthOk(dstPath, 2)) return Promise.resolve(false);
@@ -3706,7 +3799,7 @@
    * @param {string} dstPath — 目标目录绝对路径（必须同父目录）
    * @returns {Promise<boolean>}
    */
-  function renameDir(srcPath, dstPath) {
+  function renameDir(srcPath, dstPath, opts) {
     if (!_checkPath(srcPath)) return Promise.resolve(false);
     if (!_checkPath(dstPath)) return Promise.resolve(false);
     var srcFwd = _toFwd(srcPath);
@@ -3720,6 +3813,11 @@
     if (!_safeForDelete(srcPath)) return Promise.resolve(false);
     if (!_depthOk(srcPath, 2)) return Promise.resolve(false);
     // dst 已存在（覆盖场景）= 删旧目录，需 dst 过 _safeForDelete + _depthOk（与 bridge rename 对齐）
+    if (opts && opts.align) {
+      if (!_safeForDelete(dstPath) || !_depthOk(dstPath, 2) || _isSensitivePath(srcPath) || _isSensitivePath(dstPath) ||
+          !_bridgeOk() || typeof Bridge.renameDirAsync !== 'function') return Promise.resolve(false);
+      return Bridge.renameDirAsync(_toWin(srcPath), _toWin(dstPath), opts).then(function (ok) { return ok === true; }, function () { return false; });
+    }
     if (existsSync(dstPath)) {
       if (!_safeForDelete(dstPath)) return Promise.resolve(false);
       if (!_depthOk(dstPath, 2)) return Promise.resolve(false);
@@ -3864,6 +3962,8 @@
     isLinkAsync: isLinkAsync,
     // 真实路径探测（只读；null = 探不到/路径不存在，调用方放行）
     realpathAsync: realpathAsync,
+    swapDataDir: swapDataDir,
+    swapDataDirSync: swapDataDirSync,
     // 文件元信息（mtimeMs 毫秒/size/isFile；失败 resolve null 永不 reject）
     stat: stat,
     // stat 的 Result 版（三态：ok(meta)/NOT_FOUND/CHANNEL_FAILURE/
@@ -3903,6 +4003,8 @@
     // 由面板经 POST /api/set-data-dir 同步（见 bridge-server.js）。
     setAllowedUncRoot: setAllowedUncRoot,
     getAllowedUncRoot: getAllowedUncRoot,
+    setDefaultUncRoot: setDefaultUncRoot,
+    setMigrationUncRoot: setMigrationUncRoot,
 
     // 敏感路径判定单点导出——skill-manager llmTools 委托本实现
     //（消除 aeTools/aefs/bridge-server/skill-manager 四份手抄副本的漂移根源；
@@ -3929,6 +4031,45 @@
     reasonToCode: reasonToCode,
     displayError: displayError
   };
+
+  // 原目录继续接受保存。任何在途或后续业务写入都会使这次迁移失效。
+  var pendingWrites = new Set();
+  var writeObservers = new Set();
+  function observedPath(p) {
+    return String(p || '').replace(/\\/g, '/').replace(/\/+/g, '/').replace(/\/$/, '').toLowerCase();
+  }
+  global.AEFS.watchDataDirWrites = function (dir) {
+    var root = observedPath(dir);
+    var clean = !!root;
+    function observe(entry) {
+      var path = entry.path;
+      if (path !== root && !path.startsWith(root + '/')) return;
+      if (/^temp\/logs(?:\/panel\.log)?$/.test(path.slice(root.length + 1))) return;
+      clean = false;
+    }
+    pendingWrites.forEach(observe);
+    writeObservers.add(observe);
+    return {
+      valid: function () { return clean; },
+      release: function () { writeObservers.delete(observe); clean = false; }
+    };
+  };
+
+  Object.keys(global.AEFS).forEach(function (key) {
+    if (!/^(?:write|mkdir|deleteFile|rmdir|removeDir|rename|copy)/.test(key)) return;
+    var operation = global.AEFS[key];
+    global.AEFS[key] = function () {
+      var entry = { path: observedPath(arguments[key.startsWith('copy') ? 1 : 0]) };
+      writeObservers.forEach(function (notify) { notify(entry); });
+      var result = operation.apply(this, arguments);
+      if (result && typeof result.then === 'function') {
+        pendingWrites.add(entry);
+        function finish() { pendingWrites.delete(entry); }
+        result.then(finish, finish);
+      }
+      return result;
+    };
+  });
 
   console.log('[AEFS] loaded');
 })(window);

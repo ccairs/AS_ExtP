@@ -65,6 +65,7 @@
             return !!(opts.state.busy
                 || (opts.getStopping && opts.getStopping())
                 || (opts.getSwitching && opts.getSwitching())
+                || (opts.isAdoptWriteBlocked && opts.isAdoptWriteBlocked())
                 || (opts.getDispatching && opts.getDispatching())
                 || (opts.getMsgActionBusy && opts.getMsgActionBusy())
                 || opts.state.restoring);
@@ -177,7 +178,7 @@
         }
 
         async function clearConversation() {
-            if (opts.state.busy || opts.getStopping()) return;
+            if (_compressInFlight || opts.state.busy || opts.getStopping() || (opts.isAdoptWriteBlocked && opts.isAdoptWriteBlocked())) return;
             // 补 _switching/_dispatching 守卫（对齐 injectSystemMessage 的守卫链）。
             // 切换加载窗口（store.load 异步可达数百 ms，此时 _switching=true、busy=false）
             // 内点击"清空对话"：弹窗期间切换完成，下方重新取 getActiveCm() 已指向新会话，
@@ -194,41 +195,36 @@
                 }
                 return;
             }
-            // 入口时刻的会话 id：showConfirm 的 await 窗口内可能发生会话切换，
-            // 确认返回后须重校验（见下），否则清空的是刚切入的新会话
-            var _sidAtEntry = opts.chatViewHelpers.getActiveCm().getSessionId();
-            // 清空对话会删除会话记录及关联图片缓存，不可逆，先经 showConfirm 确认。
-            var _confirmOk = (typeof global !== 'undefined' && typeof global.showConfirm === 'function')
-                ? await global.showConfirm(AEI18n.t('清空对话'),
-                    AEI18n.t('确定要清空当前对话吗？将删除对话记录及关联的图片缓存文件，此操作不可恢复。'))
-                : true;
-            if (!_confirmOk) return;
-            // 确认弹窗的 await 窗口内异步路径可置 busy（入口守卫只覆盖到弹窗前）：
-            // ① 弹窗前用户先点「编辑」——其入口此刻守卫全 false 放行，gather 返回后
-            // 继续并 _runUserRequest 置 busy（gather 窗口内则 _msgActionBusy=true）；
-            // ② 后台 ComfyUI 任务恰在弹窗期间完成——injectSystemMessage 空闲分支
-            // 放行并 _runUserRequest 置 busy。此时确认清空会与运行中的工具循环并发：
-            // 循环下一轮从已清空的 cm 重建（LLM 失忆继续跑），任务结束的防抖 save
-            // 晚于清空 save 落盘，清空被覆盖（消息"复活"）。对齐入口守卫链复查，
-            // 窗口内已起任务/编辑操作则中止清空。
-            if (opts.state.busy || (opts.getMsgActionBusy && opts.getMsgActionBusy())) {
-                if (typeof opts.showStatus === 'function') {
-                    opts.showStatus(AEI18n.t('当前有任务在执行，已取消清空对话'), 'info', { autoHideMs: 3000 });
-                }
-                return;
-            }
-            // 确认弹窗的 await 跨越会话切换边界（入口守卫只覆盖到弹窗前）——
-            // 期间用户已切走时（getActiveCm() 已指向新会话）直接中止，防止清空新会话
-            if (opts.chatViewHelpers.getActiveCm().getSessionId() !== _sidAtEntry) return;
+            if (typeof global.showConfirm !== 'function') return;
             var cm = opts.chatViewHelpers.getActiveCm();
             var store = opts.chatViewHelpers.getActiveStore();
+            if (!cm || !store) return;
             var sid = cm.getSessionId();
-            // 清空前收集本会话引用的 chat_img_ 缓存文件；清空后仅删这些，
-            // 避免清空任一会话误删其他会话历史消息引用的图片（temp/agent 为所有会话共用）。
-            // 扫描字段与清理器 _collectChatImgRefs 同口径（user.images / system-result
-            // visibleImages / detailImages）：压缩摘要卡的会话图片清单住在 visibleImages，
-            // 漏扫它会让「清空对话」后这些图仍留在 temp/agent（清空后应删除）。
+            var messages = opts.state.messages;
+            var count = messages.length;
+            function dataRoot() {
+                try { return global.AEShared && global.AEShared.getDataDir ? global.AEShared.getDataDir().dir : ''; }
+                catch (_) { return null; }
+            }
+            var imgRoot = dataRoot();
+            if (imgRoot === null) return;
+            function stillActive() {
+                if (_compressInFlight || opts.state.busy || opts.getStopping() || (opts.getMsgActionBusy && opts.getMsgActionBusy()) ||
+                        (opts.getSwitching && opts.getSwitching()) || (opts.getDispatching && opts.getDispatching())) {
+                    if (typeof opts.showStatus === 'function') {
+                        opts.showStatus(AEI18n.t('当前有任务在执行，已取消清空对话'), 'info', { autoHideMs: 3000 });
+                    }
+                    return false;
+                }
+                return cm === opts.chatViewHelpers.getActiveCm() && store === opts.chatViewHelpers.getActiveStore() &&
+                    cm.getSessionId() === sid && messages === opts.state.messages && count === messages.length &&
+                    dataRoot() === imgRoot;
+            }
+            // 只回收本会话在当前图片缓存目录中的附件。
             var _sessionImgFiles = new Set();
+            var imgDir = imgRoot && imgRoot.replace(/[\\/]+$/, '') + '\\temp\\agent';
+            var imgPattern = global.AETempSweep && global.AETempSweep.CHAT_IMAGE_MATCH;
+            var imgPrefix = imgDir && imgDir.replace(/\\/g, '/').toLowerCase() + '/';
             for (var _mi = 0; _mi < opts.state.messages.length; _mi++) {
                 var _msgAtClear = opts.state.messages[_mi];
                 if (!_msgAtClear) continue;
@@ -238,13 +234,46 @@
                     if (!Array.isArray(_ims)) continue;
                     for (var _ii = 0; _ii < _ims.length; _ii++) {
                         var _p = _ims[_ii];
-                        // 兼容绝对（旧数据）与相对（agent\temp\...，新数据）路径；dataURL 无文件可删
-                        if (typeof _p === 'string' && _p.indexOf('data:') !== 0 && _p.indexOf('chat_img_') >= 0) {
-                            _sessionImgFiles.add(_p.replace(/\\/g, '/').split('/').pop());
+                        if (typeof _p !== 'string' || !imgPrefix || !imgPattern || /^data:/i.test(_p)) continue;
+                        var normalized = _p.replace(/\\/g, '/').toLowerCase();
+                        var name = normalized.split('/').pop();
+                        if (imgPattern.test(name) && (normalized === imgPrefix + name || normalized === 'temp/agent/' + name)) {
+                            _sessionImgFiles.add(name);
                         }
                     }
                 }
             }
+            var imageIo = global.AEFS;
+            var imageVersions = new Map();
+            var guard;
+            function unverified() {
+                if (typeof opts.showStatus === 'function') {
+                    opts.showStatus(AEI18n.t('未能核对会话文件，已取消操作。'), 'warn', { autoHideMs: 5000 });
+                }
+                return { ok: false, reason: 'write_failed' };
+            }
+            try {
+                if (store.prepareRemoval) {
+                    guard = await store.prepareRemoval(sid, { clear: true });
+                    if (!guard) return unverified();
+                }
+                if (_sessionImgFiles.size && imageIo && typeof imageIo.realpathAsync === 'function' && opts.getSessionStores) {
+                    await Promise.all(Array.from(_sessionImgFiles, async function (name) {
+                        try {
+                            var version = await imageIo.realpathAsync(imgDir + '\\' + name, { fileVersion: true });
+                            if (typeof version === 'string' && version) imageVersions.set(name, version);
+                        } catch (_) {}
+                    }));
+                }
+                if (!stillActive()) return;
+                var confirmed = await global.showConfirm(AEI18n.t('清空对话'),
+                    AEI18n.t('确定要清空当前对话吗？将删除对话记录及关联的图片缓存文件，此操作不可恢复。'));
+                if (confirmed !== true) return;
+                if (guard && !await guard.isCurrent()) return unverified();
+                if (!stillActive()) return;
+                if (guard && !guard.bindClear()) return unverified();
+            } catch (_) { return unverified(); }
+            if (opts.cancelQuestion) opts.cancelQuestion('session_changed');
             opts.state.messages = [];
             opts.getInjectQueue().length = 0;
             cm.clear();
@@ -253,35 +282,29 @@
             // 否则读到清空前的旧内容、把本会话自己引用的图判成「仍被引用」而不删
             //（真机复验实测：压缩后清空对话，摘要卡 visibleImages 清单里的图残留）。
             var _clearWrites = [];
-            try {
-                var _clearSaveP = store.save(sid, []);
-                if (_clearSaveP && typeof _clearSaveP.then === 'function') _clearWrites.push(_clearSaveP);
-            } catch (_) {}
-            try {
-                var _clearFlushP = store.flush();
-                if (_clearFlushP && typeof _clearFlushP.then === 'function') _clearWrites.push(_clearFlushP);
-            } catch (_) {}
+            try { _clearWrites.push(store.save(sid, [])); } catch (_) { _clearWrites.push(false); }
+            try { _clearWrites.push(store.flush()); } catch (_) { _clearWrites.push(false); }
             // 压缩归档（<sid>.archive.json）是对话记录的一部分，清空对话须
             // 一并清掉——否则 read_early_history 会把「已清空」的旧对话原样读回
             //（清空确认文案明说删除对话记录且不可恢复）。deleteSession 已有同款清理，
-            // 此处补清空路径。失败仅告警，并纳入 _clearWrites 让引用集读取等它落定。
+            // 清空失败时跳过图片回收，以免删掉旧归档仍然引用的文件。
             if (typeof store.clearArchive === 'function') {
                 try {
-                    var _archiveClearP = store.clearArchive(sid).then(function (ok) {
-                        if (ok === false) console.warn('[Agent] 清空会话：归档文件清除失败: ' + sid);
-                    }, function () {});
-                    _clearWrites.push(_archiveClearP);
-                } catch (_) {}
+                    _clearWrites.push(store.clearArchive(sid, guard));
+                } catch (_) { _clearWrites.push(false); }
             }
             // 同步清空持久化的 token 统计，否则下次切回会恢复已清零的旧记录
             if (typeof store.saveTokenStats === 'function') {
-                store.saveTokenStats(sid, []);
+                try { _clearWrites.push(store.saveTokenStats(sid, [])); } catch (_) { _clearWrites.push(false); }
             }
             opts.setActivePlan({ steps: [] });
             // 仅 agent 模式才持久化 plan 清理：plan 文件按 sessionId 存储在 agentStore，
             // script 模式下 chatViewHelpers.getActiveStore() 返回 scriptStore，不应写 agent 的 plan
             var _clearSettings = opts.getSettings();
-            if (_clearSettings && _clearSettings.runtimeMode === 'agent') opts.planTracking.persistPlan();
+            if (_clearSettings && _clearSettings.runtimeMode === 'agent') _clearWrites.push(opts.planTracking.persistPlan());
+            var cleared = Promise.all(_clearWrites).then(function (results) {
+                return !results.includes(false);
+            }, function () { return false; });
             // 防御：清掉可能残留的流式占位气泡（busy 时本函数已 return，正常无残留，这里兜底）
             opts.view.clearStreaming();
             var _laneStatsForClear = _statsStore();
@@ -295,43 +318,36 @@
             if (global.AEAgent && typeof global.AEAgent.refreshList === 'function') {
                 try { global.AEAgent.refreshList(); } catch (e) {}
             }
-            // 清理 temp/agent/ 下本会话引用的 chat_img_ 缓存文件。
-            // 本会话消息已在上方清空，此处先收集所有会话（script/agent/shader）还引用的图片，
-            // 仅删除不再被任何会话引用的文件，避免共用图被本会话清空后导致其他会话断链。
-            if (_sessionImgFiles.size > 0) {
-                try {
-                    var imgDir = (global.AEShared && typeof global.AEShared.getDataDir === 'function')
-                        ? global.AEShared.getDataDir().dir.replace(/\\+$/, '') + '\\temp\\agent' : '';
-                    if (imgDir && typeof global.AEFS !== 'undefined' && typeof global.AEFS.listFiles === 'function') {
-                        var imgRefs = null;
-                        // 等清空态落盘 + 归档删除完成，再收集引用集：否则 load/loadArchive
-                        // 读到的是清空前的旧会话文件/旧归档，本会话自己引用的图会被判成
-                        // 「仍被引用」而跳过删除（真机复验实测的竞态）。
-                        Promise.all(_clearWrites).catch(function () {}).then(function() {
-                            return opts.chatViewHelpers.collectAllChatImgRefs([opts.scriptSessionStore, opts.agentSessionStore, opts.shaderSessionStore]);
-                        })
-                            .then(function(allRefs) {
-                                // 引用收集失败返回 null（任一会话/归档读不出）——
-                                // 放弃删除而不是按不完整引用集删（会误删仍被引用的用户附件）
-                                if (!allRefs) {
-                                    console.warn('[Agent] 清空会话：chat_img 引用收集失败（会话/归档读取异常），跳过图片删除');
-                                    return;
-                                }
-                                imgRefs = allRefs;
-                                return global.AEFS.listFiles(imgDir);
-                            })
-                            .then(function(files) {
-                                if (!imgRefs || !files || !files.length) return;
-                                files.forEach(function(f) {
-                                    // 仅删本会话引用过、且当前不再被任何会话引用的文件
-                                    if (_sessionImgFiles.has(f) && !imgRefs[f]) global.AEFS.deleteFile(imgDir + '\\' + f);
-                                });
-                            })
-                            .catch(function() {});
+            if (imageVersions.size) {
+                cleared.then(async function (ok) {
+                    if (!ok) return;
+                    var currentStores = function () { return opts.getSessionStores(true); };
+                    var refs = await opts.chatViewHelpers.collectAllChatImgRefs(currentStores(), imgRoot, currentStores);
+                    if (!refs || !refs.isCurrent) {
+                        console.warn('[Agent] 清空会话：无法核对全部会话引用，跳过图片删除');
+                        return;
                     }
-                } catch (_) {}
+                    var files = await imageIo.listFiles(imgDir);
+                    for (var file of files) {
+                        var key = file.toLowerCase();
+                        if (!imageVersions.has(key) || refs[key]) continue;
+                        var expected = imageVersions.get(key);
+                        if (!refs.isCurrent() || imageIo !== global.AEFS) return;
+                        if (typeof expected === 'string' && expected) {
+                            await imageIo.deleteFile(imgDir + '\\' + file, { strict: true, expectedVersion: expected });
+                        }
+                    }
+                }).catch(function () {});
             }
             opts.chatViewHelpers.syncView();
+            if (!await cleared) {
+                console.warn('[Agent] 清空会话未完整写入: ' + sid);
+                if (typeof opts.showStatus === 'function') {
+                    opts.showStatus(AEI18n.t('清空对话') + ' · ' + AEI18n.t('写盘失败'), 'warn', { autoHideMs: 5000 });
+                }
+                return { ok: false, reason: 'write_failed' };
+            }
+            return { ok: true };
         }
 
         // 空闲手动压缩（用量条 / /compress）的在途请求中止槽位。
@@ -344,6 +360,8 @@
 
         function requestStop(cause) {
             opts.setStopRequested(true);
+            if (_manualCompression) _manualCompression.stopped = true;
+            if (opts.cancelQuestion) opts.cancelQuestion('stop', cause);
             // 停止即作废挂起的「目标失败自动续轮」定时器：stopAll（关团队 / 切会话 / 停 lane）
             // 与用户点停止都走本函数，不一定经过 goal 的 pause 分支；定时器若留到触发，隐藏
             // lane 可能自行起一轮并计费。
@@ -512,13 +530,20 @@
         // 走同一把锁。代价：手动压缩进行中 loop 撞上触发闸会拿到 'busy' 并如实提示
         //（「⚠ 自动压缩未完成：正在处理中，请稍后再试。」），下一轮再试 —— 方向 fail-closed。
         var _compressInFlight = false;
+        var _manualCompression = null;
         async function compressContext(options) {
             if (_compressInFlight) return { success: false, error: 'busy' };
             _compressInFlight = true;
+            var release;
+            if (options && options.manual && !options.internal) {
+                _manualCompression = { stopped: false, done: new Promise(function (resolve) { release = resolve; }) };
+            }
             try {
                 return await _compressContextInner(options);
             } finally {
                 _compressInFlight = false;
+                _manualCompression = null;
+                if (release) release();
             }
         }
 
@@ -540,8 +565,15 @@
             // 阶段3会按旧会话的边界 compactWithSummary 新会话（极端时 retainFromIdx ≥
             // 新会话长度 → 整个新会话被替换成一张旧会话摘要卡并落盘）。入口对齐
             // clearConversation/injectSystemMessage 的守卫链直接拒绝。
-            if (!internal && (opts.state.busy || (opts.getMsgActionBusy && opts.getMsgActionBusy()) || (opts.getSwitching && opts.getSwitching()))) return { success: false, error: 'busy' };
+            if (opts.isAdoptWriteBlocked && opts.isAdoptWriteBlocked()) return { success: false, error: 'write_failed' };
+            if (!internal && (opts.state.busy || (opts.getStopping && opts.getStopping()) || (opts.getMsgActionBusy && opts.getMsgActionBusy()) || (opts.getSwitching && opts.getSwitching()))) return { success: false, error: 'busy' };
+            if (manual && (opts.state.restoring || (opts.getDispatching && opts.getDispatching()))) return { success: false, error: 'busy' };
             var cm = opts.chatViewHelpers.getActiveCm();
+            var ownerId = cm.getSessionId();
+            function sameSession() {
+                return opts.chatViewHelpers.getActiveCm() === cm && cm.getSessionId() === ownerId &&
+                    !(opts.isAdoptWriteBlocked && opts.isAdoptWriteBlocked());
+            }
             var stats = cm.getTokenStats();
             // 用未取整值（与三处闸门同口径；89.5% 曾被 Math.round 成 90 后又被这条 5% 下限
             // 之外的判定链条当成「够压」）。缺字段的 mock 桩回退 percentUsed。
@@ -557,6 +589,8 @@
             try {
                 apiKey = await opts.resolveApiKeyForPlatform(platform);
             } catch (_) {}
+            if (_manualCompression && _manualCompression.stopped) return { success: false, error: 'stopped' };
+            if (!sameSession()) return { success: false, error: 'write_failed' };
 
             // === 两阶段压缩 ===
             // 阶段1：计算保留边界（保留最近约 30% token 的消息，按工具组原子单位）
@@ -633,7 +667,7 @@
                     model: model,
                     platform: platform,
                     // 上下文压缩属于当前会话的请求，声明式会话头沿用同一会话 id
-                    sessionId: opts.chatViewHelpers.getActiveCm().getSessionId(),
+                    sessionId: ownerId,
                     // 运行轮内绑定运行轮 signal；空闲手动压缩绑定自建
                     // controller 的 signal（requestStop 会一并 abort 它）
                     options: {
@@ -683,6 +717,15 @@
             }
 
             // 防御：LLM 返回空摘要时不压缩，避免删掉旧部分却无摘要替代导致数据丢失
+            if (!sameSession()) {
+                if (!internal) {
+                    opts.setStopping(false);
+                    opts.state.busy = false;
+                }
+                opts.state.busyText = '';
+                opts.chatViewHelpers.syncView();
+                return { success: false, error: 'write_failed' };
+            }
             if (!summary) {
                 if (!internal) {
                     opts.setStopping(false);
@@ -696,7 +739,7 @@
             // 阶段 3 前复查停止——摘要请求可能在停止动作（requestStop）之后
             // 才返回（中止与响应到达的竞态窗口），此时不得改写 cm / saveArchive / 落盘：
             // 用户按了停止，历史不能被改写（该路径本身无条件执行阶段 3）。
-            if ((opts.getStopRequested && opts.getStopRequested())
+            if ((manual ? _manualCompression.stopped : (opts.getStopRequested && opts.getStopRequested()))
                 || (_manualAc && _manualAc.signal && _manualAc.signal.aborted)) {
                 if (!internal) {
                     opts.setStopping(false);
@@ -762,7 +805,7 @@
         }
 
         function addUserMessage(text) {
-            if (!text) return;
+            if (!text || (opts.canSubmitToSession && !opts.canSubmitToSession())) return;
             opts.chatViewHelpers.getActiveCm().add('user', text);
             // 改走 syncStateFromCm 合并重赋值——整体替换 state.messages 会
             // 剥离 _local 消息（恰一条 _local 时新消息因长度不变早退
@@ -848,10 +891,11 @@
                         + '跳过写入（会话可能已删除）');
                     return { ok: false, reason: 'session_not_found' };
                 }
+                var written;
                 if (entry.systemResult) {
                     var _v = entry.visible || {};
                     var _d = entry.detail || {};
-                    await store.appendTo(sessionId, {
+                    written = await store.appendTo(sessionId, {
                         role: 'system-result',
                         text: '',
                         title: entry.title || '',
@@ -867,8 +911,9 @@
                         createdAt: Date.now()
                     });
                 } else {
-                    await store.appendTo(sessionId, { role: 'user', text: entry.text, detail: entry.detail || null, images: Array.isArray(entry.images) ? entry.images : null, createdAt: Date.now() });
+                    written = await store.appendTo(sessionId, { role: 'user', text: entry.text, detail: entry.detail || null, images: Array.isArray(entry.images) ? entry.images : null, createdAt: Date.now() });
                 }
+                if (written === false) return { ok: false, reason: 'write_failed' };
                 return { ok: true };
             } catch (e) {
                 console.error('[Agent] appendToSession: 写入原会话失败', e);
@@ -880,30 +925,20 @@
         // agent 执行中则入队，在当前轮结束后自动 drain。
         // sessionId: 调用方传入的会话 ID，用于会话切换后把结果写入原会话而非当前会话。
         // detail: 完整结果信息（JSON 等），UI 不显示但 LLM 可见（via toLlmMessages）。
-        async function injectSystemMessage(text, images, sessionId, detail, originOverride) {
+        async function injectSystemMessage(text, images, sessionId, detail, originOverride, answer) {
             if (!text) return;
+            var displayText = answer && answer.displayText;
             // 会话一致性检查：若 sessionId 不匹配当前会话，写入原会话的 store（用户切回时可见），不触发 LLM
+            while (_manualCompression) await _manualCompression.done;
+            var switching;
+            while (opts.getPendingSwitch && (switching = opts.getPendingSwitch(sessionId))) await switching;
             if (sessionId) {
                 var currentSessionId = opts.chatViewHelpers.getActiveCm().getSessionId();
                 if (currentSessionId !== sessionId) {
-                    try {
-                        var store = _findStoreBySessionId(sessionId);
-                        if (!store || typeof store.appendTo !== 'function') {
-                            console.warn('[Agent] injectSystemMessage: 会话 ' + sessionId + ' 不在任何会话 store 中，跳过写入（会话可能已删除）');
-                            return;
-                        }
-                        // 改走 store.appendTo 原子追加。旧 load→push→saveNow 的
-                        // 读-改-写不互斥（saveNow 链只串行化写，load 在链外）：两个并发
-                        // 后台任务完成时间接近时，后写者整包覆盖先写者，先落盘的结果
-                        // JSON 从会话文件永久丢失。appendTo 在 per-file 串行链内完成
-                        // 读+追加+落盘，并发追加逐条落盘不互相覆盖。
-                        await store.appendTo(sessionId, { role: 'user', text: text, detail: detail || null, images: Array.isArray(images) ? images : null, createdAt: Date.now() });
-                    } catch (e) {
-                        console.error('[Agent] injectSystemMessage: 写入原会话失败', e);
-                    }
-                    return;
+                    return appendToSession(sessionId, { text: text, images: images, detail: detail });
                 }
             }
+            if (opts.isAdoptWriteBlocked && opts.isAdoptWriteBlocked()) return { ok: false, reason: 'write_failed' };
             // _switching/_dispatching：会话切换窗口与 submitUserInput 派发窗口（gather/自动压缩
             // 的 await 期间，busy 尚未置位）内不得直接发起处理链——addMessage 会写进半初始化新会话
             // 被 importMessages 覆盖，或与即将启动的 _runUserRequest 并发交错写状态。对齐
@@ -917,13 +952,17 @@
                 // 入队条目必须携带 sessionId——守卫命中（如 _switching 窗口）
                 // 时条目可能滞留到切换完成后才被 drain，无归属则会被写进当前（可能
                 // 已是另一个）会话，原会话永久丢失该结果。
-                opts.getInjectQueue().push({ text: text, images: images || null, detail: detail || null, sessionId: sessionId || null });
+                var entry = { text: text, images: images || null, detail: detail || null, sessionId: sessionId || null };
+                if (answer && answer.questionId) entry.questionId = answer.questionId;
+                if (displayText) entry.displayText = displayText;
+                opts.getInjectQueue().push(entry);
+                if (displayText && opts.onStateChange) opts.onStateChange(opts.state);
                 return;
             }
             opts.setStopRequested(false);
             opts.setStopPromiseResolve(null);
             opts.setActiveAbortController(new AbortController());
-            opts.messageHelpers.addMessage('user', text, detail, images);
+            opts.messageHelpers.addMessage('user', text, detail, images, displayText ? { displayText: displayText } : undefined);
             _setOrigin(originOverride || 'system');
             await opts.getRunUserRequest()(text);
         }
@@ -938,45 +977,21 @@
         // 对话与 LLM 上下文（下一轮自然读到），但不排 bg-wake。用于「用户与子 Agent 的私下追问」——
         // 上级 Agent 需要知道有这回事，但不该被它唤醒去接着干。缺省 false（既有调用方逐字不变）。
         async function injectSystemResult(title, visible, detail, llmRole, sessionId, originOverride, silent) {
+            // 等模式与会话上下文一致后再判定归属。
+            while (_manualCompression) await _manualCompression.done;
+            var switching;
+            while (opts.getPendingSwitch && (switching = opts.getPendingSwitch(sessionId))) await switching;
             if (sessionId) {
                 var currentSessionId = opts.chatViewHelpers.getActiveCm().getSessionId();
                 if (currentSessionId !== sessionId) {
-                    try {
-                        // 按 sessionId 找归属 store（跨模式后台任务完成时用户已
-                        // 切走模式的场景）——getActiveStore() 按当前 runtimeMode 分发会写
-                        // 错目录；找不到归属（会话已删除）告警跳过，不回退 getActiveStore。
-                        var store = _findStoreBySessionId(sessionId);
-                        if (!store || typeof store.appendTo !== 'function') {
-                            console.warn('[Agent] injectSystemResult: 会话 ' + sessionId + ' 不在任何会话 store 中，跳过写入（会话可能已删除）');
-                            _notifyOrphanSystemResult(title, visible, detail);
-                            return;
-                        }
-                        var _v = visible || {};
-                        var _d = detail || {};
-                        // 改走 store.appendTo 原子追加（与 injectSystemMessage 失配分支
-                        // 同因）：旧 load→push→saveNow 的读-改-写不互斥，并发后台任务完成
-                        // 时间接近时后写者整包覆盖先写者，先落盘的结果 JSON 永久丢失。
-                        await store.appendTo(sessionId, {
-                            role: 'system-result',
-                            text: '',
-                            title: title || '',
-                            llmRole: llmRole || 'user',
-                            visibleText: _v.text || '',
-                            visibleImages: Array.isArray(_v.images) ? _v.images : null,
-                            visibleVideos: Array.isArray(_v.videos) ? _v.videos : null,
-                            visibleFiles: Array.isArray(_v.files) ? _v.files : null,
-                            detailText: _d.text || '',
-                            detailImages: Array.isArray(_d.images) ? _d.images : null,
-                            detailVideos: Array.isArray(_d.videos) ? _d.videos : null,
-                            detailFiles: Array.isArray(_d.files) ? _d.files : null,
-                            createdAt: Date.now()
-                        });
-                    } catch (e) {
-                        console.error('[Agent] injectSystemResult: 写入原会话失败', e);
-                    }
-                    return;
+                    var result = await appendToSession(sessionId, {
+                        systemResult: true, title: title, visible: visible, detail: detail, llmRole: llmRole
+                    });
+                    if (result.reason === 'session_not_found') _notifyOrphanSystemResult(title, visible, detail);
+                    return result;
                 }
             }
+            if (opts.isAdoptWriteBlocked && opts.isAdoptWriteBlocked()) return { ok: false, reason: 'write_failed' };
             // _switching/_dispatching：同 injectSystemMessage——切换/派发窗口内不直接落卡片，
             // 入队等待 drain（对齐 sendInjectItem 守卫），防并发 _runUserRequest 或写进半初始化新会话。
             // _msgActionBusy：消息编辑的 await 窗口内直接落卡片会与编辑
@@ -1023,8 +1038,9 @@
                 if (_curSid !== sessionId) return false;
             }
             // 守卫链与 injectSystemResult 同源（restoring/busy/stopping/switching/dispatching/编辑互斥）。
-            if (opts.state.restoring || opts.state.busy || opts.getStopping()
+            if (_manualCompression || opts.state.restoring || opts.state.busy || opts.getStopping()
                 || (opts.getSwitching && opts.getSwitching())
+                || (opts.isAdoptWriteBlocked && opts.isAdoptWriteBlocked())
                 || (opts.getDispatching && opts.getDispatching())
                 || (opts.getMsgActionBusy && opts.getMsgActionBusy())) {
                 return false;
@@ -1134,6 +1150,7 @@
                 }
                 return;
             }
+            if (opts.canSubmitToSession && !opts.canSubmitToSession()) return;
             var item = q.splice(index, 1)[0];
             if (!item) return;
             // 跨会话条目「立即发送」——入队时携带的 sessionId 非空且不等于
@@ -1225,6 +1242,8 @@
             clearReflectDrafts: clearReflectDrafts,
             getContextTokenStats: getContextTokenStats,
             compressContext: compressContext,
+            isCompressing: function () { return _compressInFlight; },
+            isManualCompressing: function () { return !!_manualCompression; },
             describeCompressFailure: describeCompressFailure,
             addUserMessage: addUserMessage,
             injectSystemMessage: injectSystemMessage,

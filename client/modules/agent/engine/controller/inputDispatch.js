@@ -55,11 +55,11 @@
                 }
                 return;
             }
+            if (opts.canSubmitToSession && !opts.canSubmitToSession()) return;
             // 文本可能含代码片段 token，app/main.js 发送前已把 token 原位替换为代码块
             // 并写入 store 的 codeContext（完整消息文本），此处优先采用
             const rawText = opts.view.getInput();
-            // 注：askUser 等待期间不接受主输入框提交——提问面板整块替换输入区
-            // 回答在面板自带的输入框/选项里给出，不走本派发器。
+            // 提问浮窗独立提交回答，主输入框始终保留自己的内容和附件。
             // 团队模式：附件按 lane 分槽（写入端在 app/main.js，已带当前 lane）。读取端必须带
             // **同一条** lane——否则附件落缺省槽、被别的 lane 的 consume() 破坏性取走（用户表现为
             // 「拖进来的文件/图片提交后消失」）。单 Agent 路径 getLaneId() 为空 ⇒ 缺省槽，行为不变。

@@ -70,6 +70,7 @@
 
     function open() {
         if (!_overlayEl || !_state) return;
+        if (!_state.isOpen && typeof global.aeBeep === 'function') global.aeBeep('open');
         _state.isOpen = true;
         // 清除退场残留的 inline 样式，恢复 CSS transition 控制
         var panel = _overlayEl.querySelector('.qb-panel');
@@ -95,6 +96,7 @@
 
     function close() {
         if (!_overlayEl || !_state) return;
+        if (_state.isOpen && typeof global.aeBeep === 'function') global.aeBeep('close');
         _state.isOpen = false;
         if (_focusTimer) { clearTimeout(_focusTimer); _focusTimer = null; }
         if (_entranceTimer) { clearTimeout(_entranceTimer); _entranceTimer = null; }

@@ -758,7 +758,7 @@
         // read_image（global，仅格式/内容探测校验，实际读取+安全检查在 vision hook 走 AEFS）
         toolRegistry.register({
             name: 'read_image',
-            description: '读取磁盘图片（PNG/JPG/JPEG）供视觉分析，支持序列渲染产物（如 xxx.png00000）。filePath 为图片绝对路径；purpose 可选，说明本次分析需重点关注的内容',
+            description: '读取磁盘图片（PNG/JPG/JPEG）供视觉分析，支持序列渲染产物（如 xxx.png00000）。filePath 为图片绝对路径，purpose 可指定分析重点。定位物体时可传 grid:true 叠加原图像素坐标。',
             input_schema: {
                 type: 'object',
                 properties: {
@@ -769,6 +769,14 @@
                     purpose: {
                         type: 'string',
                         description: '（可选）本次分析需重点关注的内容，会交给视觉模型围绕此需求输出'
+                    },
+                    grid: {
+                        type: 'boolean',
+                        description: '在发给视觉模型的图片上叠加坐标网格，默认关闭。以原图左上角为原点，X 向右、Y 向下，不修改原文件。'
+                    },
+                    gridSize: {
+                        type: 'integer', minimum: 1,
+                        description: '网格间距（原图像素），默认 100。仅 grid:true 时有效，过密时按整倍数抽稀。'
                     }
                 },
                 required: ['filePath']
@@ -787,6 +795,14 @@
                 if (!plainImage && !seqImage) {
                     return Promise.resolve(_err('Unsupported image format: .' + ext + '. Supported: .png, .jpg, .jpeg'));
                 }
+                var receipt = { filePath: filePath, source: 'read_image' };
+                if (args.grid !== undefined && args.grid !== false) {
+                    if (!global.AECoordinateGrid) return Promise.resolve(_err('坐标网格模块不可用'));
+                    var grid = global.AECoordinateGrid.parse(args);
+                    if (grid.error) return Promise.resolve(_err(grid.error));
+                    receipt.grid = true;
+                    receipt.gridSize = grid.size;
+                }
                 // 存在性校验：read_image 仅转发路径，实际读取在视觉 hook。若目标不存在，
                 // 提前报错让 LLM 感知，而不是对缺失文件闷头重试（视觉 hook 会反复打 bridge 404 ~6s 后静默失败）。
                 // existsResult 三态——NOT_FOUND 才报不存在；通道故障/拒绝跳过
@@ -798,7 +814,7 @@
                     : Promise.resolve((global.AEFS && typeof global.AEFS.existsSync === 'function' && global.AEFS.existsSync(filePath) === false)
                         ? { ok: false, error: { code: 'NOT_FOUND' } }
                         : { ok: true });
-                var payload = JSON.stringify({ filePath: filePath, source: 'read_image' });
+                var payload = JSON.stringify(receipt);
 
                 // 白名单扩展名直接放行（行为不变）；序列产物（png00000 等）须经
                 // AEFS.readImageBase64 → bridge /api/read-image 按文件头嗅探确认内容确是图片。

@@ -128,13 +128,13 @@
             _execWrapped(_gateLib.emitted, settings, resolve, { system: true, socket: true, file: true });
             return;
         }
-        // 审计确认层（并入 hasSandboxBypass 硬拒 + hasDanger 条件
-        // 确认）：dangers 非空 → per-script 记忆（锚定内容哈希）→ 无记忆弹确认
-        //（「此脚本不再提醒」勾选）。确认取代旧硬拒（如实陈述 + 用户决定，
-        // 运行时沙箱仍兜底）； + 落定 6：确认 = 当次授权
-        // ——dangers 能力类并集经 allowSetFromDangers 产 allow-set 传核
-        //（system/socket/file 域真实放行——File 经核内包装构造器，敏感路径
-        // 黑名单与硬拒照拦）。
+        // 脚本涉及受限能力时，按脚本内容哈希查找已保存的确认。
+        // 没有记录时弹出确认框，勾选「此脚本不再提醒」才会保存。
+        // allowSetFromDangers 将本次授权覆盖的能力交给执行核。
+        // 敏感路径和硬性限制仍由运行时沙箱检查。
+
+
+
         // 记忆模块缺席（模块未载）= 维持直跑过渡态。
         var dangers = _gateLib.dangers || [];
         var _dangerMem = global.AE_LLM && global.AE_LLM._scriptDangerMemory;

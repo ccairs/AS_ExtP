@@ -10,6 +10,8 @@
         defaultModel: 'deepseek-v4-pro',
         themePreset: 'default',
         uiLocale: 'auto',
+        moduleMotion: 'on',
+        moduleTransitionStyle: 'card',
         debugMode: false,
         soundVolume: 1,
         bgOverlayImage: '',
@@ -413,7 +415,7 @@
     // 「保存全局设置」成功后的主题键收尾：手改颜色走合并写，档位走 setPresetKey，
     // 最后把整个编辑草稿提交落盘（弹窗里的主题编辑都是预览态，这里是唯一提交点）。
     // 单独成函数的原因见调用点注释（函数体抽取型测试的作用域里没有本模块顶层绑定）。
-    async function applyThemeKeysAfterSave() {
+    async function prepareThemeDraft() {
         if (!panelTheme) return;
         var editedColors = _tempCustomColors;
         _tempCustomColors = null;
@@ -426,6 +428,11 @@
                 global.AEToast.show((pr && pr.message) || AEI18n.t('主题档位保存失败'), 'error');
             }
         }
+    }
+
+    async function applyThemeKeysAfterSave() {
+        if (!panelTheme) return;
+        await prepareThemeDraft();
         if (typeof panelTheme.commitDraft === 'function') {
             var cr = await panelTheme.commitDraft();
             if (cr && cr.ok !== true && global.AEToast) {
@@ -823,11 +830,11 @@
     }
 
     // 背景叠加层：img 元素，opacity + mix-blend-mode
-    function applyBgOverlay(settings) {
+    function applyBgOverlay(settings, previewPath) {
         var layer = document.getElementById('bgOverlayLayer');
         if (!layer) return;
 
-        var img = settings.bgOverlayImage || '';
+        var img = previewPath != null ? previewPath : settings.bgOverlayImage || '';
         var blend = settings.bgOverlayBlendMode || 'normal';
         var opacity = (settings.bgOverlayOpacity != null ? settings.bgOverlayOpacity : 30) / 100;
         var fill = settings.bgOverlayFillMode || 'cover';
@@ -853,7 +860,7 @@
         if (img) {
             var dataDir = global.AEShared && typeof global.AEShared.getDataDir === 'function'
                 ? global.AEShared.getDataDir().dir : '';
-            var absPath = dataDir ? (dataDir.replace(/\\+$/, '') + '\\' + img.replace(/^\\+/, '')) : img;
+            var absPath = previewPath == null && dataDir ? (dataDir.replace(/\\+$/, '') + '\\' + img.replace(/^\\+/, '')) : img;
             var imgUrl = global.AEShared && typeof global.AEShared.toFileUrl === 'function'
                 ? global.AEShared.toFileUrl(absPath) : absPath;
             layer.src = imgUrl;
@@ -865,41 +872,41 @@
         }
     }
 
-    // 清理 temp/bg-overlay 目录中未被 keepRel（相对路径）引用的图片。
-    // 图片删除统一延后到保存/关闭时执行：换图/清除只改内存与预览，
-    // 若立即删文件，未保存关闭时恢复的旧路径会指向已删除的文件，叠加层无法恢复。
-    function _cleanBgOverlayDir(keepRel) {
-        var dataDir = global.AEShared && typeof global.AEShared.getDataDir === 'function'
-            ? global.AEShared.getDataDir().dir : '';
-        if (!dataDir || typeof AEFS === 'undefined'
-            || typeof AEFS.listFiles !== 'function' || typeof AEFS.deleteFile !== 'function') {
+    // 仅保存时复制新图，清除和关闭只丢弃预览。目录内既有文件的归属未知。
+    async function _copyBgOverlay(srcPath, dataDir) {
+        var fileName = srcPath.replace(/\\/g, '/').split('/').pop();
+        var dirRel = 'temp\\bg-overlay';
+        var dirAbs = dataDir.replace(/\\+$/, '') + '\\' + dirRel;
+        if (!fileName || !AEFS.copyFile || !AEFS.listFilesResult || !await AEFS.mkdir(dirAbs)) {
+            if (global.AEToast) global.AEToast.show(AEI18n.t('文件系统不可用，无法拷贝图片'), 'error');
             return;
         }
-        var dirAbs = dataDir.replace(/\\+$/, '') + '\\temp\\bg-overlay';
-        var keepAbs = keepRel ? (dataDir.replace(/\\+$/, '') + '\\' + String(keepRel).replace(/^\\+/, '')) : '';
-        AEFS.listFiles(dirAbs).then(function (names) {
-            if (!Array.isArray(names)) return;
-            names.forEach(function (name) {
-                var fileAbs = dirAbs + '\\' + name;
-                if (fileAbs !== keepAbs) {
-                    try { AEFS.deleteFile(fileAbs); } catch (_) {}
-                }
-            });
-        }).catch(function () {});
+        var fr = await AEFS.listFilesResult(dirAbs);
+        var chCode = fr && fr.error && fr.error.code;
+        if (chCode === 'NOT_FOUND') fr = { ok: true, data: [] };
+        if (!fr || fr.ok !== true || !Array.isArray(fr.data)) {
+            if (global.AEToast) global.AEToast.show(AEI18n.t('背景图目录清单读取失败（') + (chCode || AEI18n.t('通道故障')) + AEI18n.t('），为避免覆盖已保存的背景图已取消本次设置，请重试'), 'error');
+            return;
+        }
+        var names = fr.data;
+        var taken = new Set(names.map(function (n) { return String(n).toLowerCase(); }));
+        var dot = fileName.lastIndexOf('.');
+        var stem = dot > 0 ? fileName.substring(0, dot) : fileName;
+        var ext = dot > 0 ? fileName.substring(dot) : '';
+        var unique = fileName;
+        for (var i = 1; taken.has(unique.toLowerCase()) && i <= 999; i++) unique = stem + '-' + i + ext;
+        if (taken.has(unique.toLowerCase())) {
+            if (global.AEToast) global.AEToast.show(AEI18n.t('同名背景图超过 999 个，请先清理背景图临时目录'), 'error');
+            return;
+        }
+        var dstRel = dirRel + '\\' + unique;
+        var dstAbs = dirAbs + '\\' + unique;
+        if (!await AEFS.copyFile(srcPath, dstAbs, { strict: true })) {
+            if (global.AEToast) global.AEToast.show(AEI18n.t('图片拷贝失败，请检查文件是否可读'), 'error');
+            return;
+        }
+        return dstRel;
     }
-
-    // ── 数据目录热切换：迁移成功后必须重载面板，新目录才真正生效 ──
-    // memory/provider 走 getDataDir() 惰性取目录，但素材库三库
-    // （assets/bootstrap.js 把 dataDir 字符串快照传给 refStore/projStore/presetStore，
-    // UI mount 复用 _sharedStores）、Agent 会话 store（agent/engine/bootstrap.js）、
-    // ComfyUI 画布 store（comfyui/canvas/canvasIndex.js mount）都在启动时固化目录。
-    // 保存设置的热切换只做 migrateData + 切指针 + 通知 bridge，不重建这些 store：
-    // 重载前新增素材/会话/画布仍写入旧目录，重启后「切换点之后的新增」形同消失，
-    // 用户按旧提示删旧目录即永久丢失。故迁移成功且设置落盘后：无在跑任务/未发送
-    // 草稿 → 延迟自动重载（bootstrap 按新设置初始化全部模块）；有 → 只提示，由
-    // 用户稍后手动重载（不打断任务，也不静默写旧目录）。
-    var PANEL_RELOAD_AFTER_MIGRATION_MS = 2000;   // 仅在「弹窗不可用」的退回路径使用（空闲自动重载）
-    var PANEL_RELOAD_ON_CONFIRM_MS = 300;         // 用户点确认后：留一点时间让弹窗关闭动画走完
 
     // 在跑任务 / 未发送草稿探测：返回原因清单（空数组 = 可安全重载）
     function _panelReloadBusyReasons() {
@@ -907,8 +914,11 @@
         // ① Agent 正在跑一轮（LLM 流式/工具执行；bridge.isBusy 是引擎对外门面）
         try {
             var br = global.AEEngine && global.AEEngine.bridge;
-            if (br && typeof br.isBusy === 'function' && br.isBusy()) reasons.push(AEI18n.t('Agent 任务正在执行'));
-        } catch (_) {}
+            if ((br && typeof br.isBusy === 'function' && br.isBusy()) ||
+                (global.AEEngine && global.AEEngine.isBusyForMigration && global.AEEngine.isBusyForMigration())) {
+                reasons.push(AEI18n.t('Agent 任务正在执行'));
+            }
+        } catch (_) { reasons.push(AEI18n.t('Agent 任务正在执行')); }
         // ② Agent 注入队列还有未发送消息（内存队列，重载即丢）
         try {
             var br2 = global.AEEngine && global.AEEngine.bridge;
@@ -933,81 +943,57 @@
         return reasons;
     }
 
-    // 调度一次 location.reload()（延迟 ms 后执行；环境不支持返回 false）
-    function _schedulePanelReload(ms) {
-        try {
-            if (typeof location === 'undefined' || !location || typeof location.reload !== 'function') return false;
-            setTimeout(function () {
-                try { location.reload(); } catch (_) {}
-            }, ms);
-            return true;
-        } catch (_) { return false; }
+    function _checkMigrationIdle() {
+        var busy = _panelReloadBusyReasons();
+        if (busy.length) throw new Error(AEI18n.t('请先完成任务或保存草稿，再切换数据目录。') + ' ' + busy.join(' / '));
     }
 
-    /**
-     * 数据目录迁移成功后的**重载确认**（弹窗把迁移详情与「需要重载」讲清楚，
-     * **点确认才重载**）。
-     * 保存链经 global.__aePromptReloadAfterDataDirMigration 调用（保存处理器会被单测切片
-     * 求值，只能经 global 注入；测试可桩掉本函数）。
-     * @param {string} detail — 迁移详情（已迁移 N 项 / 未迁移清单 / 覆盖删除数）
-     * @param {string} oldDir / newDir — 旧、新数据根
-     * @returns {Promise<{reloaded:boolean, busy:string[], viaModal:boolean}>}
-     *   reloaded=true：用户已确认（或弹窗不可用的退回路径已调度）→ location.reload() 即将发生；
-     *   用户点取消 → reloaded=false 且 busy 为在跑任务清单（如实告知、不落盘任何自动动作）。
-     */
-    function _promptReloadAfterDataDirMigration(detail, oldDir, newDir) {
-        var busy = _panelReloadBusyReasons();
-        var head = AEI18n.t('数据已迁移至：{dir}（{detail}）。', { dir: newDir, detail: detail });
-        var tail = AEI18n.t('重载前面板新增的内容仍会写入旧目录，请勿删除旧目录：{dir}。重载后请核对数据无误，再手动删除旧目录。',
-            { dir: oldDir });
-        // 弹窗不可用（Agent 模态未挂载/环境不支持）→ 退回旧行为：空闲延迟自动重载；忙则只提示
-        if (typeof global.showConfirm !== 'function') {
-            var fb = head + AEI18n.t('重载面板前新数据仍会写入旧目录，请勿删除旧目录：{dir}。重载后请核对数据无误再手动删除旧目录。',
-                { dir: oldDir });
-            if (busy.length) {
-                if (global.AEToast) {
-                    global.AEToast.show(fb + AEI18n.t('检测到') + busy.join(AEI18n.punct('；', '; ', '、')) + AEI18n.t('，本次未自动重载，请稍后手动重载面板。'), 'warn', { autoHideMs: 0 });
-                }
-                return Promise.resolve({ reloaded: false, busy: busy, viaModal: false });
-            }
-            var scheduled = _schedulePanelReload(PANEL_RELOAD_AFTER_MIGRATION_MS);
-            if (global.AEToast) {
-                global.AEToast.show(fb + (scheduled ? AEI18n.t('面板即将自动重载。') : ''), scheduled ? 'success' : 'warn', { autoHideMs: 0 });
-            }
-            return Promise.resolve({ reloaded: scheduled, busy: scheduled ? [] : [AEI18n.t('当前环境不支持自动重载')], viaModal: false });
+    async function _flushForDataDirMigration() {
+        _checkMigrationIdle();
+        function participants() {
+            return [global.AEEngine, global.AEModules && global.AEModules.comfyuiModule,
+                global.AEDeepseekPet, global.AEAssetsShared, global.AEGate && global.AEGate.userTable];
         }
-        // 必须明确写出「点按钮会发生什么」——按钮实际标签是
-        // 「确定」/「取消」，正文与标题都用真实标签说清：点确定＝立即重载面板（重启），
-        // 点取消＝不重载、面板继续按旧目录读写。
-        var modalMsg = AEI18n.t('点「确定」：立即重载面板（重启后按新数据目录初始化，三库/会话/画布随之切换）。\n点「取消」：暂不重载，面板继续按旧目录读写，稍后可手动重载。\n\n')
-            + head + '\n\n' + tail;
-        if (busy.length) {
-            modalMsg += '\n\n' + AEI18n.t('检测到：{busy}。点「确定」将立即重载并中断这些任务。',
-                { busy: busy.join(AEI18n.punct('；', '; ', '、')) });
+        var stores = participants();
+        var checks = await Promise.all(stores.map(function (store) {
+            return store && store.flushForMigration ? store.flushForMigration() : true;
+        }));
+        var blocked = checks.indexOf(false);
+        if (blocked >= 0) {
+            throw new Error(AEI18n.t('{module} 仍有任务或未保存的数据。请检查任务和保存状态后重试。', {
+                module: ['Agent', 'ComfyUI', 'DeepSeek Pet', AEI18n.t('素材库'), 'AST'][blocked]
+            }));
         }
-        return Promise.resolve(global.showConfirm(AEI18n.t('数据已迁移 — 点「确定」重载面板'), modalMsg, 'confirm'))
-            .then(function (ok) {
-                if (ok) {
-                    var okScheduled = _schedulePanelReload(PANEL_RELOAD_ON_CONFIRM_MS);
-                    // 环境不支持自动重载时不得静默——用户以为按了确定就会重载，
-                    // 实际什么都没发生（迁移后不重载 = 继续按旧目录读写）
-                    if (!okScheduled && global.AEToast) {
-                        global.AEToast.show(head + AEI18n.t('当前环境不支持自动重载，请手动重载面板（重载前请勿删除旧目录：') + oldDir + AEI18n.punct('）。', ').'), 'warn', { autoHideMs: 0 });
-                    }
-                    return { reloaded: okScheduled, busy: busy, viaModal: true };
-                }
-                // 取消：不重载（面板继续按旧目录写），但把安全提醒留下——旧目录在新数据落定前不能删
-                if (global.AEToast) {
-                    global.AEToast.show(head + AEI18n.t('本次未重载面板，新增内容仍会写入旧目录，请勿删除旧目录：') + oldDir
-                        + AEI18n.t('；重载并核对数据无误后再删除。'), 'warn', { autoHideMs: 0 });
-                }
-                return { reloaded: false, busy: busy, viaModal: true };
-            }, function () {
-                return { reloaded: false, busy: busy, viaModal: true };
-            });
+        return function () {
+            _checkMigrationIdle();
+            var current = participants();
+            if (checks.some(function (check, i) { return current[i] !== stores[i] || (typeof check === 'function' && !check()); })) {
+                throw new Error(AEI18n.t('迁移期间有新数据写入，仍使用原目录，请重新迁移。'));
+            }
+        };
     }
-    // 挂 global 供保存链处理器访问（处理器切片求值时 global 由调用方注入）
-    global.__aePromptReloadAfterDataDirMigration = _promptReloadAfterDataDirMigration;
+
+    function _sameTargetEntries(expected, actual) {
+        if (!expected || !actual || !expected.ok || !actual.ok || expected.inventory !== actual.inventory) return false;
+        return ['entries', 'dirEntries', 'fileEntries'].every(function (key) {
+            var a = (expected[key] || []).slice().sort();
+            var b = (actual[key] || []).slice().sort();
+            return a.length === b.length && a.every(function (name, i) { return name === b[i]; });
+        });
+    }
+
+    // 重载后在新面板展示结果，避免在两次初始化之间继续编辑。
+    function _showDataDirReceipt() {
+        try {
+            var key = 'AS_ExtP.dataDirReceipt';
+            var entry = JSON.parse(global.sessionStorage.getItem(key) || 'null');
+            if (!entry) return;
+            global.sessionStorage.removeItem(key);
+            if (global.AEShared.getDataDir().dir === entry.dir && global.AEToast) {
+                global.AEToast.show(entry.message, entry.warn ? 'warn' : 'success', { autoHideMs: 0 });
+            }
+        } catch (_) {}
+    }
 
     // 从容器上下文获取统一设置仓库（全局/模块设置都通过它持久化）
     // 容器尚未创建时回退 earlySettingsStore：启动期同步数据目录（任何模块 init 之前）
@@ -1036,9 +1022,12 @@
         // 一个陈旧的 patch 就能在每次启动时遮蔽 panelTheme 的结果。
         return {
             debugMode: !!next.debugMode,
-            dataDir: next.dataDir || '',
+            // 设置仓库不可用时，补丁只能保留已生效的数据目录。
+            dataDir: (global.AE_LLM && global.AE_LLM.dataDirSetting) || '',
             soundVolume: typeof next.soundVolume === 'number' ? next.soundVolume : 1,
             uiLocale: next.uiLocale || 'auto',
+            moduleMotion: next.moduleMotion || 'on',
+            moduleTransitionStyle: next.moduleTransitionStyle || 'card',
         };
     }
 
@@ -1069,7 +1058,7 @@
     // 返回写入结果 true/false——settingsStore.writeRaw 捕获 localStorage 配额满/
     // 加密异常后返回 false，此处透传给调用方（保存回调据此保持弹窗开启 + error toast，
     // 不再静默当作保存成功）；patch 仅在真正写入成功后清除
-    async function saveGlobalSettings(next) {
+    async function saveGlobalSettings(next, beforeCommit) {
         const store = getSettingsStore();
         if (!store || typeof store.setGlobalSettings !== 'function') {
             // 设置仓库不可用分支按失败返回 false——裸 return undefined 时调用方 if (saved === false)
@@ -1079,7 +1068,7 @@
             writeGlobalSettingsPatch(next);
             return false;
         }
-        const ok = await store.setGlobalSettings(next);
+        const ok = await store.setGlobalSettings(next, beforeCommit);
         if (ok === false) return false;
         clearGlobalSettingsPatch();
         return true;
@@ -1096,7 +1085,9 @@
         if (!mask) {
             return;
         }
-        if (typeof aeBeep === 'function') aeBeep('open');
+        if (mask.style.display !== 'flex' || mask.style.opacity === '0') {
+            if (typeof aeBeep === 'function') aeBeep('open');
+        }
         _modalGen[maskId] = (_modalGen[maskId] || 0) + 1;
         mask.style.display = 'flex';
         requestAnimationFrame(() => {
@@ -1114,7 +1105,7 @@
         if (!mask) {
             return;
         }
-        if (typeof aeBeep === 'function') aeBeep('close');
+        if (mask.style.display === 'flex' && mask.style.opacity !== '0' && typeof aeBeep === 'function') aeBeep('close');
         const modal = mask.querySelector('.modal');
         mask.style.opacity = '0';
         if (modal) {
@@ -1134,7 +1125,7 @@
         const bodyEl = document.getElementById('aboutBody');
         if (!mask || !titleEl || !bodyEl) return;
 
-        var extVersion = '1.0.7';
+        var extVersion = '1.1.0';
         var moduleVersion = '1.0';
 
         if (type === 'extension') {
@@ -1331,11 +1322,11 @@
         } catch (_) {}
     }
 
-    // ── 数据目录迁移进度弹窗（单独一个进度条弹窗）──────────────
-    // 迁移（覆盖删除每项一次回收站 PowerShell + 整份复制）要数秒；只在完成后才弹
-    // 重载确认，用户看着像卡住。这里在迁移期间显示进度，结束（成功/失败）即隐藏。
-    // 说明：函数体只认字面量 id（不引外部常量）——保持「按标记提取 + 受控 DOM 执行」可测。
+    // 独立副本准备期间允许取消。进入提交阶段后保持遮罩，直到提交或回滚完成。
     function _showDataDirProgress() {
+        _dataDirProgressDismissed = false;
+        var close = document.getElementById('dataDirProgressCloseBtn');
+        if (close) close.disabled = false;
         try {
             var mask = document.getElementById('dataDirProgressModal');
             if (mask) {
@@ -1354,6 +1345,7 @@
             _updateDataDirProgress({ phase: 'start', done: 0, total: 0 });
             _startDataDirProgressWatchdog();   // 停滞看门狗（20s 无事件 → 弹窗内给提示）
         } catch (_) {}
+        return new Promise(function (resolve) { _cancelDataDirWait = resolve; });
     }
     function _updateDataDirProgress(ev) {
         // 有进度事件即视为"活着"——复位看门狗并收掉停滞提示
@@ -1371,13 +1363,15 @@
             var pct = total > 0 ? Math.max(4, Math.min(100, Math.round(done / total * 100))) : 4;
             if (bar) bar.style.width = pct + '%';
             if (txt) {
-                var label = (ev && ev.phase === 'delete') ? AEI18n.t('正在删除目标目录数据')
+                var label = (ev && ev.phase === 'publish') ? AEI18n.t('切换数据目录')
+                    : (ev && ev.phase === 'verify') ? AEI18n.t('正在校验副本')
                     : (ev && ev.phase === 'copy') ? AEI18n.t('正在复制数据') : AEI18n.t('准备中');
                 txt.textContent = label + (total > 0 ? '（' + done + '/' + total + '）' : '…');
             }
         } catch (_) {}
     }
     function _hideDataDirProgress() {
+        _cancelDataDirWait = null;
         _stopDataDirProgressWatchdog();
         try {
             var mask = document.getElementById('dataDirProgressModal');
@@ -1389,12 +1383,8 @@
         } catch (_) {}
     }
 
-    // ── 进度停滞看门狗 + 逃生口 ─────────────────────────────────────────
-    // 病灶（记账）：bridge 异步调用无超时，桥「TCP 可连但不响应」时 migrateData
-    // 永不 settle → finally 不执行 → 这个全屏进度遮罩**永久卡死且无取消入口**（只能杀面板）。
-    // 处置（不假装失败）：① 看门狗——超过 20s 没有进度事件就在弹窗里给出可操作提示；
-    // ② 「关闭」按钮只收起弹窗（不取消迁移：迁移可能仍在后台进行，完成后照常弹重载确认）。
-    // 为什么不给迁移加超时：整份复制大目录可能合法地跑很久，超时判失败会误报。
+    var _cancelDataDirWait = null;
+    var _dataDirProgressDismissed = false;
     var _dataDirProgressWatchdog = 0;
     var _dataDirProgressLastEvAt = 0;
     var _DATA_DIR_PROGRESS_STALL_MS = 20000;
@@ -1409,8 +1399,9 @@
                 if (Date.now() - _dataDirProgressLastEvAt < _DATA_DIR_PROGRESS_STALL_MS) return;
                 var hint = document.getElementById('dataDirProgressHint');
                 if (hint) {
+                    var close = document.getElementById('dataDirProgressCloseBtn');
                     hint.textContent = AEI18n.t('已有 20 秒没有新进度——桥可能无响应（卡在旧副本上）。')
-                        + AEI18n.t('可以点「关闭」继续使用面板：迁移若仍在后台进行，完成后会照常提示。');
+                        + (close && !close.disabled ? AEI18n.t('点「关闭」可取消切换，保留当前目录。') : AEI18n.t('请等待当前任务完成'));
                     hint.style.display = 'block';
                 }
             } catch (_) {}
@@ -1422,8 +1413,14 @@
             var closeBtn = document.getElementById('dataDirProgressCloseBtn');
             if (!closeBtn || typeof closeBtn.addEventListener !== 'function') return;
             closeBtn.addEventListener('click', function () {
-                console.warn('[Main] 用户手动关闭迁移进度弹窗（迁移可能仍在后台进行；不取消迁移）');
+                if (closeBtn.disabled) return;
+                _dataDirProgressDismissed = true;
+                if (_cancelDataDirWait) _cancelDataDirWait(null);
                 _hideDataDirProgress();
+                if (typeof openModal === 'function') openModal('globalSettingsModal');
+                if (global.AEToast && global.AEShared) global.AEToast.show(AEI18n.t('已取消切换，数据目录仍为「{dir}」。', {
+                    dir: global.AEShared.getDataDir().dir
+                }), 'warn');
             });
         } catch (_) {}
     })();
@@ -1439,13 +1436,21 @@
         var tails = {
             TARGET_HAS_DATA: AEI18n.t('。请重新点击保存，按弹窗确认覆盖。'),
             TARGET_NESTED: AEI18n.t('。目标与当前数据目录互为父子，请另选一个独立目录。'),
-            DELETE_FAILED: AEI18n.t('。目标里的文件删不掉（可能被其它程序占用）；已中止且未拷贝，关闭占用后可重试。'),
+            SWAP_FAILED: AEI18n.t('。请检查目标目录是否有变化或被占用。'),
             COPY_FAILED: AEI18n.t('。有文件没能复制过去（可能被占用/权限不足）；旧目录未动，处理后可重试。'),
             SOURCE_UNREADABLE: AEI18n.t('。读不到当前数据目录的内容清单（可能是桥/数据层通道故障）；已中止，未拷贝也未删除。'),
             TARGET_UNREADABLE: AEI18n.t('。读不到目标目录的内容清单（可能是桥/数据层通道故障）；已中止，未拷贝也未删除。'),
-            NO_DELETE_CAPABILITY: AEI18n.t('。当前环境缺少删除能力，无法安全覆盖；未改动任何数据。')
+            NO_SWAP_CAPABILITY: AEI18n.t('。请重启 Bridge 后重试。')
         };
         return tails[code] || AEI18n.t('，请检查路径是否存在、是否可写。');
+    }
+
+    function applySoundVolume(value) {
+        if (global.AEShared && typeof global.AEShared.setSoundVolume === 'function') {
+            global.AEShared.setSoundVolume(value);
+        } else {
+            global.__aeSoundVolume = Number.isFinite(value) ? value : GLOBAL_DEFAULTS.soundVolume;
+        }
     }
 
     // 将当前全局设置回填到主面板设置表单，并立即应用主题
@@ -1471,6 +1476,28 @@
             }
         }
         if (localeEl) localeEl.value = activeGlobalSettings.uiLocale || 'auto';
+        function setMotionOptions(id, choices, selected) {
+            const el = document.getElementById(id);
+            if (!el) return;
+            if (!el.options.length) {
+                choices.forEach(([value, label]) => {
+                    const option = document.createElement('option');
+                    option.value = value;
+                    option.textContent = label;
+                    el.appendChild(option);
+                });
+            }
+            el.value = choices.some(([value]) => value === selected) ? selected : choices[0][0];
+        }
+        setMotionOptions('globalModuleMotion', [
+            ['on', AEI18n.t('始终播放')],
+            ['system', AEI18n.t('跟随系统')],
+            ['off', AEI18n.t('关闭动画')]
+        ], activeGlobalSettings.moduleMotion);
+        setMotionOptions('globalModuleTransitionStyle', [
+            ['card', AEI18n.t('卡片展开')],
+            ['slide', AEI18n.t('分区滑入')]
+        ], activeGlobalSettings.moduleTransitionStyle);
         if (debugBtn) {
             debugBtn.checked = !!activeGlobalSettings.debugMode;
         }
@@ -1488,7 +1515,7 @@
         if (volLabel) {
             volLabel.textContent = Math.round((activeGlobalSettings.soundVolume != null ? activeGlobalSettings.soundVolume : 1) * 100) + '%';
         }
-        global.__aeSoundVolume = activeGlobalSettings.soundVolume != null ? activeGlobalSettings.soundVolume : 1;
+        applySoundVolume(activeGlobalSettings.soundVolume);
 
         // 背景叠加层设置回填
         var bgPathEl = document.getElementById('globalBgOverlayPath');
@@ -1524,10 +1551,7 @@
         _tempCustomColors = null;
         toggleCustomThemePanel((activeGlobalSettings.themePreset || 'default') === 'custom');
         applyBgOverlay(activeGlobalSettings);
-        // 同步数据目录设置
-        if (global.AEShared && typeof global.AEShared.syncDataDirSetting === 'function') {
-            global.AEShared.syncDataDirSetting(activeGlobalSettings.dataDir || '');
-        }
+        // 仅回填表单，避免打开设置时重探已离线的数据盘并切换部分模块。
         // 热盒快捷键：config.json 是事实源（AEGP 唯一写者），每次回填重读。
         // 须在 syncDataDirSetting 之后读（getDataDir 跟随已同步的设置，否则启动首拍读旧目录）；
         // 同时清录制/待保存状态（打开弹窗、未保存关闭、保存完成三条路径都经过这里）
@@ -1537,7 +1561,7 @@
         // 回填用的下拉框为程序化赋值（不触发 change），customSelect 不会感知，
         // 需手动刷新自定义下拉的可见文案，否则重进仍显示上次手动选的未保存主题
         if (typeof global.refreshCustomSelect === 'function') {
-            ['globalThemePreset', 'globalBgOverlayBlend', 'globalBgOverlayFill', 'globalUiLocale'].forEach(function (id) {
+            ['globalThemePreset', 'globalBgOverlayBlend', 'globalBgOverlayFill', 'globalUiLocale', 'globalModuleMotion', 'globalModuleTransitionStyle'].forEach(function (id) {
                 var el = document.getElementById(id);
                 if (el) global.refreshCustomSelect(el);
             });
@@ -1565,6 +1589,10 @@
         next.debugMode = debugBtn ? !!debugBtn.checked : !!activeGlobalSettings.debugMode;
         next.dataDir = dataDirEl ? dataDirEl.value.trim() : '';
         next.lowPerfMode = lowPerfBtn ? !!lowPerfBtn.checked : !!activeGlobalSettings.lowPerfMode;
+        const motionEl = document.getElementById('globalModuleMotion');
+        if (motionEl && ['on', 'system', 'off'].includes(motionEl.value)) next.moduleMotion = motionEl.value;
+        const styleEl = document.getElementById('globalModuleTransitionStyle');
+        if (styleEl && ['card', 'slide'].includes(styleEl.value)) next.moduleTransitionStyle = styleEl.value;
         var localeEl2 = document.getElementById('globalUiLocale');
         next.uiLocale = localeEl2 && localeEl2.value ? localeEl2.value : 'auto';
         var volEl = document.getElementById('globalSoundVolume');
@@ -1573,7 +1601,7 @@
         } else {
             next.soundVolume = activeGlobalSettings.soundVolume != null ? activeGlobalSettings.soundVolume : 1;
         }
-        // 背景叠加层设置读取（bgOverlayImage 由文件选择器写入 activeGlobalSettings，不从 UI 读取）
+        // 背景图路径由保存流程写入，预览地址不参与序列化。
         // CP-4：数值字段 parseInt 无 NaN 防护——清空输入框时 parseInt('') = NaN，随保存
         // 序列化为 null 落盘（消费方拿 null 计算出错）。NaN 时不写入（保留
         // activeGlobalSettings 既有值，next 已从其拷贝），重开弹窗即恢复原值
@@ -1618,46 +1646,125 @@
         return document.querySelector('.app');
     }
 
-    function clearModuleTransitionClasses() {
-        var app = getAppShell();
-        var homeView = document.getElementById('homeView');
-        var moduleView = document.getElementById('moduleView');
+    var moduleEntry = null;
+    var moduleOriginId = '';
+    var moduleOriginFace = null;
+    var moduleScrollTop = 0;
+    var moduleMotionVars = ['--module-x', '--module-y', '--module-scale', '--module-crop-x', '--module-crop-y', '--module-radius'];
+    const moduleMotionPreference = typeof global.matchMedia === 'function'
+        ? global.matchMedia('(prefers-reduced-motion: reduce)') : null;
 
-        if (app) {
-            app.classList.remove('module-transitioning');
-            app.classList.remove('module-transition-assembling');
-            app.classList.remove('module-transition-impact');
+    function getModuleTransitionStyle() {
+        const mode = activeGlobalSettings.moduleMotion;
+        if (mode === 'off') return null;
+        if (mode === 'system' && moduleMotionPreference && moduleMotionPreference.matches) return null;
+        return activeGlobalSettings.moduleTransitionStyle === 'slide' ? 'slide' : 'card';
+    }
+
+    function clearModuleTransitionClasses() {
+        if (moduleOriginFace && moduleOriginFace.parentNode) moduleOriginFace.parentNode.removeChild(moduleOriginFace);
+        moduleOriginFace = null;
+        var app = getAppShell();
+        var home = document.getElementById('homeView');
+        var view = document.getElementById('moduleView');
+        if (app) app.classList.remove('module-transitioning');
+        if (home) {
+            home.classList.remove('module-depth-exit');
+            home.classList.remove('module-home-return');
+            home.classList.remove('module-slide-home-out', 'module-slide-home-in');
         }
-        if (homeView) {
-            homeView.classList.remove('module-depth-exit');
-            homeView.classList.remove('module-home-return');
-        }
-        if (moduleView) {
-            moduleView.classList.remove('module-entering');
-            moduleView.classList.remove('module-leaving');
+        if (view) {
+            view.classList.remove('module-entering');
+            view.classList.remove('module-leaving');
+            view.classList.remove('module-switching');
+            view.classList.remove('module-slide-in', 'module-slide-out');
+            view.classList.remove('module-ui-moving');
+            if (view.style && view.style.removeProperty) moduleMotionVars.forEach(key => view.style.removeProperty(key));
         }
     }
 
-    function triggerReadyGlitch(panel) {
-        if (!panel) return;
-        panel.classList.remove('module-ready-tv');
-        void panel.offsetWidth;
-        panel.classList.add('module-ready-tv');
-        panel.addEventListener('animationend', function onReadyGlitchEnd() {
-            panel.classList.remove('module-ready-tv');
-            panel.removeEventListener('animationend', onReadyGlitchEnd);
+    // 首页与模块共用同一个可视区域。宽高比不同时裁掉多出的边缘，文字和图标始终等比缩放。
+    function setModuleOrigin(home, view, returning, useCard) {
+        if (!home || !view || !home.querySelectorAll || !view.getBoundingClientRect) return;
+        var cards = home.querySelectorAll('.module-card');
+        var source = null;
+        for (var i = 0; i < cards.length; i++) {
+            if (cards[i].dataset.moduleId === moduleOriginId) source = cards[i];
+            cards[i].classList.remove('stagger-in');
+            cards[i].style.animationDelay = '';
+        }
+        var scroller = home.querySelector('.home-content');
+        if (scroller) {
+            if (returning) scroller.scrollTop = moduleScrollTop;
+            else moduleScrollTop = scroller.scrollTop;
+        }
+        if (!useCard || !source) return;
+        var rect = source.getBoundingClientRect();
+        var frame = view.getBoundingClientRect();
+        if (!rect.width || !rect.height || !frame.width || !frame.height) return;
+        if (scroller) {
+            var viewport = scroller.getBoundingClientRect();
+            if (rect.bottom <= viewport.top || rect.top >= viewport.bottom) {
+                scroller.scrollTop += (rect.top + rect.bottom - viewport.top - viewport.bottom) / 2;
+                rect = source.getBoundingClientRect();
+            }
+        }
+        var scale = Math.max(rect.width / frame.width, rect.height / frame.height);
+        var x = rect.left - frame.left + (rect.width - frame.width * scale) / 2;
+        var y = rect.top - frame.top + (rect.height - frame.height * scale) / 2;
+        var values = [
+            x / frame.width * 100 + '%', y / frame.height * 100 + '%', String(scale),
+            Math.max(0, 50 * (1 - rect.width / (frame.width * scale))) + '%',
+            Math.max(0, 50 * (1 - rect.height / (frame.height * scale))) + '%',
+            Math.min(76, 14 / scale) + 'px'
+        ];
+        moduleMotionVars.forEach((key, index) => view.style.setProperty(key, values[index]));
+
+        // 卡片副本与面板共用变换，抵消初始缩放后文字和按钮仍与首页重合。
+        var face = document.createElement('div');
+        face.className = 'module-origin-face';
+        face.setAttribute('aria-hidden', 'true');
+        var preview = source.cloneNode(true);
+        delete preview.dataset.moduleId;
+        preview.removeAttribute('aria-describedby');
+        var previewDesc = preview.querySelector('.module-card-desc');
+        if (previewDesc) previewDesc.removeAttribute('id');
+        preview.style.width = rect.width + 'px';
+        preview.style.height = rect.height + 'px';
+        preview.style.transform = 'scale(' + (1 / scale) + ')';
+        if (!returning && source.querySelector) {
+            const surface = source.querySelector('.module-card-face');
+            const tilt = surface && global.getComputedStyle(surface).transform;
+            if (tilt && tilt !== 'none') preview.style.setProperty('--card-start-tilt', tilt);
+        }
+        preview.tabIndex = -1;
+        face.appendChild(preview);
+        moduleOriginFace = view.appendChild(face);
+        if (!global.AE_ExtP_LowPerfMode) view.classList.add('module-ui-moving');
+    }
+
+    function waitForViewAnimation(view, name) {
+        if (!view || typeof view.getAnimations !== 'function') return;
+        const animation = view.getAnimations().find(a => a.animationName === name);
+        if (!animation) return;
+        return new Promise(resolve => {
+            // CEP 隐藏或时间线暂停时也要释放导航锁。
+            const timer = setTimeout(resolve, name === 'module-slide-in' ? 1300 : 700);
+            function finish() {
+                clearTimeout(timer);
+                resolve();
+            }
+            animation.finished.then(finish, finish);
         });
     }
-
     async function navigateHome() {
         if (moduleTransitionRunning) return;
 
         moduleTransitionRunning = true;
+        if (typeof global.aeBeep === 'function') global.aeBeep('back');
         clearModuleTransitionClasses();
 
-        // CP-3：状态栏模块名先于 await 切换（先切视觉状态，对齐 navigateToModule 在
-        // 挂载 try 块内同步更新的时序）——置于末尾时任一 await 抛错即被跳过，
-        // HUD 停留旧模块名
+        // 状态栏在导航开始时同步切换，不依赖设置刷新。
         _hud.moduleLabel = AEI18n.t('主面板');
         _updateHudModule();
 
@@ -1665,41 +1772,50 @@
         var homeView = document.getElementById('homeView');
         var moduleView = document.getElementById('moduleView');
 
-        if (homeView) {
-            homeView.classList.remove('hidden');
-            void homeView.offsetWidth;
-            homeView.classList.add('module-home-return');
-        }
-        if (moduleView) moduleView.classList.add('module-leaving');
-        if (app) app.classList.add('module-transitioning');
-
-        setTimeout(function () {
+        try {
+            if (app) app.classList.add('module-transitioning');
+            const style = getModuleTransitionStyle();
+            if (style === 'slide' && moduleView) {
+                if (!global.AE_ExtP_LowPerfMode) moduleView.classList.add('module-ui-moving');
+                moduleView.classList.add('module-slide-out');
+                await waitForViewAnimation(moduleView, 'module-slide-out');
+            } else {
+                if (homeView) homeView.classList.remove('hidden');
+                setModuleOrigin(homeView, moduleView, true, style === 'card');
+                if (style === 'card' && moduleView) {
+                    if (homeView) homeView.classList.add('module-home-return');
+                    moduleView.classList.add('module-leaving');
+                    await waitForViewAnimation(moduleView, 'module-card-expand');
+                }
+            }
             try {
                 if (appContainer) appContainer.deactivate();
             } catch (e) {
                 console.error('[Main] 模块停用失败: ' + (e && e.message ? e.message : e));
             }
+            // 两个视图都透出背景，交接时只让一个视图参与绘制。
             if (moduleView) moduleView.classList.add('hidden');
             closeModal('settingsModal');
-        }, 720);
-
-        try {
-            await new Promise(function (resolve) { setTimeout(resolve, 780); });
+            if (style === 'slide' && homeView) {
+                homeView.classList.remove('hidden');
+                setModuleOrigin(homeView, moduleView, true, false);
+                homeView.classList.add('module-slide-home-in');
+                await waitForViewAnimation(homeView, 'module-slide-home-in');
+            }
             clearModuleTransitionClasses();
             activeGlobalSettings = await loadGlobalSettings();
             global.AE_ExtP_LowPerfMode = !!activeGlobalSettings.lowPerfMode;
             applyTheme(activeGlobalSettings.themePreset || 'default');
             applyBgOverlay(activeGlobalSettings);
         } catch (e) {
-            // CP-3：返回主面板后的设置/主题刷新失败仅记录（transition 锁已在 finally
-            // 释放）——异常不在此捕获就直接逃逸到点击回调（unhandled rejection）
+            clearModuleTransitionClasses();
             console.error('[Main] 返回主面板后刷新全局设置失败: ' + (e && e.message ? e.message : e));
         } finally {
             moduleTransitionRunning = false;
         }
     }
 
-    function navigateToModule(moduleId) {
+    function navigateToModule(moduleId, fromCube) {
         if (!appContainer || moduleTransitionRunning) return;
 
         var moduleDef = appContainer.getModule(moduleId);
@@ -1712,15 +1828,21 @@
         var homeView = document.getElementById('homeView');
         var moduleView = document.getElementById('moduleView');
         var activePanel = null;
-        var mountFailed = false;
-        var aborted = false;
-        // 模块间切换时 moduleView 已可见：module-entering 必须与显示新面板同一同步 tick 加上，
-        // 否则新面板会先以自然态全显，180ms 后再加 module-entering 才 snap 到动画 from 态 → 闪烁。
         var moduleViewAlreadyVisible = moduleView && !moduleView.classList.contains('hidden');
+        var resolveEntry;
+        moduleEntry = new Promise(resolve => { resolveEntry = resolve; });
+        moduleOriginId = moduleId;
+
+        function finishEntry(style) {
+            clearModuleTransitionClasses();
+            // 解锁前让浏览器移除已结束的动画，同一帧内的下一次导航才能重新播放同名动画。
+            if (style && moduleView) void moduleView.offsetWidth;
+            moduleTransitionRunning = false;
+            moduleEntry = null;
+            resolveEntry();
+        }
 
         try {
-            if (homeView) homeView.classList.add('module-depth-exit');
-
             var moduleContent = document.querySelector('.module-content');
             if (moduleContent) {
                 var allPanels = moduleContent.querySelectorAll('[data-module-panel]');
@@ -1749,11 +1871,10 @@
             if (_aeCtrl && typeof _aeCtrl.syncView === 'function') {
                 _aeCtrl.syncView();
             }
+            if (!fromCube && typeof global.aeBeep === 'function') global.aeBeep('enter');
         } catch (e) {
+            if (typeof global.aeBeep === 'function') global.aeBeep('error');
             console.error('[Main] 模块挂载失败: ' + (e && e.message ? e.message : e));
-            mountFailed = true;
-            aborted = true;
-            clearModuleTransitionClasses();
             // 挂载失败后 HUD 模块名残留——catch 恢复 homeView 但状态栏
             // 停留旧模块名（上一个成功模块名），对齐 navigateHome 的重置口径
             _hud.moduleLabel = AEI18n.t('主面板');
@@ -1763,67 +1884,52 @@
                 homeView.classList.remove('hidden');
             }
             if (moduleView) moduleView.classList.add('hidden');
-            moduleTransitionRunning = false;
+            finishEntry();
+            return;
         }
 
-        function applyEntering() {
-            if (aborted || mountFailed) return;
-            if (app) app.classList.add('module-transitioning');
-            if (moduleView) {
-                moduleView.classList.remove('hidden');
-                // 强制 reflow，确保 clearModuleTransitionClasses 移除的 module-entering 能重新触发动画
-                void moduleView.offsetWidth;
-                moduleView.classList.add('module-entering');
+        async function applyEntering() {
+            let style;
+            try {
+                if (app) app.classList.add('module-transitioning');
+                if (moduleView) {
+                    moduleView.classList.remove('hidden');
+                    style = getModuleTransitionStyle();
+                    if (!moduleViewAlreadyVisible) {
+                        setModuleOrigin(homeView, moduleView, false, style === 'card');
+                        if (style && homeView) homeView.classList.add(style === 'slide' ? 'module-slide-home-out' : 'module-depth-exit');
+                    }
+                    if (style === 'slide') {
+                        if (!global.AE_ExtP_LowPerfMode) moduleView.classList.add('module-ui-moving');
+                        moduleView.classList.add('module-slide-in');
+                        await waitForViewAnimation(moduleView, 'module-slide-in');
+                    } else if (style === 'card') {
+                        moduleView.classList.add(moduleViewAlreadyVisible ? 'module-switching' : 'module-entering');
+                        await waitForViewAnimation(moduleView, moduleViewAlreadyVisible ? 'module-reveal' : 'module-card-expand');
+                    }
+                }
+            } catch (e) {
+                console.warn('[Main] 模块展开动画未完成: ' + e);
+            } finally {
+                if (homeView) homeView.classList.add('hidden');
+                finishEntry(style);
             }
-            // 面板此刻才拿到布局盒：上面那次 syncView 跑在 moduleView 仍 display:none 时，凡依赖
-            // 可见几何的渲染都会空转（Agent 引擎的 debugRebuildPending 延迟重建按"列表可见"判据，
-            // 而调试模式只能在主面板的全局设置里保存（保存瞬间 Agent 面板不可见），该标记要等到这里才消费得掉）。补一次同步——渲染是增量的，
-            // 无待办时早退，成本可忽略。走 whenEnterAnimIdle 与 bootstrap 恢复初始会话同一约定
-            //（注意：面板入场动画在 mount 后 500ms 才起播，此刻判定通常为"未在动画中"而立即执行；
-            // 该钩子是为覆盖"动画已在跑"的情形，不保证一定排在动画之后）。
+            // 模块还原为最终尺寸后，补齐依赖列表可见尺寸的增量渲染。
             var _nudgeEnterSync = function () {
                 var c = window.AEEngine && typeof window.AEEngine.getController === 'function' && window.AEEngine.getController();
                 if (c && typeof c.syncView === 'function') c.syncView();
             };
-            if (window.AEAgentApp && typeof window.AEAgentApp.whenEnterAnimIdle === 'function') {
-                window.AEAgentApp.whenEnterAnimIdle(_nudgeEnterSync);
-            } else {
-                _nudgeEnterSync();
+            try {
+                if (window.AEAgentApp && typeof window.AEAgentApp.whenEnterAnimIdle === 'function') {
+                    window.AEAgentApp.whenEnterAnimIdle(_nudgeEnterSync);
+                } else {
+                    _nudgeEnterSync();
+                }
+            } catch (e) {
+                console.warn('[Main] 模块显示后同步失败: ' + e);
             }
         }
-
-        if (moduleViewAlreadyVisible) {
-            // 模块间切换：moduleView 已可见，立即加 module-entering，避免新面板先全显再闪播
-            applyEntering();
-        } else {
-            // 首页 → 模块：moduleView 初始隐藏，延迟到与 remove hidden 同帧加 module-entering
-            setTimeout(applyEntering, 180);
-        }
-
-        setTimeout(function () {
-            if (aborted || mountFailed) {
-                moduleTransitionRunning = false;
-                return;
-            }
-            if (homeView) homeView.classList.add('hidden');
-        }, 520);
-
-        setTimeout(function () {
-            if (aborted || mountFailed) {
-                moduleTransitionRunning = false;
-                return;
-            }
-            triggerReadyGlitch(activePanel);
-        }, 1120);
-
-        setTimeout(function () {
-            if (aborted || mountFailed) {
-                moduleTransitionRunning = false;
-                return;
-            }
-            clearModuleTransitionClasses();
-            moduleTransitionRunning = false;
-        }, 1320);
+        return applyEntering();
     }
 
     // ── 多实例冲突提示态（不支持多实例）─────────────────
@@ -1978,12 +2084,17 @@
                 ? global.AEPlatform.createCepBridge() : null;
             if (!_cepBridge || !_cepBridge.isAvailable()) { setDone(); return; }
             try {
+                var shared = global.AEShared;
+                var dismiss = shared && typeof shared.prepareMultiInstanceMarkerClearSync === 'function'
+                    ? shared.prepareMultiInstanceMarkerClearSync() : null;
                 _cepBridge.evalScript('refreshMultiInstanceMarker()', 15000, function (r) {
                     var res = (r && typeof r === 'object') ? r.result : r;
                     var single = (res === 'SINGLE');
                     if (single && typeof Bridge !== 'undefined' && Bridge
                         && typeof Bridge.checkMultiInstanceConflict === 'function') {
-                        Bridge.checkMultiInstanceConflict(true);   // 宿主已清标记 → 立即同步本地面板态
+                        if (dismiss) dismiss();
+                        // 复核期间若有新标记，保持冲突态并让新一轮检测决定是否重启。
+                        if (Bridge.checkMultiInstanceConflict(true)) single = false;
                     }
                     if (single) { onSingleInstance(); return; }   // 只剩一个实例：恢复既有自愈路径
                     setDone();   // 仍多实例/复核不可用：保持冲突态（不重启互杀）
@@ -2177,7 +2288,10 @@
         if (_disconnectOverlayPromise) return _disconnectOverlayPromise;
         _disconnectOverlayPromise = new Promise(function (resolve) {
             var overlay = document.getElementById('bridgeDisconnectOverlay');
-            if (overlay) overlay.removeAttribute('aria-hidden');
+            if (overlay) {
+                overlay.removeAttribute('aria-hidden');
+                if (typeof aeBeep === 'function') aeBeep('warn');
+            }
 
             var retryBtn = document.getElementById('disconnectRetryBtn');
             var skipBtn = document.getElementById('disconnectSkipBtn');
@@ -2358,6 +2472,7 @@
                     progressLabel: done + ' / ' + total + '  (' + pct + '%)'
                 });
             }).then(function (res) {
+                if (typeof global.aeBeep === 'function') global.aeBeep(res && res.ok ? 'done' : 'error');
                 if (res && res.ok) {
                     global.AENotice.update(noticeId, {
                         message: AEI18n.t('效果缓存已生成（{n} 个效果）', { n: res.total }),
@@ -2373,6 +2488,7 @@
                     });
                 }
             }).catch(function (e) {
+                if (typeof global.aeBeep === 'function') global.aeBeep('error');
                 global.AENotice.update(noticeId, {
                     message: AEI18n.t('效果缓存生成异常：') + e,
                     progress: 0,
@@ -2380,19 +2496,21 @@
                 });
             });
         } catch (e) {
+            if (typeof global.aeBeep === 'function') global.aeBeep('error');
             console.warn('[Main] effects cache generation failed: ' + e);
         }
     }
 
     // 模块卡片 stagger 入场动画
     function staggerModuleCards() {
-        var cards = document.querySelectorAll('.module-card');
-        for (var i = 0; i < cards.length; i++) {
-            cards[i].classList.remove('stagger-in');
-            void cards[i].offsetWidth;
-            cards[i].style.animationDelay = (i * 0.06) + 's';
-            cards[i].classList.add('stagger-in');
-        }
+        const cards = document.querySelectorAll('#moduleCardList .module-card');
+        if (!cards.length || global.AE_ExtP_LowPerfMode) return;
+        cards.forEach(card => card.classList.remove('stagger-in'));
+        void cards[0].offsetWidth;
+        cards.forEach((card, i) => {
+            card.style.animationDelay = Math.min(i * 35, 245) + 'ms';
+            card.classList.add('stagger-in');
+        });
     }
 
 
@@ -2403,36 +2521,90 @@
             return;
         }
         host.innerHTML = '';
-        const modules = appContainer.listModules();
-
-        modules.forEach((moduleDef) => {
-            const card = document.createElement('div');
+        const enterLabel = AEI18n.t('进入模块');
+        appContainer.listModules().forEach((moduleDef, index) => {
+            const card = document.createElement('button');
+            card.type = 'button';
             card.className = 'module-card';
             card.dataset.moduleId = moduleDef.id;
 
-            const title = document.createElement('div');
+            const face = document.createElement('span');
+            face.className = 'module-card-face';
+            const scroller = host.parentElement;
+            let tiltFrame = 0;
+            let tracking = false;
+            let mouseX, mouseY;
+            function resetTilt() {
+                if (!tracking) return;
+                tracking = false;
+                scroller.removeEventListener('scroll', queueTilt);
+                global.removeEventListener('resize', queueTilt);
+                global.removeEventListener('blur', resetTilt);
+                if (moduleMotionPreference) moduleMotionPreference.removeEventListener('change', queueTilt);
+                if (tiltFrame) cancelAnimationFrame(tiltFrame);
+                tiltFrame = 0;
+                face.style.removeProperty('--card-tilt');
+                face.style.removeProperty('--card-light');
+            }
+            function updateTilt(event) {
+                if (event.pointerType !== 'mouse') return resetTilt();
+                mouseX = event.clientX;
+                mouseY = event.clientY;
+                queueTilt();
+            }
+            function queueTilt() {
+                if (moduleTransitionRunning || global.AE_ExtP_LowPerfMode || !getModuleTransitionStyle()) return resetTilt();
+                if (!tracking) {
+                    tracking = true;
+                    scroller.addEventListener('scroll', queueTilt, { passive: true });
+                    global.addEventListener('resize', queueTilt);
+                    global.addEventListener('blur', resetTilt);
+                    if (moduleMotionPreference) moduleMotionPreference.addEventListener('change', queueTilt);
+                }
+                if (tiltFrame) return;
+                tiltFrame = requestAnimationFrame(() => {
+                    tiltFrame = 0;
+                    if (moduleTransitionRunning) return resetTilt();
+                    // 按钮保持原尺寸，旋转内层可避免边缘反复触发移入移出。
+                    const rect = card.getBoundingClientRect();
+                    if (!rect.width || !rect.height) return resetTilt();
+                    const x = Math.max(-1, Math.min(1, (mouseX - rect.left) * 2 / rect.width - 1));
+                    const y = Math.max(-1, Math.min(1, (mouseY - rect.top) * 2 / rect.height - 1));
+                    const rx = -y * Math.min(6, 1050 / rect.height);
+                    const ry = x * Math.min(5, 1200 / rect.width);
+                    face.style.setProperty('--card-tilt', 'rotateX(' + rx.toFixed(2) +
+                        'deg) rotateY(' + ry.toFixed(2) + 'deg) scale(.988)');
+                    face.style.setProperty('--card-light', (x * 50 + 50).toFixed(1) + '% ' + (y * 50 + 50).toFixed(1) + '%');
+                });
+            }
+            card.addEventListener('pointerenter', updateTilt);
+            card.addEventListener('pointermove', updateTilt);
+            card.addEventListener('pointerleave', resetTilt);
+            card.addEventListener('pointercancel', resetTilt);
+
+            const title = document.createElement('span');
             title.className = 'module-card-title';
             title.textContent = moduleDef.title || moduleDef.id;
 
-            const desc = document.createElement('div');
+            const desc = document.createElement('span');
             desc.className = 'module-card-desc';
+            desc.id = 'home-module-description-' + index;
             desc.textContent = moduleDef.description || AEI18n.t('进入该模块后可查看模块内独立设置与功能面板。');
 
-            const action = document.createElement('button');
-            action.className = 'btn';
-            action.textContent = AEI18n.t('进入模块');
+            const action = document.createElement('span');
+            action.className = 'btn module-card-action';
+            action.textContent = enterLabel;
 
+            card.setAttribute('aria-label', enterLabel + ' · ' + title.textContent);
+            card.setAttribute('aria-describedby', desc.id);
             card.addEventListener('click', () => {
+                resetTilt();
                 navigateToModule(moduleDef.id);
             });
-            action.addEventListener('click', (e) => {
-                e.stopPropagation();
-                navigateToModule(moduleDef.id);
-            });
-
-            card.appendChild(title);
-            card.appendChild(desc);
-            card.appendChild(action);
+            face.appendChild(title);
+            face.appendChild(desc);
+            face.appendChild(action);
+            card.appendChild(face);
             host.appendChild(card);
         });
     }
@@ -2450,15 +2622,18 @@
             const m = document.getElementById('globalSettingsModal');
             return !!(m && m.style.display !== 'none');
         };
-        // 打开弹窗时已保存的背景叠加图路径快照，用于关闭/保存时决定清理哪些 temp/bg-overlay 文件
-        var _bgOverlayImageAtOpen = '';
+        // null 沿用原图，空串清除，其余为选图预览的源路径。
+        var _bgOverlayDraft = null;
+        var _bgPickerVersion = 0;
         // 调试模式：不需要「打开时的日志栏快照」——拨动开关不产生任何副作用
         //（未保存关闭时无从泄漏），日志栏只在保存生效那刻跟随新值。
 
         if (openGlobalSettingsBtn) {
             openGlobalSettingsBtn.addEventListener('click', async () => {
+                if (_globalSettingsSaving) return;
+                _bgPickerVersion++;
+                _bgOverlayDraft = null;
                 activeGlobalSettings = await loadGlobalSettings();
-                _bgOverlayImageAtOpen = activeGlobalSettings.bgOverlayImage || '';
                 global.AE_ExtP_LowPerfMode = !!activeGlobalSettings.lowPerfMode;
                 applyGlobalSettingsToUI();
                 // 主题区进入编辑草稿：档位切换 / 方案增删改名 / 改色都只改内存并即时预览，
@@ -2474,11 +2649,14 @@
 
         if (closeGlobalSettingsBtn) {
             closeGlobalSettingsBtn.addEventListener('click', async () => {
+                if (_globalSettingsSaving) return;
                 if (global.AEPickGuard && global.AEPickGuard.isBusy()) {
                     // toast 类型拼错 'warning' 会丢失 warn 样式/音效/时长（toast 只认 'warn'）
                     if (global.AEToast) global.AEToast.show(AEI18n.t('请先完成文件选择'), 'warn');
                     return;
                 }
+                _bgPickerVersion++;
+                _bgOverlayDraft = null;
                 closeModal('globalSettingsModal');
                 // 未保存关闭：从存储重新加载已保存的设置，恢复全部 UI 到已保存状态
                 //（含调试模式勾选框——拨动它没有任何运行时副作用，故无需回滚任何东西）
@@ -2488,8 +2666,6 @@
                 // 主题草稿回滚：弹窗里的档位/方案/改色都是预览态，未保存关闭一律回到打开弹窗之前
                 //（discardDraft 会同时回滚内存态与已应用的外观，并把下拉/方案列表刷回基线）
                 if (panelTheme && typeof panelTheme.discardDraft === 'function') await panelTheme.discardDraft();
-                // 清理本次会话换图产生但未保存的临时图片（保留已保存设置引用的那张）
-                _cleanBgOverlayDir(_bgOverlayImageAtOpen);
                 // 未保存关闭：丢弃录制/待保存热键组合（_hotkeyPending 重置在 applyGlobalSettingsToUI），
                 // 停掉未完成的反馈轮询（请求文件若已写出则保留，AE 空闲后仍会被处理）
                 _hotkeyRecording = false;
@@ -2685,6 +2861,15 @@
                     return;
                 }
                 _globalSettingsSaving = true;
+                var original = activeGlobalSettings;
+                var pointerPending = false;
+                var previousPointer = '', pointerVersion = '';
+                var migrationUNC = false;
+                var writeGuard;
+                var progressOpen = false;
+                var committed = false;
+                var reloadAfterSave = false;
+                var receipt;
                 // 保存链整链异常兜底——迁移/同步/写入任何一步抛错会成为 unhandled
                 // rejection（弹窗不关、无提示）。统一 error toast + 保持弹窗开启供重试
                 try {
@@ -2695,41 +2880,30 @@
                     }
                     var next = readGlobalSettingsFromUI();
                     var rawSetting = (next.dataDir || '').trim();
-                    var resolveDir = global.AEShared && typeof global.AEShared.resolveDataDir === 'function'
-                        ? global.AEShared.resolveDataDir : null;
-                    var newDir;
-                    // 保留 resolveDataDir 的 fallback 标志——不可写/危险自定义
-                    // 路径会被静默回退默认目录，只取 .dir 丢弃标志时照常「保存成功」
-                    //（检查分支见下方 rawDangerous 之后）
-                    var dirFallback = false;
-                    if (rawSetting) {
-                        // 自定义路径 → resolveDataDir 统一包 AS_ExtP 子目录
-                        var resolved = resolveDir ? resolveDir(rawSetting) : { dir: rawSetting };
-                        newDir = resolved.dir;
-                        dirFallback = resolved.fallback === true;
-                    } else {
-                        // 留空 = 恢复默认 AppData 目录
-                        newDir = resolveDir ? resolveDir('').dir : '';
+                    next.dataDir = rawSetting;
+                    var shared = global.AEShared;
+                    var currentRoot = shared.getDataDir();
+                    var oldDir = currentRoot.dir;
+                    var unchanged = rawSetting === (activeGlobalSettings.dataDir || '');
+                    var networkSetting = /^[\\/]{2}/.test(rawSetting);
+                    if (networkSetting && !unchanged) {
+                        throw new Error(AEI18n.t('热盒和 GLSL 不支持自定义网络共享路径，请选择本地目录或映射盘。'));
                     }
-                    // 取当前实际数据目录（已包 AS_ExtP），作为迁移源 + 变更比较基准
-                    var oldDir = (global.AEShared && typeof global.AEShared.getDataDir === 'function')
-                        ? global.AEShared.getDataDir().dir : '';
+                    var resolved = unchanged ? currentRoot : shared.resolveDataDir(rawSetting, { preview: true });
+                    var newDir = resolved.dir;
+                    var dirFallback = !unchanged && resolved.fallback === true;
+                    if (!newDir || !oldDir) throw new Error(AEI18n.t('数据根为空'));
+                    if (!unchanged && currentRoot.fallback && rawSetting) {
+                        throw new Error(AEI18n.t('自定义目录不可用，请先恢复连接并重载面板，或留空保存以使用默认目录。'));
+                    }
                     // 安全检查：基于用户原始输入 rawSetting 判定危险（净化前），
                     // 与数据层 resolveDataDir/migrateData 的 isDataDirSafe 判定一致（单一真相源）。
                     // 必须放在 if(newDir!==oldDir) 外层：resolveDataDir 已把危险路径回退成默认目录，
                     // 若在内部用 newDir 判，dangerous 恒为 false 且 newDir===oldDir 时整个分支都不进入。
-                    var rawDangerous = !!rawSetting && typeof AEFS !== 'undefined' && typeof AEFS.isDataDirSafe === 'function'
+                    var rawDangerous = !unchanged && !!rawSetting && typeof AEFS !== 'undefined' && typeof AEFS.isDataDirSafe === 'function'
                         && !AEFS.isDataDirSafe(rawSetting);
                     if (rawDangerous) {
                         console.error('[Main] 拒绝危险数据目录: ' + rawSetting);
-                        // resolveDataDir 已把候选根登记并同步给 bridge（UNC 白名单/bridge
-                        // 数据根）——拒绝分支必须同步回真实生效目录：否则不关弹窗的这段时间里
-                        // UNC 数据根下的 IO 会被 fail-closed 拒绝，直到重开设置弹窗才自愈
-                        try {
-                            if (global.AEShared && typeof global.AEShared.syncDataDirSetting === 'function') {
-                                global.AEShared.syncDataDirSetting(activeGlobalSettings.dataDir || '');
-                            }
-                        } catch (_) {}
                         var dirElDanger = document.getElementById('globalDataDir');
                         if (dirElDanger) {
                             dirElDanger.value = activeGlobalSettings.dataDir || '';
@@ -2758,19 +2932,8 @@
                         }
                         return;
                     }
-                    // 不可写目录被 resolveDataDir 静默回退默认——丢弃
-                    // fallback 标志假报成功，设置里存着新路径而运行时仍用旧目录；目录
-                    // 恢复可写时 getDataDir 立即切换、迁移却只在保存动作触发 → 数据
-                    // 滞留旧目录形同「消失」。按迁移失败同款处理：不更新数据目录
-                    // 状态、不落盘该路径，恢复输入框旧值并明示当前实际生效目录
                     if (dirFallback) {
                         console.error('[Main] 数据目录不可写，已拒绝切换: ' + rawSetting);
-                        // 同危险分支——被拒的候选根不能留在 bridge/UNC 白名单上
-                        try {
-                            if (global.AEShared && typeof global.AEShared.syncDataDirSetting === 'function') {
-                                global.AEShared.syncDataDirSetting(activeGlobalSettings.dataDir || '');
-                            }
-                        } catch (_) {}
                         if (global.AEToast) global.AEToast.show(AEI18n.t('数据目录不可写，已保持原目录：') + oldDir + AEI18n.t('（请检查 ') + rawSetting + AEI18n.t(' 的写入权限）'), 'error');
                         var dirElFb = document.getElementById('globalDataDir');
                         if (dirElFb) {
@@ -2784,27 +2947,14 @@
                         }
                         return;
                     }
-                    // CP-2：记录已执行的迁移——副作用（拷贝数据/切指针）先于持久化发生，
-                    // 持久化失败时据此向用户明示半迁移态（否则直接关弹窗后目录选择
-                    // 静默回退，用户无从得知需重试）
                     var migrated = false;
-                    // 目录身份判定（字符串归一化，与数据层 migrateData 内同一实现）。
-                    // 只比字符串全等时——Windows 大小写不敏感，`d:\x` vs `D:\X`、尾斜杠、
-                    // `\.`/`..` 都会被当成「换目录」→ inspectTargetData 把源自身当目标 →
-                    // 用户确认覆盖后【删除阶段删掉唯一一份数据】（真机复现）。互为父子的目标同理会互删/递归拷贝。
+                    // 路径书写差异与父子关系在创建目标前判定。
                     var _dirMove = (global.AEShared && typeof global.AEShared.classifyDataDirMove === 'function')
                         ? global.AEShared.classifyDataDirMove(oldDir, newDir) : { kind: 'migrate' };
                     if (_dirMove.kind === 'nested') {
                         var _nestWhy = (_dirMove.side === 'new-in-old')
                             ? AEI18n.t('目标目录在当前数据目录内部') : AEI18n.t('当前数据目录在目标目录内部');
                         console.error('[Main] 拒绝互为父子的数据目录: ' + oldDir + ' ↔ ' + newDir);
-                        // resolveDataDir 已把候选根登记/同步给 bridge——拒绝分支必须同步回真实
-                        // 生效目录，否则被拒的这段时间里 UNC 白名单/bridge 数据根指着别处
-                        try {
-                            if (global.AEShared && typeof global.AEShared.syncDataDirSetting === 'function') {
-                                global.AEShared.syncDataDirSetting(activeGlobalSettings.dataDir || '');
-                            }
-                        } catch (_) {}
                         var _nestMsg = AEI18n.t('目标目录与当前数据目录互为父子（{why}），迁移会互相覆盖或递归拷贝，已拒绝。\n\n当前数据目录：\n「{current}」\n\n目标目录：\n「{target}」\n\n请选择独立的用户数据目录（如「D:\\AE_Data」）。', {
                             why: _nestWhy,
                             current: oldDir,
@@ -2832,23 +2982,35 @@
                     if (_dirMove.kind === 'same') {
                         // 同一目录的书写差异：不迁移、不重载，按「未变更」保存
                         console.log('[Main] 数据目录仅书写差异，跳过迁移: ' + newDir + ' ≈ ' + oldDir);
+                        if (!currentRoot.fallback && rawSetting) next.dataDir = original.dataDir || '';
                         newDir = oldDir;
                     }
+                    if (!unchanged && shared.readDataDirPointer) previousPointer = shared.readDataDirPointer() || '';
                     if (newDir && newDir !== oldDir) {
-                        // 目标目录已含 AS_ExtP 数据 → 弹窗询问
-                        // 是否覆盖；确认后先删目标数据再整份复制（镜像），取消则不做任何切换
-                        // （输入回退、设置不落盘）。探测不可用/失败按「可能已有数据」保守处理
-                        // ——绝不静默走旧的跳过语义（同名文件被跳过 = 另一个目录期间的改动
-                        // 静默丢失）。确认弹窗不可用时同样拒绝切换（不静默覆盖、也不静默跳过）。
+                        if (!global.location || typeof global.location.reload !== 'function') {
+                            throw new Error(AEI18n.t('当前环境不支持自动重载，请手动重载面板（重载前请勿删除旧目录：') + oldDir + AEI18n.punct('）。', ').'));
+                        }
+                        _checkMigrationIdle();
+                        migrationUNC = /^[\\/]{2}/.test(newDir);
+                        if (migrationUNC && (!AEFS.setMigrationUncRoot || !await AEFS.setMigrationUncRoot(newDir))) {
+                            throw new Error(AEI18n.t('无法访问网络目标目录，请检查连接并重试。'));
+                        }
+                        var consent = AEI18n.t('迁移完成后将立即重载面板。');
+                        if (rawSetting) consent += '\n' + AEI18n.t('请勿删除默认位置的 data-dir.txt。');
+                        consent += '\n' + AEI18n.t('取消或失败后，目标目录可能留有 .asextp-stage-* 临时副本。');
                         var _overwrite = false;
                         var _targetIns = null;
+                        var stopInspection = _showDataDirProgress();
                         try {
-                            _targetIns = (global.AEShared && typeof global.AEShared.inspectTargetData === 'function')
-                                ? await global.AEShared.inspectTargetData(newDir) : null;
-                        } catch (_insErr) { _targetIns = null; }
-                        var _needOvConfirm = !_targetIns || _targetIns.ok !== true || _targetIns.hasData === true;
-                        if (_needOvConfirm) {
-                            var _ovNames = (_targetIns && Array.isArray(_targetIns.entries)) ? _targetIns.entries : [];
+                            var inspection = shared.inspectTargetData(newDir);
+                            _targetIns = await (stopInspection ? Promise.race([inspection, stopInspection]) : inspection);
+                        } finally { _hideDataDirProgress(); }
+                        if (_dataDirProgressDismissed) return;
+                        if (!_targetIns || !_targetIns.ok) {
+                            throw new Error((_targetIns && _targetIns.error) || AEI18n.t('无法确认源目录和目标目录是否独立，已中止覆盖。'));
+                        }
+                        if (_targetIns.hasData) {
+                            var _ovNames = _targetIns.entries;
                             var _ovList = _ovNames.length
                                 ? AEI18n.t('（{count} 项：{names}{more}）', {
                                     count: _ovNames.length,
@@ -2856,8 +3018,8 @@
                                     more: _ovNames.length > 10
                                         ? AEI18n.t(' 等 {count} 项', { count: _ovNames.length }) : ''
                                 })
-                                : AEI18n.t('（清单不可读，按已有数据处理）');
-                            var _ovMsg = AEI18n.t('目标目录已存在 AS_ExtP 数据{list}。\n\n继续将先删除目标目录中的现有数据（优先移入回收站；无法移入时将永久删除，不可恢复），再用当前目录「{current}」的数据整份覆盖。\n\n目标路径：\n「{target}」\n\n此操作不可撤销，是否覆盖？', {
+                                : '';
+                            var _ovMsg = AEI18n.t('目标目录已存在 AS_ExtP 数据{list}。\n\n将从「{current}」复制并校验数据，目标原件保留在目标目录下的 .asextp-backup-* 文件夹。\n\n目标路径：\n「{target}」\n\n是否覆盖？', {
                                 list: _ovList,
                                 current: oldDir,
                                 target: newDir
@@ -2869,36 +3031,70 @@
                                 if (_ovNoConfirmEl) _ovNoConfirmEl.value = activeGlobalSettings.dataDir || '';
                                 return;
                             }
+                            _ovMsg += '\n\n' + consent;
                             var _ovOk = false;
                             try { _ovOk = await global.showConfirm(AEI18n.t('数据目录已存在数据 - 是否覆盖？'), _ovMsg, 'danger'); } catch (_) { _ovOk = false; }
                             if (!_ovOk) {
                                 console.log('[Main] 用户取消覆盖目标目录数据，未切换: ' + newDir);
                                 var _ovResetEl = document.getElementById('globalDataDir');
                                 if (_ovResetEl) _ovResetEl.value = activeGlobalSettings.dataDir || '';
-                                if (global.AEToast) global.AEToast.show(AEI18n.t('已取消切换：目标目录未做任何更改，数据目录仍为「') + oldDir + AEI18n.punct('」。', '".', '」。', '“.', '”.', ' ».', '».'), 'warn');
+                                if (global.AEToast) global.AEToast.show(AEI18n.t('已取消切换，数据目录仍为「{dir}」。', { dir: oldDir }), 'warn');
                                 return;
                             }
                             _overwrite = true;
+                        } else {
+                            if (!global.showConfirm || !await global.showConfirm(AEI18n.t('切换数据目录'),
+                                newDir + '\n\n' + consent, 'confirm')) {
+                                if (global.AEToast) global.AEToast.show(AEI18n.t('已取消切换，数据目录仍为「{dir}」。', { dir: oldDir }), 'warn');
+                                return;
+                            }
                         }
-                        // 与其他设置的保存一致——**点保存即退出全局设置弹窗**，
-                        // 随后由进度弹窗接管（留在弹窗里既挡住进度、也不像"保存完成"）。
-                        // 取消覆盖确认等更早的 return 分支不会走到这里，弹窗仍开着可继续改。
+                    }
+                    if (_bgOverlayDraft != null) {
+                        next.bgOverlayImage = _bgOverlayDraft ? await _copyBgOverlay(_bgOverlayDraft, oldDir) : '';
+                        if (_bgOverlayDraft && !next.bgOverlayImage) return;
+                    }
+                    if (newDir !== oldDir) {
                         closeModal('globalSettingsModal');
-                        // 迁移期间显示**进度条弹窗**（覆盖删除 + 整份复制要数秒，
-                        // 只在完成后才弹重载确认，看着像卡住）。进度由迁移层 onProgress 回调驱动。
-                        _showDataDirProgress();
-                        // 路径变更 → 先验证权限，再迁移数据
-                        var result;
-                        try {
-                            result = (global.AEShared && typeof global.AEShared.migrateData === 'function')
-                                ? await global.AEShared.migrateData(oldDir, newDir, {
+                        var cancelled = _showDataDirProgress();
+                        progressOpen = true;
+                        var flushing = _flushForDataDirMigration();
+                        var validateSnapshot = await (cancelled ? Promise.race([flushing, cancelled]) : flushing);
+                        if (_dataDirProgressDismissed) return;
+                        writeGuard = global.AEFS && global.AEFS.watchDataDirWrites && global.AEFS.watchDataDirWrites(oldDir);
+                        var verifyMigration = function () {
+                            validateSnapshot();
+                            if (writeGuard && !writeGuard.valid()) {
+                                throw new Error(AEI18n.t('迁移期间有新数据写入，仍使用原目录，请重新迁移。'));
+                            }
+                        };
+                        verifyMigration();
+                        var closeProgress = document.getElementById('dataDirProgressCloseBtn');
+                        var transfer = global.AbortController && new global.AbortController();
+                        if (transfer && cancelled) cancelled.then(function () { transfer.abort(); });
+                        var migrating = (global.AEShared && typeof global.AEShared.migrateData === 'function')
+                                ? global.AEShared.migrateData(oldDir, newDir, {
                                     overwrite: _overwrite,
-                                    onProgress: _updateDataDirProgress
+                                    deferCommit: true,
+                                    signal: transfer && transfer.signal,
+                                    validate: verifyMigration,
+                                    cancelled: function () { return !progressOpen || _dataDirProgressDismissed; },
+                                    beforeWrite: function (target) {
+                                        // 已取消的枚举可能在下一次保存开始后才返回。
+                                        if (!progressOpen || _dataDirProgressDismissed) return false;
+                                        if (_overwrite && !_sameTargetEntries(_targetIns, target)) {
+                                            throw new Error(AEI18n.t('迁移期间有新数据写入，仍使用原目录，请重新迁移。'));
+                                        }
+                                        verifyMigration();
+                                        return true;
+                                    },
+                                    onProgress: function (event) {
+                                        if (progressOpen && !_dataDirProgressDismissed) _updateDataDirProgress(event);
+                                    }
                                 })
                                 : { ok: false, error: AEI18n.t('dataDir 模块未就绪') };
-                        } finally {
-                            _hideDataDirProgress();   // 成功/失败/异常都必须收起进度弹窗（不得残留）
-                        }
+                        var result = await (cancelled ? Promise.race([migrating, cancelled]) : migrating);
+                        if (_dataDirProgressDismissed) return;
                         if (!result || !result.ok) {
                             if (oldDir !== newDir) {
                                 var _migErr = (result && result.error) ? result.error : AEI18n.t('未知错误');
@@ -2923,7 +3119,17 @@
                             }
                             return;
                         }
-                        migrated = true;
+                        verifyMigration();
+                        if (result.samePhysical) {
+                            next.dataDir = original.dataDir || '';
+                            newDir = oldDir;
+                            if (global.AEToast) global.AEToast.show(result.note, 'warn');
+                        } else {
+                            migrated = true;
+                            if (closeProgress) closeProgress.disabled = true;
+                            // 重载前把主题草稿与目录一起写入，切换根目录后不再等待异步提交。
+                            if (typeof prepareThemeDraft === 'function') await prepareThemeDraft();
+                        }
                     }
                     activeGlobalSettings = next;
                     // 数据目录变更路径上，next 是**迁移 await 之前**（本函数开头）抓的快照；那些 await
@@ -2934,48 +3140,78 @@
                     // 「保存全局设置」即可触发）。主题键以 panelTheme 为唯一事实源，这里以它为准。
                     // 同样走 typeof 守卫 + 独立函数：本回调会被函数体抽取型套件放进受控作用域执行。
                     if (typeof resyncThemeState === 'function') resyncThemeState();
-                    // 同步 lowPerfMode 到全局，供各模块读取
+                    var beforeCommit;
+                    var published = false;
+                    if (migrated || (next.dataDir || '') !== (original.dataDir || '')) {
+                        beforeCommit = function () {
+                            if (migrated && !published) throw new Error(AEI18n.t('未能验证或切换目标目录，仍使用原目录。'));
+                            if (migrated) verifyMigration();
+                            pointerPending = true;
+                            if (!shared.verifyDataDirPointer(newDir, {
+                                expected: previousPointer, onPublished: function (version) { pointerVersion = version; }
+                            })) {
+                                throw new Error(AEI18n.t('无法写入宿主目录指针，请检查默认数据目录的权限。'));
+                            }
+                        };
+                    }
+                    var retryError;
+                    if (migrated) {
+                        beforeCommit.prepare = async function () {
+                            verifyMigration();
+                            if (!result.publish || !await result.publish()) {
+                                if (result.blocked && result.prepareRetry) {
+                                    retryError = new Error(result.blocked);
+                                    throw retryError;
+                                }
+                                throw new Error(AEI18n.t('未能验证或切换目标目录，仍使用原目录。'));
+                            }
+                            published = true;
+                        };
+                    }
+                    // 等待确认和复核时不占用设置写入队列，每次重试都重新读取并序列化设置。
+                    for (;;) {
+                        try {
+                            var saved = await saveGlobalSettings(activeGlobalSettings, beforeCommit);
+                            break;
+                        } catch (saveError) {
+                            if (!retryError || saveError !== retryError || !global.showConfirm) throw saveError;
+                            retryError = null;
+                            console.warn('[Main] ' + saveError.message);
+                            _stopDataDirProgressWatchdog();
+                            var retry = await global.showConfirm(AEI18n.t('切换数据目录'),
+                                saveError.message + '\n\n' + AEI18n.t('点「确定」重新校验并重试。取消后继续使用原目录。'), 'confirm');
+                            if (!retry) {
+                                openModal('globalSettingsModal');
+                                if (global.AEToast) global.AEToast.show(AEI18n.t('已取消切换，数据目录仍为「{dir}」。', { dir: oldDir }), 'warn');
+                                return;
+                            }
+                            _startDataDirProgressWatchdog();
+                            verifyMigration();
+                            if (!await result.prepareRetry() ||
+                                (shared.readDataDirPointer && (shared.readDataDirPointer() || '') !== previousPointer)) {
+                                throw new Error(AEI18n.t('源数据、暂存副本或目录指针未通过复核。仍使用原目录，请重新迁移。'));
+                            }
+                            if (typeof resyncThemeState === 'function') resyncThemeState();
+                        }
+                    }
+                    if (saved === false) {
+                        if (progressOpen) openModal('globalSettingsModal');
+                        if (global.AEToast) global.AEToast.show(AEI18n.t('全局设置保存失败：写入持久层失败（存储配额满或加密异常），请重试。'), 'error');
+                        return;
+                    }
+                    committed = true;
+                    reloadAfterSave = migrated;
+                    if (pointerPending) {
+                        shared.syncDataDirSetting(next.dataDir || '', newDir);
+                        pointerPending = false;
+                    }
+                    if (!migrated && typeof applyThemeKeysAfterSave === 'function') await applyThemeKeysAfterSave();
                     global.AE_ExtP_LowPerfMode = !!next.lowPerfMode;
-                    // 实时通知桌宠 controller 切换低性能模式（FPS 降级即时生效）
                     if (global.AEDeepseekPet && global.AEDeepseekPet.controller && typeof global.AEDeepseekPet.controller.setLowPerfMode === 'function') {
                         global.AEDeepseekPet.controller.setLowPerfMode(!!next.lowPerfMode);
                     }
-                    // 实时通知 agent 模块：开启低性能模式时停止粒子引擎
                     if (global.AEAgent && typeof global.AEAgent.setLowPerfMode === 'function') {
                         global.AEAgent.setLowPerfMode(!!next.lowPerfMode);
-                    }
-                    if (global.AEShared && typeof global.AEShared.syncDataDirSetting === 'function') {
-                        global.AEShared.syncDataDirSetting(next.dataDir || '');
-                        // 同步新数据目录到 Bridge Server（错误日志路径跟随；
-                        // 统一入口强制重发，非 2xx/异常按失败告警且可重试）
-                        try {
-                            if (typeof global.AEShared.resyncDataDirToBridge === 'function') {
-                                global.AEShared.resyncDataDirToBridge();
-                            }
-                        } catch (_) {}
-                    }
-                    // 写入失败（writeRaw 捕获配额满/加密异常后返回 false）——error toast
-                    // + 保持弹窗开启供重试，不继续走清背景图/关弹窗/成功提示
-                    // CP-2：迁移已执行时明示半迁移态——数据已拷贝/指针已切换，但设置未落盘，
-                    // 直接关弹窗并重启会让目录选择静默回退；重试不会重复迁移（此时
-                    // getDataDir 已指向新目录，newDir === oldDir 跳过迁移）可自愈
-                    var saved = await saveGlobalSettings(activeGlobalSettings);
-                    // 主题键交给 panelTheme 落盘（写入口唯一化）。**必须走 typeof 守卫 + 独立函数**：
-                    // 本回调被若干「函数体抽取型」套件
-                    // 放进受控形参表里执行，那里没有本模块的顶层绑定
-                    // （panelTheme / _tempCustomColors），直接引用会抛 ReferenceError 并吞掉其后全部步骤。
-                    if (saved !== false && typeof applyThemeKeysAfterSave === 'function') {
-                        await applyThemeKeysAfterSave();
-                    }
-                    if (saved === false) {
-                        console.error('[Main] 全局设置写入持久层失败');
-                        // 迁移分支已按「保存即关弹窗」——失败时把弹窗开回来，
-                        // 保住的「失败仍可继续重试」语义（字段值仍在，点保存即可重试）
-                        if (migrated) { try { openModal('globalSettingsModal'); } catch (_) {} }
-                        if (global.AEToast) global.AEToast.show(migrated
-                            ? AEI18n.t('全局设置保存失败（存储配额满或加密异常）。数据已复制到新目录「') + newDir + AEI18n.t('」，请重试保存完成切换（不会重复迁移）；若直接关闭弹窗并重启，数据目录将回退为「') + oldDir + AEI18n.punct('」。', '".', '」。', '“.', '”.', ' ».', '».')
-                            : AEI18n.t('全局设置保存失败：写入持久层失败（存储配额满或加密异常），请重试。'), 'error');
-                        return;
                     }
                     // 调试模式：落盘成功后才应用（拨动开关不产生任何副作用）——调试日志栏、
                     // 调试项可见性、引擎侧已渲染消息的重建登记都在 AEAgent.setDebugMode 里。
@@ -3010,12 +3246,10 @@
                                     left: _nm.length,
                                     names: _nm.join(AEI18n.punct('、', ', '))
                                 })
-                                : AEI18n.t('已迁移 {done} 项', { done: result.migrated }))
+                                : result.migrated > 0
+                                    ? AEI18n.t('已复制并校验 {done} 项', { done: result.migrated })
+                                    : AEI18n.t('已迁移 {done} 项', { done: result.migrated }))
                             : AEI18n.t('旧目录内容已复制');
-                        // 覆盖模式下如实报告目标侧被删除的条目数（镜像前先清的目标数据）
-                        if (result && typeof result.replaced === 'number' && result.replaced > 0) {
-                            _detail += AEI18n.t('（覆盖：目标目录原有 {count} 项已先删除）', { count: result.replaced });
-                        }
                         // 九续：库索引里的旧根路径重写失败时如实告知（数据已复制完、迁移成功，
                         // 但换目录后这些库可能出现重复条目）——warn 由 dataDir 侧给出，不在这里编造
                         if (result && typeof result.warn === 'string' && result.warn) {
@@ -3026,29 +3260,16 @@
                         if (result && typeof result.note === 'string' && result.note) {
                             _detail += AEI18n.punct('（', ' (') + result.note + AEI18n.punct('）', ')');
                         }
-                        // 三库/会话/画布 store 仍是旧目录字符串快照，重载面板前
-                        // 新增数据仍写入旧目录；删除必须以「重载 + 核对」为前提。
-                        // 不再 2 秒自动重载（toast 来不及读）——改由
-                        // _promptReloadAfterDataDirMigration 弹窗讲清详情与「需要重载」，
-                        // **点确认才重载**；点取消则只留一条 warn 提醒（勿删旧目录）。
-                        var _promptFn = (typeof global.__aePromptReloadAfterDataDirMigration === 'function')
-                            ? global.__aePromptReloadAfterDataDirMigration : null;
-                        if (_promptFn) {
-                            try {
-                                await _promptFn(_detail, oldDir, newDir);
-                            } catch (_rErr) {
-                                console.error('[Main] 重载确认弹窗异常: ' + (_rErr && _rErr.message ? _rErr.message : _rErr));
-                                if (global.AEToast) {
-                                    global.AEToast.show(AEI18n.t('数据已迁移至：') + newDir + AEI18n.punct('（', ' (') + _detail + AEI18n.punct('）。', ').')
-                                        + AEI18n.t('请手动重载面板；重载前请勿删除旧目录：') + oldDir, 'warn', { autoHideMs: 0 });
-                                }
-                            }
-                        } else if (global.AEToast) {
-                            // 注入缺失（异常环境）：至少把事实与提醒如实说出去
-                            global.AEToast.show(AEI18n.t('数据已迁移至：') + newDir + AEI18n.punct('（', ' (') + _detail + AEI18n.punct('）。', ').')
-                                + AEI18n.t('重载面板前新数据仍会写入旧目录，请勿删除旧目录：') + oldDir
-                                + AEI18n.t('。重载后请核对数据无误再手动删除旧目录。'), 'warn', { autoHideMs: 0 });
+                        var summary = [AEI18n.t('数据已迁移至：{dir}（{detail}）。', { dir: newDir, detail: _detail })];
+                        if (result.replaced > 0) {
+                            summary.push(AEI18n.t('目标原有 {count} 项已备份至 {path}。', { count: result.replaced, path: result.backup }));
                         }
+                        if (result.migrated > 0) {
+                            summary.push(AEI18n.t('若 AE 工程引用了旧目录中的文件，清理旧目录后可能需要重新链接素材。'));
+                        }
+                        receipt = { dir: newDir, warn: !!result.warn, message: summary.join('\n') };
+                        try { global.sessionStorage.setItem('AS_ExtP.dataDirReceipt', JSON.stringify(receipt)); }
+                        catch (_) { if (global.AEToast) global.AEToast.show(receipt.message, receipt.warn ? 'warn' : 'success'); }
                     }
                     // 热盒热键请求（须在 syncDataDirSetting 之后 → 写进新数据目录）：
                     // 与 config.json 当前值不同才写请求；AEGP IdleHook 空闲时处理，删文件 = 应答
@@ -3067,33 +3288,51 @@
                         }
                         _hotkeyPending = null;
                     }
-                    // 清理不再被引用的旧背景图（换图/清除的文件删除在此真正落盘）
-                    _cleanBgOverlayDir(activeGlobalSettings.bgOverlayImage || '');
-                    _bgOverlayImageAtOpen = activeGlobalSettings.bgOverlayImage || '';
+                    _bgOverlayDraft = null;
                     applyGlobalSettingsToUI();
-                    // 语言设置写 localStorage 作为启动期唯一事实源；写成功即重载面板（设置行常显「切换后重载面板生效」）。
-                    // 不弹二次确认：showConfirm 由 Agent 模块提供，全局设置保存时可能尚未挂载；
-                    // 保存本身就是显式动作，重载与会话持久化互不依赖（会话落 AEFS/store）。
+                    // 语言和数据目录同时更改时，共用一次重载。
                     var prevLocale = global.AEI18n ? global.AEI18n.getLocaleSetting() : 'auto';
                     var nextLocale = activeGlobalSettings.uiLocale || 'auto';
                     if (global.AEI18n) {
                         global.AEI18n.setLocaleSetting(nextLocale);
-                        if (nextLocale !== prevLocale) global.location.reload();
+                        if (nextLocale !== prevLocale && !migrated) global.location.reload();
                     }
-                    // 迁移路径已在弹重载确认前关过（见上方 closeModal）——此处只补非迁移路径
-                    if (!migrated) closeModal('globalSettingsModal');
+                    if (!progressOpen) closeModal('globalSettingsModal');
                     if (global.AEToast) global.AEToast.show(AEI18n.t('全局设置已保存'), 'success');
                 } catch (e) {
-                    // 兜底迁移/同步链抛出的任何异常——否则成为 unhandled rejection，
-                    // 弹窗不关且无提示；现统一 error toast + 保持弹窗开启
                     console.error('[Main] 全局设置保存失败: ' + (e && e.message ? e.message : e));
-                    // 迁移分支过了首个 await 就先关了设置弹窗（保存即退出）——若异常发生在
-                    // 关闭之后、migrated 置位之前，弹窗会一直关着（要用户自己找齿轮重开）。
-                    // 与「迁移失败 / 持久化失败」两分支的重开口径对齐。
-                    if (!migrated) { try { openModal('globalSettingsModal'); } catch (_) {} }
-                    if (global.AEToast) global.AEToast.show(AEI18n.t('全局设置保存失败：') + (e && e.message ? e.message : e), 'error');
+                    if (!committed) { try { openModal('globalSettingsModal'); } catch (_) {} }
+                    if (global.AEToast) global.AEToast.show((committed ? '' : AEI18n.t('全局设置保存失败：')) + (e && e.message ? e.message : e), 'error');
                 } finally {
-                    _globalSettingsSaving = false;
+                    try {
+                        if (writeGuard) writeGuard.release();
+                        if (!committed) {
+                            activeGlobalSettings = original;
+                            var keepPublishedTarget = false;
+                            if (pointerPending && !shared.verifyDataDirPointer(previousPointer || oldDir, {
+                                expected: newDir, expectedVersion: pointerVersion
+                            })) {
+                                var livePointer = shared.readDataDirPointer && shared.readDataDirPointer();
+                                keepPublishedTarget = !livePointer || livePointer === newDir ||
+                                    (shared.classifyDataDirMove && shared.classifyDataDirMove(livePointer, newDir).kind === 'same');
+                                if (global.AEToast && (!livePointer || livePointer !== previousPointer)) {
+                                    global.AEToast.show(AEI18n.t('无法写入宿主目录指针，请检查默认数据目录的权限。'), 'error', { autoHideMs: 0 });
+                                }
+                            }
+                            if (result && result.rollback && (keepPublishedTarget || !await result.rollback()) && global.AEToast) {
+                                global.AEToast.show(AEI18n.t('目标目录未能自动恢复。请保留并核对 {path} 下的迁移文件和备份。', { path: newDir }),
+                                    'error', { autoHideMs: 0 });
+                            }
+                        }
+                        if (migrationUNC && AEFS.setMigrationUncRoot) {
+                            if (!await AEFS.setMigrationUncRoot('') && shared.resyncDataDirToBridge) shared.resyncDataDirToBridge();
+                        }
+                    } finally {
+                        if (progressOpen) _hideDataDirProgress();
+                        progressOpen = false;
+                        _globalSettingsSaving = false;
+                        if (reloadAfterSave) global.location.reload();
+                    }
                 }
             });
         }
@@ -3123,22 +3362,30 @@
 
         var soundVolSlider = document.getElementById('globalSoundVolume');
         if (soundVolSlider) {
-            var _volPreviewTimer = 0;
+            var _volPreviewAt = -Infinity;
+            var _volPreviewValue = null;
+            function previewVolume(v, final) {
+                var elapsed = Date.now() - _volPreviewAt;
+                if (v === 0) {
+                    _volPreviewValue = null;
+                    _volPreviewAt = -Infinity;
+                    return;
+                }
+                if (final ? _volPreviewValue === v : elapsed < 250) return;
+                _volPreviewAt = Date.now();
+                _volPreviewValue = v;
+                if (typeof aeBeep === 'function') aeBeep('soft');
+            }
             soundVolSlider.addEventListener('input', () => {
                 var v = Math.max(0, Math.min(1, parseInt(soundVolSlider.value, 10) / 100));
-                global.__aeSoundVolume = v;
+                applySoundVolume(v);
                 var label = document.getElementById('globalSoundVolumeLabel');
                 if (label) label.textContent = Math.round(v * 100) + '%';
-                // 节流预览：拖动中每 250ms 播放一次，松手时再播一次
-                if (!_volPreviewTimer) {
-                    _volPreviewTimer = setTimeout(() => { _volPreviewTimer = 0; }, 250);
-                    if (typeof aeBeep === 'function' && v > 0) aeBeep('soft');
-                }
+                previewVolume(v, false);
             });
             soundVolSlider.addEventListener('change', () => {
-                if (_volPreviewTimer) { clearTimeout(_volPreviewTimer); _volPreviewTimer = 0; }
                 var v = Math.max(0, Math.min(1, parseInt(soundVolSlider.value, 10) / 100));
-                if (typeof aeBeep === 'function' && v > 0) aeBeep('soft');
+                previewVolume(v, true);
             });
         }
 
@@ -3149,6 +3396,7 @@
             var _MAX_CHARGE_MS = 1500; // 蓄满 100% 所需时长
             var _chargeStart = 0;
             var _chargeRaf = 0;
+            var _flightRaf = 0;
             var _volIndicatorIcon = volIndicator.querySelector('.vol-indicator-icon');
             var _chargeRing = volIndicator.querySelector('.vol-charge-ring');
             var _thumbW = 16; // 与 CSS thumb 宽度一致
@@ -3173,6 +3421,8 @@
             // 把黄点作为滑块可见点，摆放到数值 v 对应的位置
             function _placeProjectile(v) {
                 if (!volProjectile) return;
+                if (_flightRaf) cancelAnimationFrame(_flightRaf);
+                _flightRaf = 0;
                 var c = _thumbCenter(v);
                 volProjectile.style.transition = 'none';
                 volProjectile.style.left = c.left + 'px';
@@ -3206,7 +3456,7 @@
                 var value = Math.max(0, Math.min(100, Math.round(c * 100)));
                 soundVolSlider.value = value;
                 var v = value / 100;
-                global.__aeSoundVolume = v;
+                applySoundVolume(v);
                 var label = document.getElementById('globalSoundVolumeLabel');
                 if (label) label.textContent = Math.round(v * 100) + '%';
                 if (typeof aeBeep === 'function' && v > 0) aeBeep('soft');
@@ -3243,18 +3493,28 @@
                     volProjectile.style.left = (u * u * sx + 2 * u * p * cx + p * p * ex) + 'px';
                     volProjectile.style.top = (u * u * sy + 2 * u * p * cy + p * p * ey) + 'px';
                     if (p < 1) {
-                        requestAnimationFrame(step);
+                        _flightRaf = requestAnimationFrame(step);
                     } else {
-                        // 落地：同一个黄点停稳在 thumb 位置，作为滑块上唯一的可见点
-                        _placeProjectile(c);
+                        _flightRaf = 0;
+                        _placeProjectile(Number(soundVolSlider.value) / 100);
                     }
                 })(performance.now());
             }
 
             var _charging = false;   // 本次按下有效标志——别处按下拖到图标上释放的 pointerup 不触发
+            if (volProjectile && typeof global.ResizeObserver === 'function') {
+                var volumeResize = new global.ResizeObserver(function () {
+                    if (!_charging && !_flightRaf && soundVolSlider.offsetWidth) {
+                        _placeProjectile(Number(soundVolSlider.value) / 100);
+                    }
+                });
+                volumeResize.observe(soundVolSlider);
+            }
             volIndicator.addEventListener('pointerdown', function (e) {
                 if (e.button !== 0) return;
                 e.preventDefault();
+                if (_flightRaf) cancelAnimationFrame(_flightRaf);
+                _flightRaf = 0;
                 // 原生滑块黄点已全局隐藏，发射黄点即为滑块唯一可见点；蓄力期间隐藏，松手发射时再出现
                 if (volProjectile) volProjectile.style.opacity = '0';
                 try { volIndicator.setPointerCapture(e.pointerId); } catch (_) {}
@@ -3277,11 +3537,21 @@
                 _charging = false;
                 if (_chargeRaf) { cancelAnimationFrame(_chargeRaf); _chargeRaf = 0; }
                 if (typeof aeChargeStop === 'function') aeChargeStop(); // 蓄力音效停止
-                _fire();
+                return true;
+            }
+            function _cancelCharge() {
+                if (!_endCharge()) return;
+                global.__aeSyncVolProjectile();
                 _setCharge(0);
             }
-            volIndicator.addEventListener('pointerup', _endCharge);
-            volIndicator.addEventListener('pointercancel', _endCharge);
+            volIndicator.addEventListener('pointerup', function () {
+                if (!_endCharge()) return;
+                _fire();
+                _setCharge(0);
+            });
+            volIndicator.addEventListener('pointercancel', _cancelCharge);
+            volIndicator.addEventListener('lostpointercapture', _cancelCharge);
+            global.addEventListener('blur', _cancelCharge);
 
             // 拖动滑块时，同步黄点作为可见点跟随数值
             soundVolSlider.addEventListener('input', function () {
@@ -3297,74 +3567,12 @@
         var browseBgOverlayBtn = document.getElementById('browseBgOverlayBtn');
         if (browseBgOverlayBtn) {
             browseBgOverlayBtn.addEventListener('click', function () {
-                if (!global.AEPickGuard) return;
+                if (!global.AEPickGuard || _globalSettingsSaving) return;
+                var version = ++_bgPickerVersion;
                 global.AEPickGuard.pickFile({ title: AEI18n.t('选择背景图片') }, function (srcPath) {
-                    // 二次防御：若面板已关闭，放弃后续 DOM 写入与背景应用，避免脏数据
-                    if (!_isGlobalSettingsOpen()) return;
-                    if (!srcPath) return;
-                    // 拷贝到数据目录 temp/bg-overlay/ 下（temp 在安全命名空间内）
-                    var dataDir = global.AEShared && typeof global.AEShared.getDataDir === 'function'
-                        ? global.AEShared.getDataDir().dir : '';
-                    if (!dataDir || typeof AEFS === 'undefined' || typeof AEFS.copyFile !== 'function') {
-                        if (global.AEToast) global.AEToast.show(AEI18n.t('文件系统不可用，无法拷贝图片'), 'error');
-                        return;
-                    }
-                    var fileName = srcPath.replace(/\\/g, '/').split('/').pop();
-                    var dirRel = 'temp\\bg-overlay';
-                    var dirAbs = dataDir.replace(/\\+$/, '') + '\\' + dirRel;
-                    // 确保目录存在，随后列目录做同名唯一化：copyFile 为无条件覆盖语义，
-                    // 直接用源文件名会在用户选了另一张同名图又未保存关闭时，静默改写已保存
-                    // 背景图的内容（未保存关闭的快照恢复只保路径存活，不保内容）。
-                    AEFS.mkdir(dirAbs).then(function () {
-                        // 三态取清单（不再是 listFiles 的「失败折叠成 []」）。折叠成空表
-                        // 会让「同名唯一化」把已保存的背景图当成不存在 → copyFile 无条件覆盖
-                        // 语义直接**静默改写已保存图的内容**。
-                        // 只有 ok(data) 与 NOT_FOUND（新目录）才继续；其余失败如实拒绝本次设置。
-                        return (typeof AEFS.listFilesResult === 'function')
-                            ? AEFS.listFilesResult(dirAbs)
-                            : AEFS.listFiles(dirAbs).then(function (names) { return { ok: true, data: names }; });
-                    }).then(function (fr) {
-                        var chCode = (fr && fr.ok !== true && fr.error && fr.error.code) ? fr.error.code : '';
-                        if (!fr || fr.ok !== true) {
-                            if (chCode === 'NOT_FOUND') { fr = { ok: true, data: [] }; }   // 目录刚建/不存在：无同名可冲突
-                            else {
-                                console.warn('[Main] 背景图目录清单读取失败 (' + (chCode || '未知') + ')，拒绝设置以避免覆盖已保存图: ' + dirAbs);
-                                if (global.AEToast) global.AEToast.show(AEI18n.t('背景图目录清单读取失败（') + (chCode || AEI18n.t('通道故障')) + AEI18n.t('），为避免覆盖已保存的背景图已取消本次设置，请重试'), 'error');
-                                return;
-                            }
-                        }
-                        var names = Array.isArray(fr.data) ? fr.data : [];
-                        var taken = {};
-                        (Array.isArray(names) ? names : []).forEach(function (n) { taken[String(n)] = true; });
-                        var dot = fileName.lastIndexOf('.');
-                        var stem = dot > 0 ? fileName.substring(0, dot) : fileName;
-                        var ext = dot > 0 ? fileName.substring(dot) : '';
-                        var unique = fileName;
-                        for (var i = 1; taken[unique] && i <= 999; i++) unique = stem + '-' + i + ext;
-                        // 999 个同名候选全部冲突时，unique 保持最后一个冲突名，
-                        // copyFile 的无条件覆盖语义会静默改写已保存背景图内容（防
-                        // 覆盖机制失效）——显式拒绝并提示，不再静默回退覆盖语义
-                        if (taken[unique]) {
-                            if (global.AEToast) global.AEToast.show(AEI18n.t('同名背景图超过 999 个，请先清理背景图临时目录'), 'error');
-                            return;
-                        }
-                        var dstRel = dirRel + '\\' + unique;
-                        var dstAbs = dirAbs + '\\' + unique;
-                        return AEFS.copyFile(srcPath, dstAbs).then(function (ok) {
-                            if (!ok) {
-                                if (global.AEToast) global.AEToast.show(AEI18n.t('图片拷贝失败，请检查文件是否可读'), 'error');
-                                return;
-                            }
-                            // 异步拷贝完成后再校验一次面板状态（拷贝期间用户可能关闭面板）
-                            if (!_isGlobalSettingsOpen()) return;
-                            // 旧图的删除延后到保存/关闭时（_cleanBgOverlayDir），避免未保存关闭时旧路径指向已删除文件
-                            activeGlobalSettings.bgOverlayImage = dstRel;
-                            var pathEl = document.getElementById('globalBgOverlayPath');
-                            if (pathEl) pathEl.value = dstRel;
-                            applyBgOverlay(activeGlobalSettings);
-                            if (global.AEToast) global.AEToast.show(AEI18n.t('背景图片已设置'), 'success');
-                        });
-                    });
+                    if (!srcPath || !_isGlobalSettingsOpen() || _globalSettingsSaving || version !== _bgPickerVersion) return;
+                    _bgOverlayDraft = srcPath;
+                    _previewBgOverlay();
                 });
             });
         }
@@ -3372,19 +3580,17 @@
         var clearBgOverlayBtn = document.getElementById('clearBgOverlayBtn');
         if (clearBgOverlayBtn) {
             clearBgOverlayBtn.addEventListener('click', function () {
-                // 仅清除预览（内存 + UI）；图片文件的删除延后到保存/关闭时（_cleanBgOverlayDir），
-                // 否则未保存关闭时恢复旧路径会指向已被删除的文件，叠加层无法恢复
-                activeGlobalSettings.bgOverlayImage = '';
-                var pathEl = document.getElementById('globalBgOverlayPath');
-                if (pathEl) pathEl.value = '';
-                applyBgOverlay(activeGlobalSettings);
+                if (_globalSettingsSaving) return;
+                _bgPickerVersion++;
+                _bgOverlayDraft = '';
+                _previewBgOverlay();
             });
         }
 
-        // 实时预览：透明度 / 对比度 / 混合模式 / 填充模式 / 黑白
         function _previewBgOverlay() {
-            var preview = readGlobalSettingsFromUI();
-            applyBgOverlay(preview);
+            var pathEl = document.getElementById('globalBgOverlayPath');
+            if (pathEl && _bgOverlayDraft != null) pathEl.value = _bgOverlayDraft;
+            applyBgOverlay(readGlobalSettingsFromUI(), _bgOverlayDraft);
         }
         var bgOpacitySlider = document.getElementById('globalBgOverlayOpacity');
         var bgOpacityInput = document.getElementById('globalBgOverlayOpacityLabel');
@@ -4197,18 +4403,6 @@
             var dataDir = await global.AEShared.initDataDir();
             console.log('[Main] dataDir resolved: ' + (dataDir || '(empty)'));
 
-            // 用户增补表（AST 门白名单）冷启动重放：ast-gate/userTable.js 随 scripts.manifest
-            // 在 initDataDir 之前装载，模块 init 的 fire-and-forget _load() 遇到空数据目录只能
-            // 落空（其设计是不固化结果、等下次调用重读），而启动链没有后续调用时——
-            // 重启后盘上增补表静默不生效，门只剩 seed 表（实测：ast-gate-user-table.json
-            // 已收录 Layer.Effects，重启后仍报「类型 Layer 未收录成员 Effects」）。
-            // 数据目录就绪后补一次 load()，把盘上增补重放进类型表。
-            if (global.AEGate && global.AEGate.userTable && typeof global.AEGate.userTable.load === 'function') {
-                try {
-                    global.AEGate.userTable.load();
-                } catch (_) { /* 增补表加载失败不阻断启动：门仍按 seed 表 fail-closed 运行 */ }
-            }
-
             // 等 Bridge 就绪。优先用 MCP Bridge 的 WebSocket 握手信号（桥与 /health 同源同端口，
             // WS onopen 即代表 HTTP 可用，见 communicationProvider.waitForBridgeConnected），
             // 取代冷启动时易因 HTTP 探测 fetch 挂起而误判的 waitForReady 轮询；
@@ -4249,25 +4443,6 @@
                 if (!bridgeOk) {
                     console.warn('[Main] Bridge unavailable - continuing with reduced functionality');
                 }
-                // Bridge 就绪后同步数据目录（含用户自定义路径），Bridge 据此定位错误日志
-                if (bridgeOk) {
-                    try {
-                        var resolvedDir = global.AEShared.getDataDir();
-                        if (resolvedDir && resolvedDir.dir) {
-                            // 写宿主指针文件：数据目录确定后，让原生插件随自定义目录定位 effects/
-                            if (typeof global.AEShared.writeDataDirPointer === 'function') {
-                                try { global.AEShared.writeDataDirPointer(resolvedDir.dir); } catch (_) {}
-                            }
-                            // /4：走统一同步入口（force 重发 + 非 2xx/异常按失败告警
-                            // 且保留重试可能），不再直接 fetch 吞掉非 2xx
-                            if (typeof global.AEShared.resyncDataDirToBridge === 'function') {
-                                global.AEShared.resyncDataDirToBridge();
-                            }
-                        }
-                    } catch (e) {
-                        console.warn('[Main] 同步数据目录到 Bridge 异常: ' + e);
-                    }
-                }
             }
         }
         // 全局设置（含自定义数据目录）必须在任何模块 init 之前读取并同步到
@@ -4285,10 +4460,39 @@
         try {
             activeGlobalSettings = await loadGlobalSettings();
             global.AE_ExtP_LowPerfMode = !!activeGlobalSettings.lowPerfMode;
+            applySoundVolume(activeGlobalSettings.soundVolume);
             if (global.AEShared && typeof global.AEShared.syncDataDirSetting === 'function') {
-                global.AEShared.syncDataDirSetting(activeGlobalSettings.dataDir || '');
+                var pointerSync = {};
+                var pointerOk = global.AEShared.syncDataDirSetting(activeGlobalSettings.dataDir || '', null, pointerSync);
+                // 同步请求已触发刷新，复用同一次刷新，模块初始化前最多重试一次。
+                if (pointerSync.unauthorized && global.Bridge && global.Bridge.refreshBridgeToken) {
+                    try {
+                        await global.Bridge.refreshBridgeToken();
+                        pointerOk = global.AEShared.syncDataDirSetting(activeGlobalSettings.dataDir || '', null, pointerSync);
+                    } catch (err) {
+                        console.warn('[Main] Bridge 刷新后同步宿主目录失败', err);
+                    }
+                }
+                var bootRoot = global.AEShared.getDataDir();
+                if (global.AEShared.resyncDataDirToBridge) await global.AEShared.resyncDataDirToBridge();
+                if (bootRoot.fallback && global.AEToast) {
+                    global.AEToast.show(AEI18n.t('自定义目录不可用，本次使用 {dir}。请保留两处数据，恢复连接后核对改动。', { dir: bootRoot.dir }), 'warn', { autoHideMs: 0 });
+                }
+                if (pointerOk === false && global.AEToast) {
+                    var pointerWarning;
+                    if (pointerSync.unauthorized) {
+                        pointerWarning = 'Bridge HTTP 401 · ' + AEI18n.t('鉴权失败') + AEI18n.t('。请重启 Bridge 后重试。');
+                    } else if (pointerSync.conflict) {
+                        pointerWarning = AEI18n.t('已跳过') + ' data-dir.txt' + AEI18n.t('。请检查目标目录是否有变化或被占用。');
+                    } else {
+                        pointerWarning = AEI18n.t('无法写入宿主目录指针，请检查默认数据目录的权限。');
+                    }
+                    global.AEToast.show(pointerWarning, 'warn', { autoHideMs: 0 });
+                }
             }
-            console.log('[Main] 启动期已同步数据目录: ' + (global.AEShared.getDataDir ? (global.AEShared.getDataDir().dir || '(empty)') : '(n/a)'));
+            if (global.AEGate && global.AEGate.userTable && global.AEGate.userTable.load) {
+                global.AEGate.userTable.load();
+            }
             // 数据根落在 UNC 网络共享（域环境 %APPDATA% 被重定向）时
             // 给一次客观提示，不阻断使用。启动链路仅此处触发一次；走既有 AEToast 通道，
             // 不新增组件。uncRoot 由 dataDir.js 解析时登记（AEFS 白名单同一真相源）。
@@ -4301,6 +4505,7 @@
                 }
             } catch (_) {}
         } catch (e) {
+            applySoundVolume(activeGlobalSettings.soundVolume);
             console.warn('[Main] 启动期同步全局设置/数据目录失败，按默认目录降级: ' + (e && e.message ? e.message : e));
         }
         // 首次启动/每次启动：向**当前生效**的数据目录补种种子数据。
@@ -4334,7 +4539,9 @@
                 ? (global.AEShared.getDataDir().dir || '') : '';
             var _rootProbe = (_probeDir && global.AEShared && typeof global.AEShared.probeDataRoot === 'function')
                 ? global.AEShared.probeDataRoot(_probeDir) : { ok: true, reason: '' };
-            if (_rootProbe && _rootProbe.ok === false) {
+        if (_rootProbe && _rootProbe.unverified) {
+            console.warn('[Main] 数据目录存在，暂未验证写入权限: ' + _probeDir + ' — ' + _rootProbe.reason);
+        } else if (_rootProbe && _rootProbe.ok === false) {
                 console.error('[Main] 数据根不可用: ' + _probeDir + ' — ' + _rootProbe.reason);
                 if (global.AEToast && typeof global.AEToast.show === 'function') {
                     global.AEToast.show(AEI18n.t('数据目录不可用：') + _probeDir + AEI18n.punct('（', ' (') + _rootProbe.reason + AEI18n.punct('）。', ').')
@@ -4550,13 +4757,14 @@
         console.log('[Main] bootstrap: after renderHomePanel');
         if (typeof initCustomSelects === 'function') initCustomSelects();
         bindHomeEvents();
-        global.AECube.init(navigateToModule);
+        global.AECube.init(function (moduleId) { navigateToModule(moduleId, true); });
         // 首次打开的 AI 免责声明闸门不在这里——它挡在 bootstrap 之前（见文件尾部的
         // startWithDisclaimerGate）：本函数只在闸门放行后才被调用，故下方时序与改动前一致。
         global.AEBoot.finish(staggerModuleCards);
         global.AEApp = global.AEApp || {};
         global.AEApp.navigateHome = navigateHome;
         global.AEApp.navigateToModule = navigateToModule;
+        global.AEApp.getModuleEntry = function () { return moduleEntry; };
         global.AEApp.startEffectsCacheGeneration = startEffectsCacheGeneration;
         global.AEEasterEgg.init(function () {
             global.AEBoot.finish(function () {
@@ -4613,6 +4821,7 @@
 
         console.log('[Main] bootstrap: complete');
 
+        _showDataDirReceipt();
         // 关闭耗时埋点转存：把上一轮关面板时 beforeunload 写进 localStorage 的记录
         // 追加到 <数据目录>\temp\logs\unload-timing.log（同步一次，几 KB；失败静默保留
         // localStorage 记录，下次启动再试）。只测量，不影响任何业务路径。
@@ -4679,7 +4888,7 @@
         console.error('[Main] bootstrap FATAL:', e);
         console.warn('[Main] bootstrap FATAL: ' + (e && e.message ? e.message : String(e)));
         // 启动失败也要收起启动动画，否则会卡住遮挡错误界面
-        try { global.AEBoot.setProgress(100, AEI18n.t('启动失败')); global.AEBoot.finish(); } catch (_) {}
+        try { global.AEBoot.setProgress(100, AEI18n.t('启动失败')); global.AEBoot.finish(null, { failed: true }); } catch (_) {}
         // 尝试显示错误提示，让用户知道出了问题
         try {
             var home = document.getElementById('homeView');
@@ -4754,6 +4963,10 @@
                 console.warn('[Main] first-run disclaimer failed: ' + (e && e.message ? e.message : e));
             }
         }
+        // 常规启动在设置读出前静音。首次确认页使用初始音量，确认反馈可延续至加载阶段。
+        var firstRun = gate && typeof global.AEFirstRunDisclaimer.isBlocking === 'function'
+            && global.AEFirstRunDisclaimer.isBlocking();
+        if (!firstRun) applySoundVolume(0);
         if (gate && typeof gate.then === 'function') {
             // 确认放行、以及闸门自身出错，都要进 bootstrap（后者宁可漏拦也不能白屏）
             gate.then(function () { bootstrap(); }, function (e) {

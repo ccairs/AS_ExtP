@@ -176,6 +176,7 @@
                             // 不能继承可能残留的 lane/子 Agent 停止态。
                             if (execOpts && typeof execOpts.getStopRequested === 'function') ctx.getStopRequested = execOpts.getStopRequested;
                             if (execOpts && typeof execOpts.getAbortSignal === 'function') ctx.getAbortSignal = execOpts.getAbortSignal;
+                            if (execOpts && execOpts.externalDispatch) ctx.externalDispatch = execOpts.externalDispatch;
                             // 执行侧**运行事实**：除了停止态，凡「本 runtime 的」
                             // 可变/身份状态都随执行上下文下发，供 handler 按执行者取用（而不是按注册者）：
                             //   execLane / getActiveCm / getActiveStore / getPlanApi / toolResultStore /

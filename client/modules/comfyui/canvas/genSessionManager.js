@@ -40,6 +40,7 @@
 
         // ── 瞬态（不持久化）──
         var _attached = false;
+        var _pendingResult = false;
         var _renderFns = null;
         var _phFrameHTML = null;   // 占位帧 HTML 生成函数（attach 后保存，detach 后保留）
         var _imgFrameHTML = null;  // 实图帧 HTML 生成函数（同上）
@@ -239,6 +240,7 @@
         // 存最终结果（替代 _runGen 中的 setResult + refreshDownstream）
         function writeResult(result) {
             if (!result) return;
+            if (!_attached) _pendingResult = true;
             // 归一化 image → images（部分 handler 只返回 image 字段）
             if (result.image && !(result.images && result.images.length)) {
                 result = { images: [result.image], text: result.text, video: result.video, image: result.image };
@@ -302,6 +304,7 @@
                         // refreshDownstreamPreviews 可能补填未完成的帧（兜底逻辑），读回修改
                         _syncFromNode(node);
                     }
+                    if (_paramsOk && _renderFns.onResultApplied) _renderFns.onResultApplied(state.nodeId);
                 }
             }
         }
@@ -332,16 +335,23 @@
         }
 
         // 绑定渲染回调，全量恢复 DOM
-        function attach(renderFns) {
+        function attach(renderFns, canvasLoaded) {
             _attached = true;
             _renderFns = renderFns;
             // 保存 HTML 生成函数（纯函数，detach 后保留）
             if (renderFns.phFrameHTML) _phFrameHTML = renderFns.phFrameHTML;
             if (renderFns.imgFrameHTML) _imgFrameHTML = renderFns.imgFrameHTML;
 
-            var node = _getNode();
-            if (!node) return;
+            // 仅原画布加载完成且查询确认节点已不存在时，撤销的节点才无需等待回填。
+            if (typeof renderFns.getNode !== 'function') return false;
+            var node;
+            try { node = renderFns.getNode(state.nodeId); } catch (_) { return false; }
+            if (!node) {
+                if (canvasLoaded) _pendingResult = false;
+                return false;
+            }
             _syncToNode(node);
+            _pendingResult = false;
 
             // 全量恢复 DOM
             if (state.batch.frameHTMLs.length > 0) {
@@ -396,6 +406,7 @@
                     }
                 }
             }
+            return true;
         }
 
         // 解绑渲染回调
@@ -434,6 +445,7 @@
             get queue() { return state.queue; },
             get progress() { return state.progress; },
             get isAttached() { return _attached; },
+            get hasPendingResult() { return _pendingResult; },
         };
     }
 
@@ -520,10 +532,7 @@
             var keys = Object.keys(_sessions);
             for (var i = 0; i < keys.length; i++) {
                 var s = _sessions[keys[i]];
-                if (s.canvasFile === canvasFile) {
-                    s.attach(renderFns);
-                    restoredIds.push(s.nodeId);
-                }
+                if (s.canvasFile === canvasFile && s.attach(renderFns, true)) restoredIds.push(s.nodeId);
             }
             return restoredIds;
         }
@@ -547,7 +556,7 @@
             var keys = Object.keys(_sessions);
             for (var i = 0; i < keys.length; i++) {
                 var s = _sessions[keys[i]];
-                if (s.status !== 'running') {
+                if (s.status !== 'running' && !s.hasPendingResult) {
                     if (keepCanvasFile && s.canvasFile === keepCanvasFile) continue;
                     delete _sessions[keys[i]];
                 }

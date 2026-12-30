@@ -1616,6 +1616,13 @@ static PF_Err Render(PF_InData* in_data, PF_OutData* out_data,
     host::LightUniforms lights;
     if (lightEnabled) lights = host::queryLightUniforms(in_data);
     host::rfLog("light-enabled", lightEnabled ? 1 : 0);
+    // 蒙版数据（可选）：只在源码引用 uMask*/iMask 时查询。
+    host::MaskUniforms masks;
+    const bool maskNeeded = glsl::maskDataNeeded(effectSourceCopy);
+    if (maskNeeded) {
+        masks = host::queryMaskUniforms(in_data, glsl::maskCoverageNeeded(effectSourceCopy));
+    }
+    host::rfLog("mask-needed", maskNeeded ? 1 : 0);
     // 「重算代数」（手动重算的缓存失效载体）：Render 回调里 params 有效，直接读。
     const double solveGen = (params && params[host::kIdxSolveGen])
                           ? static_cast<double>(params[host::kIdxSolveGen]->u.fs_d.value) : 0.0;
@@ -1628,7 +1635,8 @@ static PF_Err Render(PF_InData* in_data, PF_OutData* out_data,
                                  userValues.empty() ? nullptr : userValues.data(),
                                  mapCheckout.mapLayers(), camEnabled ? &cam : nullptr,
                                  lightEnabled ? &lights : nullptr,
-            histCheckout.layers(), histCheckout.count(), solveGen, instanceId);
+            histCheckout.layers(), histCheckout.count(), solveGen, instanceId, false,
+            maskNeeded ? &masks : nullptr);
     host::rfLog("render-err", (long)e);
     if (errBuf[0]) host::rfLog("render-msg", (unsigned char)errBuf[0]);
     // Task 7 错误容错：编译/渲染错误写入 error.log（面板同目录读取）；

@@ -1514,6 +1514,7 @@
         menu.addEventListener('click', function (e) {
             var item = e.target.closest('.ng-menu-item');
             if (!item) return;
+            if (callbacks.canEdit && !callbacks.canEdit()) { hideMenu(); return; }
             // "创建分组" 菜单项
             if (item.dataset.act === 'group-nodes') {
                 hideMenu();

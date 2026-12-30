@@ -1,31 +1,23 @@
 /**
- * extBridgeClient.js — 面板侧外接模式 Bridge 客户端
- *
- * 职责：
- *   - WS 常连 Bridge（127.0.0.1:9877 起，端口经 Bridge.getBridgePort 发现；断线 5s 重连）
- *   - onopen 发 ext_panel_hello 注册面板身份（面板在线 ≠ 已授权——授权按调用检查激活态）
- *   - 收 ext_tools_request → 组白名单投影 → 回 ext_tools_result
- *   - 收 ext_check_request → 外部确认表判定 → 回 ext_check_result
- *   - 收 ext_dispatch → 门控链（激活态 → 白名单 → 组/per-tool 开关 → 回环防护）
- *     → toolExecutor.execute(name, args, 'external-mcp') → 回 ext_result
- *     （单次执行有 30min 墙钟上限，对齐 relay 绝对闸门——挂起 handler 不再堵死队列；
- *      到点回 EXT_TASK_PENDING + taskId，底层调用继续挂着、迟到结果落任务表，
- * 外部客户端事后用 ext_task_get 查）
- *   - 策略变更（组/per-tool 开关）→ ext_tools_changed 推送（外部进程转发 tools/list_changed）
- * - 调用日志环形缓冲（放行路径透明度补偿，唯一补偿载体 → 外接模式管理台展示）
+ * 外接模式通过 Bridge 处理工具清单、调用预检、派发和取消消息。
+ * 日志记录客户端显示名、连接标识与传输方式。客户端显示名不参与授权。
+ * 排队与执行共用截止时间。已经提交给宿主的调用可按 taskId 查询迟到结果。
  */
 (function (global) {
     'use strict';
 
     var BRIDGE_HOST = '127.0.0.1';
     var RECONNECT_MS = 5000;
+    var REGISTER_TIMEOUT_MS = 8000;
+    var DEFAULT_FRAME_BYTES = 16 * 1024 * 1024;
+    var maxFrameBytes = DEFAULT_FRAME_BYTES;
     var LOG_RING_MAX = 1000;  // 调用日志环形缓冲上限（含 input/output 详情后的安全存量）
     var LOG_TEXT_MAX = 4000;  // 单条 input/output 文本截断上限（防大参数/大结果撑爆环形缓冲）
 
     var ws = null;
     var connected = false;
     var reconnectTimer = null;
-    var callLog = [];         // 环形缓冲：{seq, ts, tool, clientId, ok, error, confirm, durationMs, detail, input, output}
+    var callLog = [];         // 环形缓冲，每条记录保留派发时的客户端名称、通道与 ID。
     var logSeq = 0;           // 单调递增序号（条目 DOM 身份键，环形淘汰时视图可对位移除）
     var logListeners = [];
     var statusListeners = [];
@@ -39,8 +31,25 @@
 
     function send(obj) {
         if (!ws || ws.readyState !== WebSocket.OPEN) return false;
+        var data;
+        var error;
         try {
-            ws.send(JSON.stringify(obj));
+            data = JSON.stringify(obj);
+            // UTF-8 每个 UTF-16 码元至多占三个字节，小消息无需再编码。
+            if (data.length > maxFrameBytes || (data.length * 3 > maxFrameBytes &&
+                    new TextEncoder().encode(data).byteLength > maxFrameBytes)) {
+                error = 'EXT_RESPONSE_TOO_LARGE: 结果超过 Bridge 单帧上限 ' + maxFrameBytes + ' 字节，请缩小查询或预览范围';
+            }
+        } catch (_) {
+            error = 'EXT_RESPONSE_FAILED: 面板无法序列化结果';
+        }
+        if (error) {
+            if (!obj.requestId) return false;
+            if (obj.type === 'ext_result') error += '（工具可能已执行，勿盲目重试）';
+            data = JSON.stringify({ type: obj.type, requestId: obj.requestId, ok: false, error: error });
+        }
+        try {
+            ws.send(data);
             return true;
         } catch (e) {
             console.warn('[ext-bridge] send failed: ' + e.message);
@@ -74,7 +83,13 @@
     // 见上：split('')/join('') 一趟产出新的扁平字符串（无环境依赖；只作用于已截断的 ≤4K 文本）
     function _flattenStr(str) { return str.split('').join(''); }
 
-    function appendLog(entry) {
+    function appendLog(msg, entry) {
+        if (entry.tool === 'executeExtendScript' && msg.args && typeof msg.args.action === 'string') {
+            entry.action = _flattenStr(msg.args.action.trim().slice(0, LOG_TEXT_MAX));
+        }
+        entry.clientId = msg.clientId || '';
+        entry.clientName = typeof msg.clientName === 'string' ? msg.clientName : '';
+        entry.transport = msg.transport === 'stdio' || msg.transport === 'http' ? msg.transport : '';
         entry.ts = Date.now();
         entry.seq = ++logSeq;
         callLog.push(entry);
@@ -248,14 +263,11 @@
     //（reply 是全部路径的唯一出口，早期拒绝/成功/失败均经此）。
     var dispatchQueue = [];
     var dispatchBusy = false;
+    var activeDispatch = null;
     var inFlightId = '';                    // 当前执行中的 requestId（进展心跳取数源之一）
     var progressTimer = null;
     var PROGRESS_INTERVAL_MS = 20 * 1000;   // 进展心跳周期（relay 相对超时 90s / stdio 等待 100s 的 1/4 量级）
-    // 单次 dispatch 墙钟上限：对齐 relay 侧 pending **绝对上限**
-    //（ext-mcp-relay.js EXT_CALL_MAX_MS = 30min，心跳不得续命）。挂起的工具 handler
-    //（executor promise 永不 settle）会永久占住 dispatchBusy——整条外接链路静默排队，
-    // 而心跳还让 relay 持续续期。到点按终态回错误并放行队列；AE evalScript 不可取消，
-    // 迟到结果由 settled 守卫丢弃（不二次回包）。
+    // 面板与 relay 共用截止时间，消息不带截止时间时采用本地计时。
     var DISPATCH_TIMEOUT_MS = 30 * 60 * 1000;
     var inFlightTimer = null;               // 当前执行项的墙钟上限句柄（队列串行，单飞）
 
@@ -413,7 +425,34 @@
         return (reg && reg.ok) ? { ok: true } : { ok: false, error: (reg && reg.error) || 'REGISTER_FAILED' };
     }
 
+    function cancelDispatch(id) {
+        for (var i = dispatchQueue.length - 1; i >= 0; i--) {
+            if (id === undefined || dispatchQueue[i].requestId === id) {
+                clearTimeout(dispatchQueue[i].queueTimer);
+                dispatchQueue.splice(i, 1);
+            }
+        }
+        if (activeDispatch && (id === undefined || activeDispatch.requestId === id)) {
+            activeDispatch.cancelled = true;
+            if (activeDispatch.controller) activeDispatch.controller.abort();
+        }
+    }
+
+    function queueExpired(msg) {
+        send({ type: 'ext_result', requestId: msg.requestId, ok: false,
+            error: 'EXT_QUEUE_TIMEOUT: 排队超过调用期限，本次调用未执行' });
+    }
+
     function handleDispatch(msg) {
+        if (typeof msg.deadlineMs !== 'number') msg.deadlineMs = Date.now() + DISPATCH_TIMEOUT_MS;
+        if (dispatchBusy) {
+            msg.queueTimer = setTimeout(function () {
+                var i = dispatchQueue.indexOf(msg);
+                if (i === -1) return;
+                dispatchQueue.splice(i, 1);
+                queueExpired(msg);
+            }, Math.max(0, msg.deadlineMs - Date.now()));
+        }
         dispatchQueue.push(msg);
         ensureProgressTimer();
         drainDispatchQueue();
@@ -426,7 +465,7 @@
     // 只报在飞 + 排队的 id：已收尾的不报，真丢回包时仍会按相对超时老实报错。
     function outstandingRequestIds() {
         var ids = [];
-        if (inFlightId) ids.push(inFlightId);
+        if (inFlightId && activeDispatch && !activeDispatch.cancelled) ids.push(inFlightId);
         for (var i = 0; i < dispatchQueue.length; i++) {
             if (dispatchQueue[i] && dispatchQueue[i].requestId) ids.push(dispatchQueue[i].requestId);
         }
@@ -448,8 +487,18 @@
 
     function drainDispatchQueue() {
         if (dispatchBusy || !dispatchQueue.length) return;
+        var next;
+        while (dispatchQueue.length) {
+            next = dispatchQueue.shift();
+            clearTimeout(next.queueTimer);
+            if (next.deadlineMs > Date.now()) break;
+            queueExpired(next);
+            next = null;
+        }
+        if (!next) return;
         dispatchBusy = true;
-        var next = dispatchQueue.shift();
+        activeDispatch = next;
+        next.controller = typeof AbortController === 'function' ? new AbortController() : null;
         inFlightId = (next && next.requestId) ? next.requestId : '';
         try {
             runDispatch(next);
@@ -467,14 +516,15 @@
         if (inFlightTimer) { clearTimeout(inFlightTimer); inFlightTimer = null; }
         if (inFlightId === m) {     // 尚未收尾（reply 已经跑过就不再补发）
             try {
-                appendLog({
-                    tool: String((msg && msg.tool) || ''), clientId: (msg && msg.clientId) || '',
+                appendLog(msg, {
+                    tool: String(msg.tool || ''),
                     ok: false, error: em, confirm: '', durationMs: 0,
                     detail: null, input: '', output: ''
                 });
             } catch (_) {}
-            send({ type: 'ext_result', requestId: m, ok: false, result: null, error: em });
+            if (!msg.cancelled) send({ type: 'ext_result', requestId: m, ok: false, result: null, error: em });
         }
+        activeDispatch = null;
         inFlightId = '';
         dispatchBusy = false;
         drainDispatchQueue();
@@ -499,13 +549,9 @@
 
         var settled = false;    // 终态唯一出口标记（墙钟超时后迟到的结果/异常不得二次回包）
         var timedOutTask = null;    // 墙钟超时登记的任务（迟到结果落表用；正常路径恒 null）
-        function reply(ok, result, error, taskId) {
-            if (settled) return;
-            settled = true;
-            if (inFlightTimer) { clearTimeout(inFlightTimer); inFlightTimer = null; }
-            appendLog({
+        function recordResult(ok, result, error) {
+            appendLog(msg, {
                 tool: toolName,
-                clientId: msg.clientId,
                 ok: ok,
                 error: error || '',
                 confirm: confirmState,
@@ -538,29 +584,58 @@
                     }
                 }
             }
+        }
+
+        function reply(ok, result, error, taskId) {
+            if (settled) return;
+            settled = true;
+            if (inFlightTimer) { clearTimeout(inFlightTimer); inFlightTimer = null; }
+            try { recordResult(ok, result, error); } catch (_) {
+                console.warn('[ext-bridge] call log or toast unavailable');
+            }
             var frame = { type: 'ext_result', requestId: msg.requestId, ok: ok, result: result || null, error: error || '' };
+            // 批次回执由宿主限制总量。传输完整的逐项结果，工具失败仍由 isError 标明。
+            if (!ok && toolName === 'queryDetails' && msg.args && msg.args.target === 'batch' &&
+                    result && result.isError === true && result.content && result.content[0]) {
+                try {
+                    var batch = JSON.parse(result.content[0].text);
+                    if (batch && batch.status === 'error' && Array.isArray(batch.results)) {
+                        frame.ok = true;
+                        frame.error = '';
+                    }
+                } catch (_) {}
+            }
             // taskId：超时回包附任务 ID。relay routePanelReply 只转发
             // ok/error/result——外部客户端从 error 文本中的 taskId= 取值；本字段供面板侧
             // 消费与协议扩展，不改 relay 转发面。
             if (taskId) frame.taskId = taskId;
-            send(frame);
+            if (!msg.cancelled) send(frame);
+            activeDispatch = null;
             // 派发 FIFO 放行（reply 是终态唯一出口，此处放行下一个 dispatch）
             inFlightId = '';
             dispatchBusy = false;
             drainDispatchQueue();
         }
 
-        // 墙钟上限：到点登记一个任务并回
-        // EXT_TASK_PENDING + taskId（错误码从泛化 EXT_TIMEOUT 收敛为「仍在执行、可事后
-        // 查询」），FIFO 照旧放行；底层 executor promise 继续挂着，迟到结果落任务表
-        //（见下方 timedOutTask 处理与 settleTask）。超时数值不变（仍对齐 relay 绝对闸门）。
+        // 等待中的请求到期不执行；只有已进入执行阶段的请求才登记迟到结果。
+        var externalDispatch = { deadlineMs: msg.deadlineMs, waitingForAE: false };
+        var remaining = Math.min(DISPATCH_TIMEOUT_MS, msg.deadlineMs - startedAt);
+        if (remaining <= 0) {
+            reply(false, null, 'EXT_QUEUE_TIMEOUT: 排队超过调用期限，本次调用未执行');
+            return;
+        }
         inFlightTimer = setTimeout(function () {
             inFlightTimer = null;
+            if (externalDispatch.waitingForAE) {
+                if (msg.controller) msg.controller.abort();
+                reply(false, null, 'EXT_QUEUE_TIMEOUT: 等待 AE 超过调用期限，本次调用未下发到 AE');
+                return;
+            }
             timedOutTask = registerPendingTask(toolName, msg.clientId, startedAt);
-            reply(false, null, 'EXT_TASK_PENDING: 面板执行超过 ' + Math.round(DISPATCH_TIMEOUT_MS / 60000) +
+            reply(false, null, 'EXT_TASK_PENDING: 调用含排队已达 ' + Math.round(DISPATCH_TIMEOUT_MS / 60000) +
                 ' 分钟上限，任务仍在执行；taskId=' + timedOutTask.taskId +
                 '，用 ext_task_get 查询结果（勿盲目重试）', timedOutTask.taskId);
-        }, DISPATCH_TIMEOUT_MS);
+        }, remaining);
 
         if (!policy || !tools || !executor) {
             reply(false, null, 'EXT_PANEL_NOT_READY: panel external module not initialized');
@@ -670,8 +745,9 @@
         // 的 runtime（团队 lane / 子 Agent）注册的那份 handler 且 ctx 缺判据，外接提交会被
         // 它的残留停止态误拒成 stopped（与面板内同族缺陷，见 toolExecutor.js 的 ctx 注释）。
         Promise.resolve(executor.execute(toolName, execArgs, execModuleId, 'ext:' + (msg.clientId || ''), {
+            externalDispatch: externalDispatch,
             getStopRequested: function () { return false; },
-            getAbortSignal: function () { return null; }
+            getAbortSignal: function () { return msg.controller ? msg.controller.signal : null; }
         })).then(function (result) {
             // 截图内联（getPreviewFrame / analyzeImage 抓帧模式）：读文件 → data URL 挂结果，
             // 失败不阻断（见上方注释）
@@ -758,32 +834,35 @@
             send({ type: 'ext_check_result', requestId: msg.requestId, ok: false, error: 'EXT_PANEL_NOT_READY' });
             return;
         }
-        var verdict = policy.needsConfirmation(msg.tool, msg.args || {});
-        send({
-            type: 'ext_check_result',
-            requestId: msg.requestId,
-            ok: true,
-            confirm: verdict.confirm === true,
-            reason: verdict.reason || ''
-        });
+        try {
+            var verdict = policy.needsConfirmation(msg.tool, msg.args || {});
+            send({
+                type: 'ext_check_result',
+                requestId: msg.requestId,
+                ok: true,
+                confirm: verdict.confirm === true,
+                reason: verdict.reason || ''
+            });
+        } catch (_) {
+            send({ type: 'ext_check_result', requestId: msg.requestId, ok: false,
+                error: 'EXT_CHECK_FAILED: 面板无法完成权限检查，本次调用未执行' });
+        }
     }
 
     // ── ext_tools_request：组白名单投影（tools/list 数据源）──
     function handleToolsRequest(msg) {
         var tools = global.AEExternal && global.AEExternal.tools;
-        var defs = tools ? tools.buildExternalToolDefs() : [];
-        var instructions = '';
-        try {
-            if (global.AEExternalGuidelines && typeof global.AEExternalGuidelines.getInstructions === 'function') {
-                instructions = global.AEExternalGuidelines.getInstructions();
-            }
-        } catch (_) {}
+        var defs;
+        try { defs = tools ? tools.buildExternalToolDefs() : []; } catch (_) {
+            send({ type: 'ext_tools_result', requestId: msg.requestId, ok: false,
+                error: 'EXT_TOOLS_FAILED: 面板未能生成外接工具清单，请稍后重新获取' });
+            return;
+        }
         send({
             type: 'ext_tools_result',
             requestId: msg.requestId,
             ok: true,
-            tools: defs,
-            instructions: instructions
+            tools: defs
         });
     }
 
@@ -791,11 +870,10 @@
     function onMessage(event) {
         var msg;
         try { msg = JSON.parse(event.data); } catch (e) { return; }
+        if (!msg) return;
         switch (msg.type) {
-            case 'connected':            // Bridge 欢迎帧 → 注册面板身份
-                send({ type: 'ext_panel_hello' });
-                return;
-            case 'ext_panel_ack':
+            case 'ext_cancel':
+                if (msg.requestId) cancelDispatch(msg.requestId);
                 return;
             case 'ext_tools_request':
                 handleToolsRequest(msg);
@@ -811,6 +889,7 @@
 
     // ── 连接生命周期 ──
     function connect() {
+        if (ws) return;
         if (reconnectTimer) { clearTimeout(reconnectTimer); reconnectTimer = null; }
         try {
             // WS URL 附加 token query（浏览器
@@ -834,22 +913,39 @@
             return;
         }
         var selfWs = ws;
-
-        ws.onopen = function () {
+        var registerTimer = setTimeout(disconnect, REGISTER_TIMEOUT_MS);
+        function disconnect() {
             if (ws !== selfWs) return;
-            connected = true;
-            notifyStatus();
-        };
-        ws.onmessage = onMessage;
-        ws.onclose = function () {
-            if (ws !== selfWs) return;
+            clearTimeout(registerTimer);
+            ws = null;
             connected = false;
-            notifyStatus();
-            reconnectTimer = setTimeout(connect, RECONNECT_MS);
-        };
-        ws.onerror = function () {
+            cancelDispatch();
             try { selfWs.close(); } catch (_) {}
+            reconnectTimer = setTimeout(connect, RECONNECT_MS);
+            notifyStatus();
+        }
+
+        ws.onmessage = function (event) {
+            if (ws !== selfWs) return;
+            if (!connected) {
+                var msg;
+                try { msg = JSON.parse(event.data); } catch (_) { return; }
+                if (msg && msg.type === 'connected') {
+                    maxFrameBytes = Number.isInteger(msg.maxFrameBytes) && msg.maxFrameBytes >= 1024
+                        ? msg.maxFrameBytes : DEFAULT_FRAME_BYTES;
+                    if (!send({ type: 'ext_panel_hello', deadline: true })) disconnect();
+                } else if (msg && msg.type === 'ext_panel_ack') {
+                    if (msg.ok !== true) { disconnect(); return; }
+                    clearTimeout(registerTimer);
+                    connected = true;
+                    notifyStatus();
+                }
+                return;
+            }
+            onMessage(event);
         };
+        ws.onclose = disconnect;
+        ws.onerror = disconnect;
     }
 
     // 策略变更 → 推送 ext_tools_changed（外部进程据此发 notifications/tools/list_changed）

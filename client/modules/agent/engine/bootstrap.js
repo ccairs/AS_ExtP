@@ -512,7 +512,7 @@
             v = (mode !== 'shader');
             byMode = true;
         }
-        _aeStateChip.setVisible(!!v);
+        _aeStateChip.setVisible(!!v, selectionIdentityKey(ri));
         return { visible: !!v, ids: ri.ids, laneKey: ri.laneKey, identity: ri.source, by: byMode ? 'mode' : 'registry' };
     }
 
@@ -619,6 +619,57 @@
         for (var j = 0; j < lanes.length; j++) out.push(lanes[j].store);
         return out;
     }
+
+    ns.isBusyForMigration = function () {
+        if (_teamState === 'starting' || _teamState === 'stopping' || _goalOtherLanesBusy(null)) return true;
+        for (var ctl of _migrationControllers()) {
+            if (ctl.isBusyForMigration && ctl.isBusyForMigration()) return true;
+            if (ctl.getInjectQueue && (ctl.getInjectQueue() || []).length) return true;
+        }
+        if (!_subagentPool || !_subagentPool.list) return false;
+        return _subagentPool.list().some(function (row) {
+            return row.state === 'queued' || row.state === 'running';
+        });
+    };
+
+    function _migrationControllers() {
+        var controllers = new Set([controller]);
+        if (_singleRuntime) controllers.add(_singleRuntime.controller);
+        if (_orchestrator) {
+            _laneStoreIds.forEach(function (id) {
+                var lane = _orchestrator.getLane(id);
+                if (lane) controllers.add(lane.controller);
+            });
+        }
+        return Array.from(controllers).filter(Boolean);
+    }
+
+    // 返回复制后可复核的快照，任务在复制期间完成也能检测到新写入。
+    ns.flushForMigration = async function () {
+        if (ns.isBusyForMigration()) return false;
+        var controllers = _migrationControllers();
+        for (var ctl of controllers) {
+            if (ctl.flushPlan) await ctl.flushPlan();
+            if (ctl.flushTokenStats) {
+                var pending = ctl.flushTokenStats();
+                if (pending && await pending === false) return false;
+            }
+        }
+        var stores = _allSessionStores();
+        var revisions = await Promise.all(stores.map(async function (st) {
+            return await st.flushForMigration() ? st.getWriteRevision() : false;
+        }));
+        if (revisions.includes(false)) return false;
+        return function () {
+            var current = _allSessionStores();
+            var active = _migrationControllers();
+            if (ns.isBusyForMigration() || active.length !== controllers.length ||
+                active.some(function (c, i) { return c !== controllers[i]; })) return false;
+            return current.length === stores.length && current.every(function (st, i) {
+                return st === stores[i] && st.getWriteRevision() === revisions[i];
+            });
+        };
+    };
 
     // 团队工作区目录预建（面板侧 AEFS 预建）：幂等，失败/异常都**显式告警**
     // 但不打穿调用链（工作区不可建不该让会话切换失败——只有只读工具，缺目录时读取会
@@ -1227,6 +1278,7 @@
         // 执行中：输入框有字→发送（追加消息），空→停止。非执行中：恒为发送。
         const showStop = busy && !hasText;
         sendBtn.textContent = showStop ? AEI18n.t('停止') : AEI18n.t('发送');
+        sendBtn.title = sendBtn.textContent;
         sendBtn.classList.toggle('stop-mode', showStop);
     }
 
@@ -1306,7 +1358,7 @@
             // 不渲染成可操作的"待发送"行，避免出现空白行。
             if (queue[i] && queue[i].systemResult) continue;
             (function (historyIdx, item) {
-                var text = item && item.text ? item.text : '';
+                var text = item && (item.displayText || item.text) || '';
                 var row = document.createElement('div');
                 row.className = 'ae-agent-inject-chip';
                 var label = document.createElement('span');
@@ -1374,7 +1426,7 @@
         wrap.appendChild(list);
     }
 
-    // ── Context usage bar ──
+    // ── Context usage ring ──
     var _ctxRingInited = false;
     var _compressing = false;
     var _scriptContextManager = null;
@@ -1387,23 +1439,25 @@
     var _shaderContractState = null;
 
     function updateContextRing() {
-        var bar = byId('ctxBar');
+        var ring = byId('ctxRing');
+        var label = byId('ctxRingPercent');
         var wrap = byId('ctxRingWrap');
-        if (!bar || !wrap || !controller) return;
+        if (!ring || !label || !wrap || !controller) return;
         try {
             var stats = controller.getContextTokenStats();
-            // 配色/宽度按**未取整**的 percentUsedRaw 算（与三处闸门同口径）；
-            // 文本仍取整显示。maxTokens 是 min(设置, 模型窗口) 的生效值。
+            // 圆弧和告警使用原始比例，文本显示整数。
             var pctRaw = (typeof stats.percentUsedRaw === 'number') ? stats.percentUsedRaw : (stats.percentUsed || 0);
-            var pct = Math.min(100, Math.max(0, Math.round(pctRaw)));
-            bar.style.width = Math.min(100, Math.max(0, pctRaw)) + '%';
-            bar.classList.remove('warn', 'danger');
+            var bounded = Math.min(100, Math.max(0, pctRaw));
+            var pct = Math.round(bounded);
+            ring.style.strokeDashoffset = String(100 - bounded);
+            label.textContent = pct + '%';
+            ring.classList.remove('warn', 'danger');
             // 危险色 = 已达自动压缩触发线（阈值从 cm 取，唯一一份；缺字段的桩回退 85）。
             // 为什么不再写死 90：阈值下调为 85 后，写死会让「已达阈值」的视觉信号
             // 滞后于实际压缩行为（85%~90% 之间已经压缩过，条子却还是黄灯）。
             var _dangerPct = (typeof stats.compactTriggerPct === 'number') ? stats.compactTriggerPct : 85;
-            if (pctRaw >= _dangerPct) bar.classList.add('danger');
-            else if (pctRaw >= 70) bar.classList.add('warn');
+            if (pctRaw >= _dangerPct) ring.classList.add('danger');
+            else if (pctRaw >= 70) ring.classList.add('warn');
             var usedK = (stats.totalTokens / 1000).toFixed(1);
             var maxK = (stats.maxTokens / 1000).toFixed(0);
             // 用量条 tooltip 只留「用量 + 动作」两行（不写括号里的来源说明）。
@@ -1751,35 +1805,29 @@
         }
     }
 
-    // 「当前选中」入口的可见性与浮层收拾（模块级工厂：_mountInner 挂载点深处不可触达，
-    // 抽出供单测直接驱动）。隐藏走类而**不是内联 display**：该入口的 margin-left:auto 是
-    // 右侧控件组（权限/思考）推到 toolbar 右边的唯一推动力，隐藏时须由 CSS 的相邻选择器
-    // 把推动力交给权限滑块（agent.css 的 .ae-agent-ae-state.is-hidden 规则），否则该组左贴。
-    // setVisible(false) 一并收拾浮层——元素不显示后浏览器不保证补发 mouseleave，开着的
-    // 浮层会作为无主瞬态节点停在屏幕上；在途 gather 的结果也一并作废（不再回写浮层）。
-    // deps：el 入口元素 / invalidateInFlight 作废在途 gather 与关闭计时 / removePopover 摘浮层节点。
+    function selectionIdentityKey(ri) {
+        return ri.ids.join('|') + '@' + (ri.laneKey || '');
+    }
+
+    // 隐藏入口或切换身份时，关闭预览并作废旧身份发起的读取。
     function createAeStateChipVisibility(deps) {
         deps = deps || {};
         var el = deps.el || null;
         var invalidateInFlight = typeof deps.invalidateInFlight === 'function' ? deps.invalidateInFlight : function () {};
         var removePopover = typeof deps.removePopover === 'function' ? deps.removePopover : function () {};
-        function setVisible(visible) {
+        var activeKey;
+        function setVisible(visible, key) {
             if (el && el.classList) el.classList.toggle('is-hidden', !visible);
-            if (visible) return;
+            var changed = key !== undefined && activeKey !== undefined && key !== activeKey;
+            if (key !== undefined) activeKey = key;
+            if (visible && !changed) return;
             invalidateInFlight();
             removePopover();
         }
         return { setVisible: setVisible };
     }
 
-    // 「当前选中」悬停取数的短 TTL 缓存（工厂：挂载点深处不可触达，抽出供单测直驱，
-    // 与 createAeStateChipVisibility 同款先例）。背景：mouseenter 的 200ms 去抖只挡
-    // 「同一次移入」的重复；用户来回悬停（间隔 >200ms）仍会每次重跑两路查询——大工程里
-    // gather 要遍历整个工程，数秒级卡顿且这段时间内结果不会有新信息。TTL 内直接复用上次
-    // 结果：浮层只是「当前轮会注入什么」的展示，1.8s 内的陈旧无实害。点击建引用**不走本缓存**
-    //（引用要稳定键，必须现读）。键 = 当前轮模块身份：切模式（agent/script/shader）必重取，
-    // 不会把上一模式"拿得到工具"的结果喂给新模式的浮层。
-    // deps：ttlMs 有效期（缺省 1800）；now 时钟（单测注入假时钟）；fetch(key) 返回 Promise。
+    // 每个入口独立缓存预览，按模块身份与 lane 区分。点击建引用始终现读。
     function createAeHoverGatherCache(deps) {
         deps = deps || {};
         var ttlMs = (typeof deps.ttlMs === 'number' && deps.ttlMs >= 0) ? deps.ttlMs : 1800;
@@ -1790,17 +1838,17 @@
         var cached = null;
         var pendingKey = null;
         var pending = null;
-        function get(k) {
+        function get(k, ids) {
             if (!fetchFn) return Promise.resolve(null);
             if (cached && cachedKey === k && (now() - at) < ttlMs) return Promise.resolve(cached);
             if (pending && pendingKey === k) return pending;   // 同键在途：复用，不重复发起
-            var p = fetchFn(k);
+            var p = fetchFn(k, ids);
             pendingKey = k;
             pending = p;
             return p.then(function (r) {
-                if (pending === p) { pending = null; pendingKey = null; }
-                // 缓存结果必须与**发起它的键**绑定：并发不同键且乱序返回时，
-                // 旧结果不得以新键的名义命中（否则浮层显示上一模式的注入状态）
+                if (pending !== p) return r;
+                pending = null;
+                pendingKey = null;
                 cached = r;
                 cachedKey = k;
                 at = now();
@@ -1855,7 +1903,7 @@
         }
         if (layerErr) return { text: AEI18n.t('读取时间轴选中失败：{why}', { why: layerErr }), level: 'error' };
         if (itemErr) return { text: AEI18n.t('读取项目面板选中失败：{why}', { why: itemErr }), level: 'error' };
-        if (layerRes.status === 'no-access' && itemRes.status === 'no-access') {
+        if (layerRes.status === 'no-access' || itemRes.status === 'no-access') {
             return { text: AEI18n.t('本模式拿不到工程读取工具，无法引用选中对象'), level: 'warn' };
         }
         var dropL = layerAdded.dropped || 0;
@@ -1867,6 +1915,8 @@
         if (layerRes.status === 'empty' && itemRes.status === 'empty') {
             return { text: AEI18n.t('未选中任何图层或项目对象：在时间轴选图层，或在项目面板选合成/素材后再点引用'), level: 'warn' };
         }
+        if (layerRes.status === 'empty' && !itemRes.status) return { text: AEI18n.t('请先在时间线选中图层'), level: 'warn' };
+        if (itemRes.status === 'empty' && !layerRes.status) return { text: AEI18n.t('请先在项目面板选中合成或素材'), level: 'warn' };
         return { text: AEI18n.t('没有可引用的选中对象'), level: 'warn' };
     }
 
@@ -2650,6 +2700,16 @@
             var lanesApi = (global.AEAgentTeam && global.AEAgentTeam.lanes) ? global.AEAgentTeam.lanes : null;
             rt.view = ns.createView({
                 getDebugMode: getDebugMode,
+                getHistorySession: isLane ? null : function () {
+                    if (!rt.controller || (getSettings() || {}).runtimeMode !== 'agent') return null;
+                    var cm = rt.controller.getActiveCm();
+                    return {
+                        id: cm && cm.getSessionId ? cm.getSessionId() : '',
+                        busy: rt.state.busy,
+                        registry: llmToolReg,
+                        store: rt.controller.getActiveStore && rt.controller.getActiveStore()
+                    };
+                },
                 // 本 runtime 的 controller（惰性取：view 建在 controller 之前）。单 Agent 路径与
                 // 改动前同义——那时读的是模块级 controller，指向的正是同一个对象。
                 getActiveCm: function () { return rt.controller ? rt.controller.getActiveCm() : null; },
@@ -4462,82 +4522,8 @@
             });
         }
 
-        // ── temp/agent 全局清理（mark-and-sweep）──
-        // temp/agent 下的 chat_img_*.png 是用户上传图片缓存，被会话历史消息的 images 引用。
-        // 仅"清空会话"会删本会话引用文件；此处周期 + 启动时兜底清理：
-        // 收集所有会话（agent/script/shader 三 store）引用的 chat_img_ 文件名，
-        // 删除「未被任何会话引用 且 mtime 超 24h」的孤儿缓存，防异常残留无限累积。
-        // 保留集必须补扫归档（<id>.archive.json）——上下文压缩/裁剪丢弃的旧消息
-        // 副本（apiActions compressContext 写入）仍被 read_early_history 以图片路径喂给 LLM，
-        // 只扫主消息文件会把归档里仍在用的图当孤儿清掉（7 天后死链、面板内不可恢复）。
-        // 归档读取走 sessionStore 既有 loadArchive 入口（上限 500 条/会话）。
-        // fail-closed——任一会话/归档读取失败（load/loadArchive 抛错或返回
-        // __readFailed 哨兵）即整轮返回 null（引用集不完整），两个消费方在 null 时
-        // 放弃删除；任一失败若被折叠成「该会话零引用」，清扫就会删掉仍被引用的附件。
-        // 索引读失败保护态（store.isIndexReadFailed()）同样整轮 fail-closed
-        // ——哨兵态 listSessions() 为空，枚举不到会话等于把旧会话引用全判成孤儿。
-        function _collectChatImgRefs(stores) {
-            var allStores = Array.isArray(stores) ? stores : [stores];
-            return Promise.all(allStores.map(function (s) {
-                return (s && typeof s.whenReady === 'function') ? s.whenReady().catch(function () {}) : Promise.resolve();
-            })).then(function () {
-                var refs = {};
-                var readFailed = false;
-                // 单条消息 → 引用文件名。附件路径数组字段按持久化口径取全：user 消息
-                // images；system-result 卡 visibleImages/detailImages（context.js 落库形态）。
-                // dataURL 内嵌图不落盘缓存，不参与引用。
-                function addMsgRefs(m) {
-                    if (!m) return;
-                    var fields = [m.images, m.visibleImages, m.detailImages];
-                    for (var f = 0; f < fields.length; f++) {
-                        var arr = fields[f];
-                        if (!Array.isArray(arr)) continue;
-                        for (var j = 0; j < arr.length; j++) {
-                            var p = arr[j];
-                            if (typeof p === 'string' && p.indexOf('data:') !== 0 && p.indexOf('chat_img_') >= 0) {
-                                refs[p.replace(/\\/g, '/').split('/').pop()] = true;
-                            }
-                        }
-                    }
-                }
-                var tasks = [];
-                allStores.forEach(function (store) {
-                    if (!store || typeof store.listSessions !== 'function' || typeof store.load !== 'function') return;
-                    // 索引读失败保护态下 listSessions() 返回空表，枚举不到任何
-                    // 会话（零 task）→ 引用集空 → 清扫会删掉仍被旧会话引用的图。先查 store
-                    // 暴露的索引哨兵标志，为真即整轮 fail-closed（readFailed → 返回 null，
-                    // 消费方放弃删除）。
-                    if (typeof store.isIndexReadFailed === 'function' && store.isIndexReadFailed()) {
-                        readFailed = true;
-                        return;
-                    }
-                    var sessions = [];
-                    try { sessions = store.listSessions() || []; } catch (_) { return; }
-                    sessions.forEach(function (s) {
-                        if (!s || !s.id) return;
-                        tasks.push(
-                            store.load(s.id).then(function (msgs) {
-                                if (msgs && msgs.__readFailed) { readFailed = true; return; }
-                                if (!Array.isArray(msgs)) return;
-                                for (var i = 0; i < msgs.length; i++) addMsgRefs(msgs[i]);
-                            }).catch(function () { readFailed = true; })
-                        );
-                        // 归档同扫：每会话多一次归档文件读（无档时读空即返 null）。
-                        // 本函数只在 dryRun 探出超龄候选后才被调用（见 _cleanAgentTemp），
-                        // 30 分钟周期的常态轮次不触发，遍历成本不升量级。
-                        if (typeof store.loadArchive === 'function') {
-                            tasks.push(
-                                store.loadArchive(s.id).then(function (archived) {
-                                    if (archived && archived.__readFailed) { readFailed = true; return; }
-                                    if (!Array.isArray(archived)) return;
-                                    for (var i = 0; i < archived.length; i++) addMsgRefs(archived[i]);
-                                }).catch(function () { readFailed = true; })
-                            );
-                        }
-                    });
-                });
-                return Promise.all(tasks).then(function () { return readFailed ? null : refs; });
-            });
+        function _collectChatImgRefs(stores, dataDir) {
+            return global.AEEngine.collectChatImgRefs(stores, dataDir, _allSessionStores);
         }
 
         async function _cleanAgentTemp() {
@@ -4548,7 +4534,7 @@
                         ? global.AEShared.getDataDir().dir : '';
                 } catch (_) {}
                 if (!dataDir) return;
-                if (!global.AETempSweep || typeof global.AETempSweep.sweep !== 'function') return;
+                if (!global.AETempSweep || !global.AETempSweep.CHAT_IMAGE_MATCH || !global.AETempSweep.sweep) return;
                 var base = dataDir.replace(/\\+$/, '');
                 // 新目录 temp/agent + 旧目录 agent/temp（历史遗留，仅清不写）一并兜底清理
                 var dirs = [
@@ -4563,34 +4549,30 @@
                 // 自己判 mtime（AEFS.stat）会漏掉零引用孤儿，
                 // 且全程吞异常无从定位 → 现统一走 AETempSweep（年龄取文件名内嵌时间戳，
                 // 不依赖 stat），两遍都落覆盖式报告，下次"没生效"先读报告。
+                var io = global.AEFS;
                 var dry = await global.AETempSweep.sweep({
-                    dirs: dirs, match: /^chat_img_/i, maxAgeMs: AGE,
+                    dirs: dirs, match: global.AETempSweep.CHAT_IMAGE_MATCH, maxAgeMs: AGE,
                     dryRun: true, reportPath: reportPath
                 });
                 var candidates = 0;
                 for (var i = 0; i < dry.dirs.length; i++) candidates += (dry.dirs[i].candidates || 0);
-                if (candidates === 0) return;
-                // 存在超期候选才收集所有会话引用，删除未被引用的孤儿。
-                // 引用集必须覆盖**全部六条 store**（含三条 lane）：漏一条 lane，那条 lane 会话里
-                // 仍在用的附件就会被当孤儿清掉（7 天后死链，面板内不可恢复）。
-                var refs = await _collectChatImgRefs(_allSessionStores());
+                if (candidates === 0 || io !== global.AEFS) return;
+                var refs = await _collectChatImgRefs(_allSessionStores(), dataDir);
                 // 引用收集失败（任一会话/归档读不出）→ 放弃删除，等下轮重试
                 //（按不完整引用集清扫会误删仍被引用的附件）
                 if (!refs) {
                     console.warn('[Agent] chat_img 引用收集失败（会话/归档读取异常），本轮跳过清扫（不删除任何文件）');
                     return;
                 }
+                if (io !== global.AEFS) return;
                 await global.AETempSweep.sweep({
-                    dirs: dirs, match: /^chat_img_/i, maxAgeMs: AGE, refs: refs,
+                    dirs: dirs, match: global.AETempSweep.CHAT_IMAGE_MATCH, maxAgeMs: AGE, refs: refs,
                     reportPath: reportPath
                 });
             } catch (_) {}
         }
 
-        // MCP 服务器产物目录清单：<数据目录>/temp/mcp/<serverId>（每个服务器一个子目录）。
-        // 面板只清不建——目录由服务器按自己的 --output-dir 自建（mcp_servers 工具描述要求
-        // 输出目录指到 temp\mcp\<serverId>）。listDirs 拿不到（没装过会写文件的 MCP／目录
-        // 未建／通道失败）一律按空清单跳过：不清、不报错。
+        // 每个 MCP 服务器的输出目录只生成候选报告。
         async function _mcpOutputDirs(base) {
             try {
                 if (typeof AEFS === 'undefined' || typeof AEFS.listDirs !== 'function') return [];
@@ -4598,15 +4580,15 @@
                 if (!Array.isArray(names)) return [];
                 var out = [];
                 for (var i = 0; i < names.length; i++) {
-                    if (typeof names[i] === 'string' && names[i]) out.push(base + '\\temp\\mcp\\' + names[i]);
+                    if (typeof names[i] === 'string' && names[i] && !/[\\/:]/.test(names[i]) && !/^\.+$/.test(names[i])) {
+                        out.push(base + '\\temp\\mcp\\' + names[i]);
+                    }
                 }
                 return out;
             } catch (_) { return []; }
         }
 
-        // MCP 产物清扫：文件名由各服务器自定（playwright 是 page-<ISO 时间戳>.png，没有本仓库
-        // 的 `_<毫秒>` 内嵌时间戳惯例），故用通吃正则 + AEFS.stat 取龄。产物是纯缓存（截图/
-        // 快照/下载），按龄回收不影响任何引用。
+
         async function _cleanMcpTemp() {
             try {
                 var dataDir = '';
@@ -4617,22 +4599,17 @@
                 if (!dataDir) return;
                 if (!global.AETempSweep || typeof global.AETempSweep.sweep !== 'function') return;
                 var base = dataDir.replace(/\\+$/, '');
+                var io = global.AEFS;
                 var mcpDirs = await _mcpOutputDirs(base);
-                if (!mcpDirs.length) return;
+                if (!mcpDirs.length || io !== global.AEFS) return;
                 await global.AETempSweep.sweep({
-                    dirs: mcpDirs, match: /./, maxAgeMs: global.AETempSweep.MIN_AGE_MS,
+                    dirs: mcpDirs, dryRun: true, match: /./, maxAgeMs: global.AETempSweep.MIN_AGE_MS,
                     reportPath: base + '\\temp\\_sweep_mcp.json'
                 });
             } catch (_) {}
         }
 
-        // temp 缓存**体积预算**：四个缓存目标合计上限（2GB，非各 2GB）。
-        // 与龄清扫的分工：龄清扫按「多久没动」回收，预算按「总共占多少」兜底——7 天阈值遇上
-        // 大产物（预览图单张实测可达 84MB）能堆到几个 GB，需要这条兜住。
-        // 目标清单由清扫器的 budgetTargets 给（单一真相源，含 ae_preview 的 temp 根回退目录）；
-        // 刻意不含 temp 下的 logs/bridge/handoff/bg-overlay——那不是缓存，被预算挤掉等于丢用户数据。
-        // 与 _cleanAgentTemp 同款两遍式：先 dryRun 量总量，未超限直接返回（绝大多数轮次走这条，
-        // 不触发全量会话遍历）；超了才收集引用，按最旧优先删到阈值下（引用者与无龄者不删）。
+        // 先统计可回收缓存，超过上限才核对会话引用。
         async function _enforceTempBudget() {
             try {
                 var dataDir = '';
@@ -4643,31 +4620,28 @@
                 if (!dataDir) return;
                 if (!global.AETempSweep || typeof global.AETempSweep.enforceBudget !== 'function') return;
                 var base = dataDir.replace(/\\+$/, '');
-                var mcpDirs = await _mcpOutputDirs(base);
-                var targets = global.AETempSweep.budgetTargets(base, mcpDirs);
+                var targets = global.AETempSweep.budgetTargets(base);
                 var maxBytes = global.AETempSweep.DEFAULT_MAX_BYTES;
                 var reportPath = base + '\\temp\\_sweep_budget.json';
+                var io = global.AEFS;
                 var probe = await global.AETempSweep.enforceBudget({
                     targets: targets, maxBytes: maxBytes, dryRun: true, reportPath: reportPath
                 });
-                if (!probe.over) return;
-                // 预算路径的引用集与龄清扫同源：同样必须覆盖六条 store（见 _cleanAgentTemp）
-                var refs = await _collectChatImgRefs(_allSessionStores());
+                if (!probe.over || io !== global.AEFS) return;
+                var refs = await _collectChatImgRefs(_allSessionStores(), dataDir);
                 // 引用收集失败 → 放弃预算删除（按不完整引用集会误删仍被引用的附件）
                 if (!refs) {
                     console.warn('[Agent] chat_img 引用收集失败（会话/归档读取异常），本轮跳过预算清理（不删除任何文件）');
                     return;
                 }
+                if (io !== global.AEFS) return;
                 await global.AETempSweep.enforceBudget({
                     targets: targets, maxBytes: maxBytes, refs: refs, reportPath: reportPath
                 });
             } catch (_) {}
         }
 
-        // 视频转码缓存清扫：<数据目录>/temp/transcoded 是 agent 视频预览与素材库转码回退
-        // 的共用缓存目录（文件名 tc_<哈希>_w<限宽>.webm，无内嵌时间戳 → 走 AEFS.stat 取龄）。
-        // 产物按需重建（删了下次再看同一视频会自动重转），故按统一龄阈值回收；不需要引用检查。
-        // 手动清理入口另有素材库的「清缓存」按钮（扫同一目录的 tc_*.webm）。
+        // 仅识别转码器生成的成品名称。
         async function _cleanTranscodedCache() {
             try {
                 var dataDir = '';
@@ -4675,31 +4649,35 @@
                     dataDir = (global.AEShared && typeof global.AEShared.getDataDir === 'function')
                         ? global.AEShared.getDataDir().dir : '';
                 } catch (_) {}
-                if (!dataDir) return;
-                if (!global.AETempSweep || typeof global.AETempSweep.sweep !== 'function') return;
+                if (!dataDir || !global.AETempSweep || !global.AETempSweep.TRANSCODE_MATCH ||
+                        typeof global.AETempSweep.sweep !== 'function') return;
                 var base = dataDir.replace(/\\+$/, '');
                 await global.AETempSweep.sweep({
                     dir: base + '\\temp\\transcoded',
-                    // 含失败残留的 <名>.<taskId>.part.webm（bridge 异常退出时留下的半截文件）；
-                    // 转码进行中的文件 mtime 新鲜，不会命中龄阈值
-                    match: /^tc_.*\.webm$/i,
+                    match: global.AETempSweep.TRANSCODE_MATCH,
                     maxAgeMs: global.AETempSweep.MIN_AGE_MS,
                     reportPath: base + '\\temp\\_sweep_transcoded.json'
                 });
             } catch (_) {}
         }
 
-        // 启动后立即清一次 + 每 30 分钟兜底清理。
-        // 必须**顺序**执行：四趟动的目录三处重叠（chat_img / ae_preview / MCP 产物），并发跑会
-        // 两个删除者抢同一文件——后到的 deleteFile 拿不到文件返 false，被记成 failed（报告噪音）；
-        // 更要紧的是预算「先量总量再删」，排在龄清扫之后才不会把本该按龄回收的文件算进超限额度、
-        // 进而多删年轻文件。
-        // 逐趟独立兜底：收成顺序执行后，「一趟卡住/抛错不拖累其余几趟」这个并发时天然成立的
-        // 性质要显式补回来（各函数内部虽有 try/catch，但 await 卡住时后几趟就整轮不跑了）。
+        // 容量统计在按龄清理结束后执行。
         async function _runTempHousekeeping() {
+            var io = global.AEFS;
+            function currentRoot() {
+                try {
+                    var info = global.AEShared.getDataDir();
+                    return io && io === global.AEFS && info && !info.fallback && info.dir || '';
+                } catch (_) { return ''; }
+            }
+            var root = currentRoot();
+            if (!root) return;
             try { await _cleanAgentTemp(); } catch (_) {}
+            if (currentRoot() !== root) return;
             try { await _cleanTranscodedCache(); } catch (_) {}
+            if (currentRoot() !== root) return;
             try { await _cleanMcpTemp(); } catch (_) {}
+            if (currentRoot() !== root) return;
             try { await _enforceTempBudget(); } catch (_) {}
         }
         _runTempHousekeeping();
@@ -4934,189 +4912,114 @@
         // 勾选框是全局设置弹窗里的表单字段，弹窗没打开时它的 checked 不反映当前调试态。
         controller.setModeByDebug(!!getDebugMode());
 
-        on(byId('clearConversationBtn'), 'click', () => controller.clearConversation());
-
-        // 「当前选择」hover 状态条：悬停时 gather 并弹出 AI 当前感知到的 AE 上下文。
-        // gather 每次发消息前自动执行，此处仅在悬停时读取最新快照。
-        // 用去抖（避免快速移入移出频繁 gather）+ 延迟关闭（允许鼠标移到浮层上滚动查看）。
-        var aeStateEl = byId('aeAgentAeState');
-        if (aeStateEl && global.AEEngine && global.AEEngine.aeContext) {
+        var aeStateGroup = byId('aeAgentAeState');
+        if (aeStateGroup && global.AEEngine && global.AEEngine.aeContext) {
             var _aeCtx = global.AEEngine.aeContext;
-            // hover 两路取数（gather 快照 + 项目面板选中）经短 TTL 缓存：反复移入移出
-            // 不再每次重跑 AE 查询（大工程里那是数秒级卡顿）。点击建引用用 _aeCtx 现读，不经此缓存。
-            // 两路都按**本轮身份**下发：身份在 fetch 里**现取**（fetch 由 get() 同步调起，
-            // 与触发它的那次 hover 同一次调用 ⇒ 必是同一份）；缓存键只作标识，'ids|@|laneKey'
-            // 保证切模式 / 切 lane 都会换键，不会把上一个身份的「拿得到工具」结果喂给新身份。
-            var _hoverGather = createAeHoverGatherCache({
-                fetch: function () {
-                    var ri = null;
-                    try { ri = roundIdentity(); } catch (_) { ri = null; }
-                    var ids = (ri && ri.ids && ri.ids.length) ? ri.ids : undefined;
-                    var laneKey = ri ? (ri.laneKey || undefined) : undefined;
-                    var pItems = (typeof _aeCtx.gatherSelectedItemRefs === 'function')
-                        ? _aeCtx.gatherSelectedItemRefs(ids)
-                        : Promise.resolve({ status: 'error', refs: [] });
-                    return Promise.all([_aeCtx.gather(ids, laneKey), pItems]);
-                }
-            });
-            var _statePop = null;
-            var _statePopTimer = null;
-            var _stateGatherTimer = null;
-            var _stateGen = 0;  // hover 版本号：防旧的异步 gather 结果覆盖新浮层（显示上一次选中信息）
-            // 浮层定位：锚点（「当前选择」入口）上方水平居中，不遮挡入口本身
-            function _positionPopover(pop, anchor) {
+            var hoverCaches = [];
+            var statePop = null;
+            var gatherTimer;
+            var selectionEpoch = 0;
+
+            function positionSelectionPopover(pop, anchor) {
                 var r = anchor.getBoundingClientRect();
-                var pw = pop.offsetWidth || 320;
-                var left = r.left + (r.width - pw) / 2;
-                if (left < 8) left = 8;
-                if (left + pw > window.innerWidth - 8) left = window.innerWidth - pw - 8;
-                pop.style.left = left + 'px';
-                var top = r.top - (pop.offsetHeight || 40) - 6;
-                if (top < 8) top = 8;
-                pop.style.top = top + 'px';
+                pop.style.maxWidth = Math.min(380, window.innerWidth - 16) + 'px';
+                pop.style.maxHeight = Math.max(40, Math.min(260, r.top - 14)) + 'px';
+                var left = r.left + (r.width - pop.offsetWidth) / 2;
+                pop.style.left = Math.max(8, Math.min(left, window.innerWidth - pop.offsetWidth - 8)) + 'px';
+                pop.style.top = Math.max(8, r.top - pop.offsetHeight - 6) + 'px';
             }
-            function _removeStatePop() {
-                if (_statePop) {
-                    _statePop.remove();
-                    _statePop = null;
-                }
+            function removeSelectionPopover() {
+                clearTimeout(gatherTimer);
+                if (statePop) statePop.remove();
+                statePop = null;
             }
-            // 「当前选中」入口的模式可见性。**shader 模式隐藏**：该模式没有工程读取工具
-            //（queryProject 的 scope 限 agent/script），AE 快照不进当前轮上下文（见 aeContext.gather），
-            // 入口留着只会误导——悬停也只会得到"当前轮不注入"。
-            // 由 app 层在模式切换处调用（app/main.js refreshList 的 shader 分支，与顶栏按钮
-            // 同一处按 isShader 判定；挂载时本函数自己先落一次）。
+
             var aeStateChip = global.AEEngine.createAeStateChipVisibility({
-                el: aeStateEl,
+                el: aeStateGroup,
                 invalidateInFlight: function () {
-                    _stateGen++;
-                    clearTimeout(_stateGatherTimer);
-                    clearTimeout(_statePopTimer);
-                    // 入口隐藏 = 当前轮上下文不可用：hover 缓存一并清掉，重显后必重新取数
-                    _hoverGather.clear();
+                    selectionEpoch++;
+                    hoverCaches.forEach(function (cache) { cache.clear(); });
                 },
-                removePopover: _removeStatePop
+                removePopover: removeSelectionPopover
             });
             global.AEEngine.setAeStateChipVisible = aeStateChip.setVisible;
-            // 挂载时按当前**本轮身份**先落一次（启动即处于 shader 档、或团队档且当前 lane 是
-            // glsl 时，不能等 app 层的 refreshList）——判据与切 lane / 模式切换同一条（写点唯一）。
             _aeStateChip = aeStateChip;
             applyAeStateChipVisibility();
-            on(aeStateEl, 'mouseenter', function () {
-                clearTimeout(_statePopTimer);
-                clearTimeout(_stateGatherTimer);
-                var gen = ++_stateGen;
-                _stateGatherTimer = setTimeout(function () {
-                    _removeStatePop();
-                    var pop = document.createElement('div');
-                    pop.className = 'ae-agent-popover';
-                    pop.textContent = AEI18n.t('正在读取 AE 状态…');
-                    document.body.appendChild(pop);
-                    _positionPopover(pop, aeStateEl);
-                    // 鼠标移到浮层上时取消关闭，移出后延迟关闭（浮层内容可滚动查看）
-                    // 浮层是每次 hover 新建、300ms 后 remove 的瞬态节点，监听改直接
-                    // addEventListener 挂节点（不进 on() 的 listeners 登记簿）——登记簿条目
-                    // 对已 detach 的 DOM 子树强引用，每次 hover 泄漏 1 个子树 + 2 个监听器；
-                    // 节点 remove 后监听随节点一并回收。
-                    pop.addEventListener('mouseenter', function () { clearTimeout(_statePopTimer); });
-                    pop.addEventListener('mouseleave', function () { _statePopTimer = setTimeout(_removeStatePop, 300); });
-                    _statePop = pop;
-                    // 浮层展示"当前轮真的会注入什么"：gather 按当前轮身份（与发消息时同一个来源）
-                    // 走作用域校验，故 no-access（当前轮身份拿不到 queryProject，如该工具在该模块
-                    // 下被禁用）时不能沿用"无活动合成"的空文案——那句话是假的：工程照常有，
-                    // 只是当前轮不注入。
-                    // 身份**每次 hover 现取**：团队档取当前 lane 的身份集合 + laneKey，
-                    // 单 Agent 档取当前档位映射出的单 id。读 `settings.runtimeMode`（单 Agent
-                    // 底层档）——团队档是派生档，底层档还是「切进团队之前那一档」，于是从 shader 档
-                    // 切进团队后 director lane 上恒判 shader（真机：浮层恒写「本轮不注入」，即
-                    //「当前选中还是切之前的那个模式」）。shader / glsl 档到不了这里：入口整体隐藏。
-                    var _ri = null;
-                    try { _ri = roundIdentity(); } catch (_) { _ri = null; }
-                    var _hoverRoundId = (_ri && _ri.ids && _ri.ids.length) ? _ri.ids.join('|') + '@' + (_ri.laneKey || '') : '';
-                    // 并行取两路：快照（浮层正文=当前轮会注入什么）+ 项目面板选中（只用于决定提示行）。
-                    // 项目面板选中不进浮层正文——它不是注入内容，进正文就成了"看似会注入"的假信号；
-                    // 但「点击引用」现在也覆盖它，提示行必须如实说清（否则用户在项目面板选中后
-                    // hover 看不到任何可点击的迹象，点了却能建引用，发现性靠碰运气）。
-                    // 取数经短 TTL 缓存（_hoverGather）：短时间内的再次移入直接复用，不再重跑 AE 查询。
-                    _hoverGather.get(_hoverRoundId).then(function (both) {
-                        var status = both[0];
-                        var itemRes = both[1] || {};
-                        // 期间又 hover/移出过（gen 过期）或浮层已移除 → 丢弃本次结果，防旧数据覆盖
-                        if (gen !== _stateGen || !_statePop) return;
-                        // 快照按**同一身份 + 同一 laneKey**取：团队档的快照落在该 lane 的槽里
-                        //（aeContext 的分槽语义），不传 laneKey 会读到缺省槽（恒空）——真机表现为
-                        //「读到了却什么都不显示」。
-                        var snap = _aeCtx.getSnapshot(_ri ? _ri.ids : undefined, _ri ? (_ri.laneKey || undefined) : undefined);
-                        // 去掉内部标记首行，其余原样展示
-                        var body = snap ? snap.replace(/^\[AE Context\]\s*/m, '') : '';
-                        // 提示行按两边选中给（N 只数可引用的合成/素材——文件夹点了也不建引用，
-                        // 报进 N 会让用户以为点了会多一条）
-                        var hasLayers = /Selected layers: (?!none)/.test(body);
-                        var itemCount = 0;
-                        if (itemRes.status === 'ok' && itemRes.refs) {
-                            for (var _hi = 0; _hi < itemRes.refs.length; _hi++) {
-                                var _ht = itemRes.refs[_hi] && itemRes.refs[_hi].itemType;
-                                if (_ht === 'comp' || _ht === 'footage') itemCount++;
-                            }
-                        }
-                        var hint = '';
-                        if (hasLayers && itemCount > 0) hint = AEI18n.t('\n（点击引用：时间轴图层 + 项目面板 {n} 个对象）', { n: itemCount });
-                        else if (hasLayers) hint = AEI18n.t('\n（点击引用当前选中图层）');
-                        else if (itemCount > 0) hint = AEI18n.t('\n（点击引用项目面板选中的 {n} 个对象）', { n: itemCount });
-                        if (body) {
-                            _statePop.textContent = body + hint;
-                        } else if (status === 'no-access') {
-                            _statePop.textContent = AEI18n.t('（本轮不注入 AE 上下文：工程读取工具在本模式不可用）');
-                        } else {
-                            _statePop.textContent = AEI18n.t('（当前无活动合成 / 未选中任何对象）');
-                        }
-                        // 内容高度可能变化，重新定位保持锚点上方居中
-                        _positionPopover(_statePop, aeStateEl);
+
+            function bindSelectionButton(aeStateEl, isProject) {
+                if (!aeStateEl) return;
+                async function readSelection(ids) {
+                    if (!ids || !ids.length) return { status: 'no-access', refs: [] };
+                    try {
+                        if (!isProject) return await _aeCtx.gatherSelectedRefs(ids);
+                        if (typeof _aeCtx.gatherSelectedItemRefs === 'function') return await _aeCtx.gatherSelectedItemRefs(ids);
+                        return { status: 'error', refs: [], message: AEI18n.t('当前版本不支持项目面板引用') };
+                    } catch (error) {
+                        return { status: 'error', refs: [], message: error && error.message };
+                    }
+                }
+                function selectionStatus(result, added) {
+                    return isProject ? refClickStatusText(null, result, null, added)
+                        : refClickStatusText(result, null, added, null);
+                }
+                function previewText(result) {
+                    if (result.status !== 'ok') return selectionStatus(result).text;
+                    var lines = [];
+                    var skipped = 0;
+                    var dropped = 0;
+                    result.refs.forEach(function (ref) {
+                        if (isProject && ref.itemType !== 'comp' && ref.itemType !== 'footage') { skipped++; return; }
+                        if (isProject ? !(ref.itemId > 0) : !(ref.layerId > 0 && ref.compositionId > 0)) { dropped++; return; }
+                        var source = isProject ? (ref.itemType === 'comp' ? AEI18n.t('合成') : AEI18n.t('素材'))
+                            : [ref.compositionName, '#' + ref.layerIndex].filter(Boolean).join(' ');
+                        lines.push(source + ' · ' + ref.name);
                     });
-                }, 200);
-            });
-            on(aeStateEl, 'mouseleave', function () {
-                _stateGen++;  // 使在途 gather 结果失效
-                clearTimeout(_stateGatherTimer);
-                _statePopTimer = setTimeout(_removeStatePop, 300);
-            });
-            // 「当前选中」点击的结果文案见模块作用域的 refClickStatusText（纯函数，单测直调）
-            // 点击 = 引用当前选中：时间轴选中的图层、项目面板选中的合成/素材，各建一条 chip
-            //（选中的 N 层合成一条「引用 N 个图层」、N 个对象合成一条「引用 N 个对象」，与代码行号 chip
-            // 同一套内联 token 机制，插入实现见 app/main.js 的 _addLayerRefChips / _addItemRefChips），
-            // 发送时原位解析成「引用图层N：layerId=.., compositionId=..」「引用对象N：合成 compositionId=..；
-            // 素材 footageId=..」交给 LLM。
-            // 为什么两路都取：项目面板与时间轴的选中互相独立，只挑一边会在"另一边的残留选中"时给出
-            // 反直觉结果（用户刚在项目面板选了素材，时间轴里还留着上次选的层）。取数与悬停浮层分开：
-            // 浮层要的是给人看的文本快照，引用要的是**稳定键 id**（layerId+compositionId / Item.id）——
-            // 共用快照文本只能拿到索引与名字，跨「点击」到「工具执行」的时间窗会因增删/重排/改名指到别的对象。
-            // 本轮身份与发消息同一来源：团队档 = 当前 lane 的集合，单 Agent 档 = 当前档位。
-            // 读 `settings.runtimeMode`（单 Agent 底层档）⇒ 团队档下按上一个模式校验引用：
-            // glsl lane 会被按 agent 放行、director lane 会被按 shader 拒掉，两条都不如实。
-            on(aeStateEl, 'click', function () {
-                var roundId = '';
-                try {
-                    var _riClick = roundIdentity();
-                    roundId = (_riClick && _riClick.ids && _riClick.ids.length) ? _riClick.ids : '';
-                } catch (_) { roundId = ''; }
-                var pLayers = _aeCtx.gatherSelectedRefs(roundId || undefined);
-                var pItems = (typeof _aeCtx.gatherSelectedItemRefs === 'function')
-                    ? _aeCtx.gatherSelectedItemRefs(roundId || undefined)
-                    : Promise.resolve({ status: 'error', refs: [], message: AEI18n.t('当前版本不支持项目面板引用') });
-                Promise.all([pLayers, pItems]).then(function (both) {
-                    var layerRes = both[0] || {};
-                    var itemRes = both[1] || {};
-                    var addLayerRefChips = global.AEAgentApp && global.AEAgentApp.addLayerRefChips;
-                    var addItemRefChips = global.AEAgentApp && global.AEAgentApp.addItemRefChips;
-                    // 插入顺序：图层 chip 在前、项目项 chip 在后（同一次点击落在同一光标处，顺序固定）
-                    var layerAdded = (layerRes.status === 'ok' && typeof addLayerRefChips === 'function')
-                        ? (addLayerRefChips(layerRes.refs) || {}) : {};
-                    var itemAdded = (itemRes.status === 'ok' && typeof addItemRefChips === 'function')
-                        ? (addItemRefChips(itemRes.refs) || {}) : {};
-                    var st = refClickStatusText(layerRes, itemRes, layerAdded, itemAdded);
-                    showStatus(st.text, st.level, { autoHideMs: st.level === 'info' ? 3000 : 5000 });
+                    if (!lines.length) return selectionStatus(result, { skipped: skipped, dropped: dropped }).text;
+                    var hint = isProject
+                        ? AEI18n.t('\n（点击引用项目面板选中的 {n} 个对象）', { n: lines.length }).trim()
+                        : AEI18n.t('\n（点击引用当前选中图层）').trim() + ' · ' + lines.length;
+                    return hint + '\n' + lines.join('\n');
+                }
+                var hoverCache = createAeHoverGatherCache({
+                    fetch: function (key, ids) { return readSelection(ids); }
                 });
-            });
+                hoverCaches.push(hoverCache);
+
+                on(aeStateEl, 'mouseenter', function () {
+                    removeSelectionPopover();
+                    gatherTimer = setTimeout(function () {
+                        var pop = document.createElement('div');
+                        pop.className = 'ae-agent-popover ae-agent-selection-preview';
+                        pop.textContent = AEI18n.t('正在读取 AE 状态…');
+                        document.body.appendChild(pop);
+                        positionSelectionPopover(pop, aeStateEl);
+                        statePop = pop;
+                        var ri = roundIdentity();
+                        hoverCache.get(selectionIdentityKey(ri), ri.ids).then(function (result) {
+                            if (pop !== statePop) return;
+                            pop.textContent = previewText(result);
+                            positionSelectionPopover(pop, aeStateEl);
+                        });
+                    }, 200);
+                });
+                on(aeStateEl, 'mouseleave', removeSelectionPopover);
+                on(aeStateEl, 'click', function () {
+                    removeSelectionPopover();
+                    hoverCache.clear();
+                    var epoch = selectionEpoch;
+                    var ri = roundIdentity();
+                    readSelection(ri.ids).then(function (result) {
+                        if (epoch !== selectionEpoch || selectionIdentityKey(ri) !== selectionIdentityKey(roundIdentity())) return;
+                        var app = global.AEAgentApp || {};
+                        var addChips = isProject ? app.addItemRefChips : app.addLayerRefChips;
+                        var added = result.status === 'ok' && typeof addChips === 'function' ? addChips(result.refs) : null;
+                        var st = selectionStatus(result, added);
+                        showStatus(st.text, st.level, { autoHideMs: st.level === 'info' ? 3000 : 5000 });
+                    });
+                });
+            }
+            bindSelectionButton(byId('aeAgentTimelineSelection'), false);
+            bindSelectionButton(byId('aeAgentProjectSelection'), true);
         }
         // #globalDebugToggleBtn 不在此挂 change：拨动开关不产生运行时副作用（它只是全局设置
         // 弹窗里的表单字段）。调试模式在点「保存全局设置」后由主壳 → AEAgent.setDebugMode →
@@ -5448,7 +5351,6 @@
         _persistActiveTokenStats();
         // 引擎不随模块切换销毁--切走时后台继续运行，
         // controller / contextManager / DOM 事件保持存活。
-        // 粒子动画等UI开销由 main.js 的 stopParticleEngine 单独关停。
         console.log('[Engine] unmount: 后台运行，不销毁引擎');
     }
 
@@ -5487,6 +5389,22 @@
             if (global.AEToast && typeof global.AEToast.show === 'function') global.AEToast.show(message, 'warn');
         } catch (_) { /* toast 缺席：已留 console.warn */ }
     }
+
+    function _sessionWriteReceipt(wrote, sid, success) {
+        function failed(why) {
+            _warnSystemResult(AEI18n.t('后台结果写入原会话失败（{sid}）：{why}', { sid: sid, why: why }));
+            return { ok: false, lane: success.lane, reason: why === 'session_not_found' ? 'session_mismatch' : 'write_failed' };
+        }
+        function receipt(result) {
+            if (result === false) return failed('write_failed');
+            if (result && result.ok === false) return failed(result.reason || 'write_failed');
+            return success;
+        }
+        if (!wrote || typeof wrote.then !== 'function') return receipt(wrote);
+        var pending = wrote.then(receipt, function (e) { return failed(String((e && e.message) || e)); });
+        return sid ? pending : success;
+    }
+
     // 团队 lane 的模型/平台解析与思考等级覆盖（纯函数，唯一实现）：挂公开面供单测直驱与诊断读数
     //（mount 内的 getLaneModelSelection 只是它 +「读当前 team 设置/全局缓存」的薄封装）。
     global.AEEngine.resolveLaneModelSelection = resolveLaneModelSelection;
@@ -5561,7 +5479,7 @@
         injectSystemMessage(text, images, sessionId, detail) {
             var c = _currentController();
             if (c && typeof c.injectSystemMessage === 'function') {
-                c.injectSystemMessage(text, images, sessionId, detail);
+                return c.injectSystemMessage(text, images, sessionId, detail);
             }
         },
         // laneId（可选）：后台结果回流的**目标 lane**，缺省 = 当前 lane。
@@ -5576,7 +5494,7 @@
         //   · 无 sessionId ⇒ lane_unavailable；sessionId 归属不符/找不到 ⇒ session_mismatch；
         //   · **任何会话都不新增卡片**，并留一条可见警告（宁报错不猜；错写会污染别的会话上下文）。
         // 未给 laneId 的旧调用保持旧语义（当前 lane = UI 动作面）。
-        injectSystemResult(title, visible, detail, llmRole, sessionId, laneId) {
+        injectSystemResult(title, visible, detail, llmRole, sessionId, laneId, silent) {
             if (typeof laneId === 'string' && laneId) {
                 var sid = (typeof sessionId === 'string' && sessionId) ? sessionId : '';
                 // ① 归属校验（有 sessionId 就必须过；目标 store 解析不出来 = 无法校验 = 拒绝写）
@@ -5601,8 +5519,8 @@
                 if (pick.ok) {
                     var targetC = pick.rt ? pick.rt.controller : null;
                     if (targetC && typeof targetC.injectSystemResult === 'function') {
-                        targetC.injectSystemResult(title, visible, detail, llmRole, sessionId);
-                        return { ok: true, lane: laneId };
+                        var delivery = targetC.injectSystemResult(title, visible, detail, llmRole, sessionId, undefined, silent === true);
+                        return _sessionWriteReceipt(delivery, sid, { ok: true, lane: laneId });
                     }
                     return { ok: false, lane: laneId, reason: 'no_controller' };
                 }
@@ -5627,29 +5545,13 @@
                     _warnSystemResult(AEI18n.t('后台结果写入原会话失败（{sid}）：{why}', { sid: sid, why: ((e && e.message) || e) }));
                     return { ok: false, lane: laneId, reason: 'write_failed' };
                 }
-                // appendToSession 返回 Result（Promise）。同步契约保留（调用方
-                // fire-and-forget 不等于忽略失败）：写失败时返回 rejected 语义的 Promise 结果并把
-                // 原因透出（resolve 为 {ok:false,...} + 可见警告），不再「恒 ok:true」。
-                if (wrote && typeof wrote.then === 'function') {
-                    return wrote.then(function (wr) {
-                        if (wr && wr.ok === false) {
-                            var why = (wr.reason === 'session_not_found') ? 'session_mismatch' : 'write_failed';
-                            _warnSystemResult(AEI18n.t('后台结果写入原会话失败（{sid}）：{why}', { sid: sid, why: (wr.reason || 'unknown') }));
-                            return { ok: false, lane: laneId, reason: why };
-                        }
-                        return { ok: true, lane: laneId, redirected: true, reason: pick.reason };
-                    }, function (e) {
-                        _warnSystemResult(AEI18n.t('后台结果写入原会话异常（{sid}）：{why}', { sid: sid, why: ((e && e.message) || e) }));
-                        return { ok: false, lane: laneId, reason: 'write_failed' };
-                    });
-                }
-                return { ok: true, lane: laneId, redirected: true, reason: pick.reason };
+                return _sessionWriteReceipt(wrote, sid, { ok: true, lane: laneId, redirected: true, reason: pick.reason });
             }
             var rt = _currentRuntime();
             var c = rt ? rt.controller : null;
             if (c && typeof c.injectSystemResult === 'function') {
-                c.injectSystemResult(title, visible, detail, llmRole, sessionId);
-                return { ok: true, lane: _currentLaneId() || 'single' };
+                var direct = c.injectSystemResult(title, visible, detail, llmRole, sessionId, undefined, silent === true);
+                return _sessionWriteReceipt(direct, sessionId, { ok: true, lane: _currentLaneId() || 'single' });
             }
             return { ok: false, lane: '', reason: 'no_controller' };
         },
@@ -5704,16 +5606,16 @@
                 var c = _ctl();
                 if (!c || typeof c.injectSystemResult !== 'function') return _fail();
                 try {
-                    c.injectSystemResult(title, visible, detail, llmRole, sessionId);
-                    return { ok: true, lane: lid };
+                    var result = c.injectSystemResult(title, visible, detail, llmRole, sessionId);
+                    return _sessionWriteReceipt(result, sessionId, { ok: true, lane: lid });
                 } catch (e) { return { ok: false, lane: lid, reason: 'error', error: String((e && e.message) || e) }; }
             },
             injectSystemMessage: function (text, images, sessionId, detail) {
                 var c = _ctl();
                 if (!c || typeof c.injectSystemMessage !== 'function') return _fail();
                 try {
-                    c.injectSystemMessage(text, images, sessionId, detail);
-                    return { ok: true, lane: lid };
+                    var message = c.injectSystemMessage(text, images, sessionId, detail);
+                    return _sessionWriteReceipt(message, sessionId, { ok: true, lane: lid });
                 } catch (e) { return { ok: false, lane: lid, reason: 'error', error: String((e && e.message) || e) }; }
             },
             getSessionId: function () {

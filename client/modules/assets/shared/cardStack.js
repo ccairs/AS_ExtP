@@ -31,18 +31,22 @@
 
         var _handle = null;
         var _animating = false;
+        var _pendingTop = null;
         var _stopPulse = null;   // 点击冲击波停止函数（switchTo/destroy 时调）
         var _lastDir = 0;        // 上次切换方向：1=右拖/正向，-1=左拖/反向，0=初始/无方向
         // 切卡生命周期定时器登记——switchTo/_schedCover/_schedActive 的 120/270ms
         // 回调会触达 view.onCovered/onActive（onActive → scanMissing → flushIndex 写盘），
         // destroy 统一清除，防 unmount 后回调仍触发
-        var _lifecycleTimers = [];
+        var _lifecycleTimers = new Set();
         function _schedLifecycle(fn, ms) {
-            _lifecycleTimers.push(setTimeout(fn, ms));
+            var timer = setTimeout(function () {
+                if (_lifecycleTimers.delete(timer)) fn();
+            }, ms);
+            _lifecycleTimers.add(timer);
         }
         function _clearLifecycleTimers() {
-            for (var i = 0; i < _lifecycleTimers.length; i++) clearTimeout(_lifecycleTimers[i]);
-            _lifecycleTimers = [];
+            _lifecycleTimers.forEach(function (timer) { clearTimeout(timer); });
+            _lifecycleTimers.clear();
         }
 
         // 构建 DOM
@@ -65,12 +69,9 @@
             content.className = 'assets-card-content';
             content.appendChild(c.pane);
             card.appendChild(content);
-            // 鼠标跟随边缘发光条
-            ['top', 'bottom', 'left', 'right'].forEach(function (edge) {
-                var g = document.createElement('div');
-                g.className = 'assets-card-glow assets-card-glow-' + edge;
-                card.appendChild(g);
-            });
+            if (global.AEShared && global.AEShared.bindEdgeGlow) {
+                c._edgeGlow = global.AEShared.bindEdgeGlow(card, function () { return _slots[0] === c; });
+            }
             stack.appendChild(card);
             c._dom = card;
             c._spine = spine;
@@ -89,6 +90,9 @@
             // 0=top, 1=mid, 2=bot。退场卡（右拖→bot / 左拖→top）保持 op0，由入场动画淡入
             _slots.forEach(function (c, i) {
                 var d = c._dom;
+                var focus = document.activeElement;
+                if (i !== 0 && focus && c.pane.contains(focus) && focus.blur) focus.blur();
+                if (i !== 0 && c._edgeGlow) c._edgeGlow.hide();
                 var targetClass = i === 0 ? 'slot-top' : (i === 1 ? 'slot-mid' : 'slot-bot');
                 d.classList.remove('slot-top', 'slot-mid', 'slot-bot', 'dark-zone');
                 d.classList.add(targetClass);
@@ -109,25 +113,29 @@
             });
         });
 
-        // 顶层卡片鼠标靠近边缘发光
-        _bindCardGlow();
         // 点击产生沿边缘绕行的冲击波
         _bindCardPulse();
 
+        function _finishSwitch() {
+            _animating = false;
+            var next = _pendingTop;
+            _pendingTop = null;
+            if (next) switchTo(next.id);
+        }
+
         function switchTo(id) {
-            if (_animating) return;
             if (_coasting) _stopCoast();
             var idx = _slots.findIndex ? _slots.findIndex(function (c) { return c.id === id; })
                 : (function () { for (var i = 0; i < _slots.length; i++) if (_slots[i].id === id) return i; return -1; })();
+            if (_animating) {
+                if (idx >= 0) _pendingTop = idx > 0 ? _slots[idx] : null;
+                return;
+            }
             if (idx <= 0) return;
             _animating = true;
             // 方向：idx=1 正向(右拖式)，idx=n-1 反向(左拖式/点 bot)，其余 0
             _lastDir = (idx === 1) ? 1 : (idx === _slots.length - 1) ? -1 : 0;
             var oldTop = _slots[0];
-            if (oldTop && oldTop._dom) {
-                var els = oldTop._dom.querySelectorAll('.assets-card-glow');
-                for (var i = 0; i < els.length; i++) els[i].style.opacity = '0';
-            }
             if (_stopPulse) _stopPulse();
             // 阶段1内容淡出由 CSS transition 自动处理（.assets-card:not(.slot-top) .assets-card-content opacity→0，120ms）
             // 阶段1完成后（120ms）调 onCovered——此时内容已淡出，清 media src 不会让视频瞬黑（spec 3.1/7）
@@ -140,7 +148,7 @@
             _updateHandleTitle();
             onChange(_slots[0].id);
             // 对换：退场卡（op0）淡入到位 + 临时卡淡出。250ms 后卡片 transform 过渡基本完成
-            setTimeout(function () {
+            _schedLifecycle(function () {
                 _slots.forEach(function (c) {
                     if (c._dom.style.opacity === '0') c._dom.style.opacity = '';
                 });
@@ -150,11 +158,11 @@
             }, 250);
             // 阶段3完成后（~270ms）调 onActive——新顶层卡已浮上，内容开始淡入（阶段5）
             _schedLifecycle(function () {
+                // 槽位已就绪时可直接转向最新目标，跳过中间页的媒体恢复和目录扫描。
+                if (_pendingTop) { _finishSwitch(); return; }
+                _schedLifecycle(_finishSwitch, 180);
                 if (_slots[0].view && _slots[0].view.onActive) _slots[0].view.onActive();
             }, 270);
-            // 用户可见完成（450ms：阶段3 250ms + 阶段5 200ms）释放 _animating
-            // 阶段4b（黑暗区填位）若仍在途，新切换会重排 slots，4b 的卡直接接受新目标（CSS transition 重定向），不可见故不跳变
-            setTimeout(function () { _animating = false; }, 450);
         }
 
         // ── 拖拽/惯性跨格提交的切卡生命周期 ──
@@ -174,59 +182,6 @@
                 if (_slots[0] !== card) return;
                 if (card.view && card.view.onActive) card.view.onActive();
             }, 270);
-        }
-
-        function _bindCardGlow() {
-            var GLOW_MAX_SIZE = 220;
-            var GLOW_MIN_SIZE = 60;
-            var THRESHOLD = 200;
-            function _hideGlows(d) {
-                var els = d.querySelectorAll('.assets-card-glow');
-                for (var i = 0; i < els.length; i++) els[i].style.opacity = '0';
-            }
-            stack.addEventListener('mousemove', function (e) {
-                var top = _slots[0];
-                if (!top) return;
-                var d = top._dom;
-                if (!d.contains(e.target)) return;
-                var rect = d.getBoundingClientRect();
-                var px = e.clientX - rect.left;
-                var py = e.clientY - rect.top;
-                var w = rect.width || 1;
-                var h = rect.height || 1;
-                var dt = py, db = h - py, dl = px, dr = w - px;
-                _hideGlows(d);
-                function _show(edge, pos, horizontal) {
-                    var el = d.querySelector('.assets-card-glow-' + edge);
-                    if (!el) return;
-                    var dist = horizontal ? py : px;
-                    if (edge === 'bottom') dist = h - py;
-                    if (edge === 'right') dist = w - px;
-                    if (dist > THRESHOLD) return;
-                    var intensity = 1 - dist / THRESHOLD;
-                    var size = Math.round(GLOW_MIN_SIZE + (GLOW_MAX_SIZE - GLOW_MIN_SIZE) * intensity);
-                    el.style.opacity = String(intensity);
-                    var half = size / 2;
-                    // 不 clamp：left/top 允许负值或超出，使 radial-gradient 中心（元素 50% = left + half = pos）
-                    // 始终对准鼠标投影点。鼠标在角落时 gradient 中心落在角落，溢出部分由 .assets-card
-                    // 的 overflow:hidden 裁剪——这样四条边在角落交汇处都能亮，无需四角发光点补光。
-                    if (horizontal) {
-                        el.style.width = size + 'px';
-                        el.style.left = (pos - half) + 'px';
-                    } else {
-                        el.style.height = size + 'px';
-                        el.style.top = (pos - half) + 'px';
-                    }
-                }
-                if (dt < THRESHOLD) _show('top', px, true);
-                if (db < THRESHOLD) _show('bottom', px, true);
-                if (dl < THRESHOLD) _show('left', py, false);
-                if (dr < THRESHOLD) _show('right', py, false);
-            });
-            stack.addEventListener('mouseleave', function () {
-                var top = _slots[0];
-                if (top && top._dom) _hideGlows(top._dom);
-            });
         }
 
         // 点击顶层卡：从震源（点击位置最近边缘点）沿边缘双向扩散，波峰带渐弱拖尾
@@ -333,9 +288,11 @@
             // 先清生命周期定时器——120/270ms 回调触发的 onActive → scanMissing →
             // flushIndex 会在 unmount 后继续写 index.json（destroy 不清定时器时，面板销毁后仍落盘）
             _clearLifecycleTimers();
+            _pendingTop = null;
             if (_stopPulse) _stopPulse();
             _stopCoast();   // 拖拽惯性滑行中 destroy：停掉 rAF 循环，防操作已脱离 DOM 的元素
             cards.forEach(function (c) {
+                if (c._edgeGlow) { c._edgeGlow.destroy(); c._edgeGlow = null; }
                 if (c.view && c.view.destroy) { try { c.view.destroy(); } catch (_) {} }
             });
             container.innerHTML = '';

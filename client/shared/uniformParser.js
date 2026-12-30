@@ -27,7 +27,11 @@
     uLightDir: true, uLightColor: true, uLightParams: true,
     uIter: true, uIterCount: true, uStep: true, uFrame: true, uDt: true,
     iChannel0: true, iChannel1: true, iChannel2: true, iChannel3: true,
-    iPrev: true, iHistory0: true, iHistory1: true, iHistory2: true, iHistory3: true
+    iPrev: true, iHistory0: true, iHistory1: true, iHistory2: true, iHistory3: true,
+    iMask: true, uMaskCount: true, uMaskTruncated: true, uMaskMode: true,
+    uMaskInverted: true, uMaskOpacity: true, uMaskFeather: true, uMaskExpansion: true,
+    uMaskClosed: true, uMaskVertexCount: true, uMaskVertices: true,
+    uMaskInTangent: true, uMaskOutTangent: true
   };
   var MAX_PARAMS = 32;
   var TYPE_WHITELIST = { float: 'float', vec2: 'vec2', vec3: 'vec3', vec4: 'vec4' };

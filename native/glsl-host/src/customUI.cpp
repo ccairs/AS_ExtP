@@ -2569,7 +2569,7 @@ static void flushPendingCommit(PF_InData* in_data, PF_OutData* out_data, PF_Para
         rangeFor(p, st->edit.comp, &lo, &hi);
         val = clampf(val, lo, hi);
     }
-    // 2026-09-10 方案③：写原生参数（该槽位对应分量的 FLOAT_SLIDER），AE 自行处理存储；
+    // 每个槽位分量由 AE 原生 FLOAT_SLIDER 参数保存。
     // 该参数已有关键帧时改写当帧的键（见 writeSlotCompKf）
     if (!writeSlotCompKf(in_data, params, st->edit.slot, st->edit.comp, val)) {
         writeSlotComp(params, st->edit.slot, st->edit.comp, val);
@@ -4131,21 +4131,21 @@ void ShutdownWheelHook() {
 // —— 对外接口 ——
 
 // UPDATE_PARAMS_UI 调用：同步文件选择器高度（展开/折叠/刷新后行数变化）。
-// 不再用进程级 s_selHeightDirty 待定标志——多实例同屏时该标志会被
-// 任意实例的 UPDATE_PARAMS_UI 抢先消费（首个到达者得：A 展开、B 的周期性
-// UPDATE_PARAMS_UI 先到 → B 消费并清除 → A 到达时跳过 → A 的 ui_height 停留
-// 折叠值，展开的文件列表被裁剪）。effect_ref 键控表亦不可行：无实例销毁清理
-// 钩子（无 SEQUENCE_RESET/SETDOWN 处理），悬空条目无界泄漏。改为无条件按
-// **本实例**当前状态计算期望高度：高度取自本实例选择器 handle 的展开位 +
-// 选择器展开态的唯一权威是文件前部按实例身份 id 键控的 s_selExpanded（见
-// fileSelState 上方注释）：handle f[1] 的回读跨上下文不稳定，只作首次来源与持久化
-// 写回；高度下发（SyncFileSelectorUI）与绘制（drawFileSelector）都从同一份内存读，
-// 避免「高度按展开下发、绘制按折叠画」留下空白条。
+// 每个实例独立计算文件选择器高度，避免多实例共用更新标志。
+// s_selExpanded 以实例 ID 为键，SyncFileSelectorUI 和 drawFileSelector 读取同一展开状态。
+// handle 的 f[1] 可用于初始化和持久化，跨上下文绘制以实例状态为准。
 
-// fsel-sync / fsel-sync-diag 计数探针、选择器高度一手信号与进程级发射序号
-// （含其跨 TU 接口）已整族删除——
-// 信号链只剩探针消费方；上述
-// 实测证据（fsel-sync-diag 行）已沉淀在上方 s_selExpanded 注释里。
+
+
+
+
+
+
+
+
+
+
+
 
 PF_Err SyncFileSelectorUI(PF_InData* in_data, PF_OutData* out_data, PF_ParamDef* params[]) {
     if (!params || !params[kIdxFileSelector]) return PF_Err_NONE;

@@ -40,6 +40,24 @@
     // 详情显示时再经 AEI18n.t 翻译（旧数据里已可能是英文，t() 未命中即原样返回）。
     var EXTERNAL_IMPORT_LAYER = '外部导入';
 
+    // 详情区与保存弹窗共用剪贴板通道，执行失败返回 false。
+    function _copyToClipboard(text) {
+        var ta = null;
+        try {
+            ta = document.createElement('textarea');
+            ta.value = text;
+            ta.style.cssText = 'position:fixed;left:-9999px;';
+            document.body.appendChild(ta);
+            ta.select();
+            return document.execCommand('copy') === true;
+        } catch (_) {
+            return false;
+        } finally {
+            try { if (ta && ta.parentNode) document.body.removeChild(ta); } catch (_) {}
+        }
+    }
+    global.AEAssetsShared.copyAssetText = _copyToClipboard;
+
     // opts: { pane, store, dataDir, hostApi }
     function createPresetView(opts) {
         var pane = opts.pane;
@@ -52,24 +70,6 @@
         var _editing = false;   // 备注编辑中（focusin 设 true，focusout 设 false）
         var _selectGen = 0;   // _onSelect 重入防护：每次选中自增，异步回调比对代龄丢弃过期者
         var _activeSavePathModalClose = null;   // 保存路径弹窗的关闭句柄（destroy 时关闭）
-
-        // 复制文本到剪贴板（textarea + execCommand，CEF Chrome 88 可靠）
-        // execCommand 未执行时返回 false 而不抛异常，按返回值判定结果
-        function _copyToClipboard(text) {
-            var ta = null;
-            try {
-                ta = document.createElement('textarea');
-                ta.value = text;
-                ta.style.cssText = 'position:fixed;left:-9999px;';
-                document.body.appendChild(ta);
-                ta.select();
-                return document.execCommand('copy') === true;
-            } catch (_) {
-                return false;
-            } finally {
-                try { if (ta && ta.parentNode) document.body.removeChild(ta); } catch (_) {}
-            }
-        }
 
         // 弹窗图标（内联 SVG，描边用 currentColor）
         var _ICON_COPY = '<svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.6" stroke-linecap="round" stroke-linejoin="round"><rect x="9" y="9" width="12" height="12" rx="2"/><path d="M5 15V5a2 2 0 0 1 2-2h10"/></svg>';
@@ -165,17 +165,17 @@
         // toolbar
         var tb = document.createElement('div');
         tb.className = 'assets-toolbar';
-        var btnSave = _mkBtn(AEI18n.t('保存预设'), 'primary');
+        var btnSave = _mkBtn(AEI18n.t('保存预设'), 'primary', 'save');
         tb.appendChild(btnSave);
-        var btnRefresh = _mkBtn('↻', 'secondary');
+        var btnRefresh = _mkBtn('↻', 'secondary', 'refresh',
+            AEI18n.t('刷新（重新扫描磁盘）'));
         btnRefresh.style.marginLeft = 'auto';
-        btnRefresh.title = AEI18n.t('刷新（重新扫描磁盘）');
         tb.appendChild(btnRefresh);
-        var btnArchive = _mkBtn(AEI18n.t('归档区'), 'secondary');
-        btnArchive.title = AEI18n.t('查看归档区（7 天后自动清理，可恢复/立即清理）');
+        var btnArchive = _mkBtn(AEI18n.t('归档区'), 'secondary', 'archive',
+            AEI18n.t('查看归档区（7 天后自动清理，可恢复/立即清理）'));
         btnArchive.addEventListener('click', function () { _openArchivePanel(); });
-        var btnCleanMissing = _mkBtn(AEI18n.t('清理索引'), 'secondary');
-        btnCleanMissing.title = AEI18n.t('清理丢失索引（.ffx 文件不存在但索引仍在的条目）');
+        var btnCleanMissing = _mkBtn(AEI18n.t('清理索引'), 'secondary', 'clean',
+            AEI18n.t('清理丢失索引（.ffx 文件不存在但索引仍在的条目）'));
         tb.appendChild(btnArchive);
         tb.appendChild(btnCleanMissing);
         pane.appendChild(tb);
@@ -201,7 +201,7 @@
             var dt = e.dataTransfer;
             if (dt && dt.types && (dt.types.indexOf('application/x-ae-assets') !== -1 || dt.types.indexOf('application/x-ae-folder-move') !== -1)) return;
             if (!dt || !dt.files || !dt.files.length) return;
-            _importFfxFiles(dt.files);
+            global.AEAssetsShared.trackAssetTransfer(_importFfxFiles(dt.files));
         };
         dz.addEventListener('dragover', _dzHandlers.dragover);
         dz.addEventListener('dragleave', _dzHandlers.dragleave);
@@ -251,7 +251,7 @@
             container: dz,
             onSelect: function (id) { _onSelect(id); },
             itemLabel: function (it) { return it.name + '.ffx'; },
-            itemIcon: function () { return '✨'; },
+            itemIcon: function () { return 'preset'; },
             // 网格模式缩略图：条目有预览帧才出图，否则返回 null → 网格回落 itemIcon（✨）
             itemThumb: function (it) {
                 var u = global.AEAssetsShared.previewUrlFor(dataDir, 'presets', it._raw || it);
@@ -332,14 +332,17 @@
             _saveNotes(id);
         });
 
-        btnSave.addEventListener('click', function () { _savePreset(); });
+        btnSave.addEventListener('click', function () { global.AEAssetsShared.trackAssetTransfer(_savePreset()); });
         btnRefresh.addEventListener('click', _reload);
         btnCleanMissing.addEventListener('click', _cleanMissing);
 
-        function _mkBtn(text, type) {
+        function _mkBtn(text, type, icon, hint) {
+            var tools = global.AEAssetsShared.assetTools;
+            if (tools) return tools.button(text, type, icon, hint);
             var b = document.createElement('button');
             b.className = 'btn btn-slice ' + (type || 'secondary');
             b.textContent = text;
+            b.title = hint || text;
             return b;
         }
 
@@ -1010,42 +1013,41 @@
 
         function _onSelect(id) {
             var gen = ++_selectGen;
-            var items = store.list();
-            var it = null;
-            for (var i = 0; i < items.length; i++) { if (items[i].id === id) { it = items[i]; break; } }
-            if (!it) return;
+            if (!id) return;
+            function lookup() {
+                return store.getById ? store.getById(id) : store.list().find(function (item) { return item.id === id; });
+            }
+            var it = lookup();
+            if (!it || it.archived) return;
+            var source = it.ffxPath;
+            function stillSelected() {
+                if (_destroyed || gen !== _selectGen || _tv.getSelected() !== id) return false;
+                var current = lookup();
+                return current && !current.archived && current.ffxPath === source;
+            }
+            function refreshMissing() {
+                if (!stillSelected()) return;
+                if (_tv && _tv.isEditing && _tv.isEditing()) return;
+                _tv.renderList(_buildRows());
+                if (!_editing && _tv.refreshDetail) _tv.refreshDetail(false);
+            }
             // 单点 exists 无法区分「真不存在」与「通道故障」——AEFS.exists 的
             // ExtendScript 回退对 CSInterface 未定义/超时/异常均 resolve(false)，通道故障
             // 误标 missing 落盘后叠加 cleanMissing 会误删引用（只修了批量路径，
             // 单点未覆盖）。调用前快照 AEFS.lastError()，false 且 lastError 有新增 →
             // 通道故障不落 missing 标记（方向偏安全：宁可不标也不误删）
             var _errBefore = (global.AEFS && typeof global.AEFS.lastError === 'function') ? global.AEFS.lastError() : '';
-            global.AEFS.exists(it.ffxPath).then(function (ok) {
-                if (_destroyed || gen !== _selectGen) return;
+            global.AEFS.exists(source).then(function (ok) {
+                if (!stillSelected()) return;
                 if (ok === false && !it.missing) {
                     var _errNow = (global.AEFS && typeof global.AEFS.lastError === 'function') ? global.AEFS.lastError() : '';
                     if (_errNow && _errNow !== _errBefore) {
                         console.warn('[Assets] exists 通道故障，跳过 missing 标记: ' + _errNow);
                         return;
                     }
-                    return store.setMissing(id, true).then(function () {
-                        if (_destroyed || gen !== _selectGen) return;
-                        // 行内重命名/新建进行中不重渲染（对齐 refView 的 修法，
-                        // _editing 只覆盖备注编辑）——render 分支走 innerHTML='' 重建左树会
-                        // 销毁行内编辑器（正在输入的名称静默丢失）；missing 标记已持久化，行数据
-                        // 经 _raw 活引用在下一次重建时自然带出
-                        if (_tv && _tv.isEditing && _tv.isEditing()) return;
-                        if (_editing) { _tv.renderList(store.list().map(function (x) { return { id: x.id, name: x.name, folder: x.folder, _raw: x }; })); }
-                        else { _refresh(); _tv.select(id); }
-                    });
+                    return store.setMissing(id, true).then(refreshMissing);
                 } else if (ok === true && it.missing) {
-                    return store.setMissing(id, false).then(function () {
-                        if (_destroyed || gen !== _selectGen) return;
-                        // 同上——行内重命名进行中不重渲染
-                        if (_tv && _tv.isEditing && _tv.isEditing()) return;
-                        if (_editing) { _tv.renderList(store.list().map(function (x) { return { id: x.id, name: x.name, folder: x.folder, _raw: x }; })); }
-                        else { _refresh(); _tv.select(id); }
-                    });
+                    return store.setMissing(id, false).then(refreshMissing);
                 }
             }).catch(function (e) {
                 console.warn('[Assets] setMissing 链失败: ' + (e && e.message ? e.message : e));
@@ -1056,6 +1058,9 @@
             if (!it) return AEI18n.html('<div class="assets-empty-state"><div class="assets-empty-state-icon">📄</div><div class="assets-empty-state-text">未选中</div></div>');
             var r = it._raw || it;
             var flagsHtml = '';
+            var name = String(r.name || '').replace(/\.ffx$/i, '') || r.name;
+            var icon = global.AEAssetsShared.assetIcon;
+            var ui = global.AEAssetsShared.assetTools;
             if (r.hasKeyframes || r.hasExpressions || r.hasEffects) {
                 flagsHtml = '<div class="assets-presets-flags">' +
                     (r.hasKeyframes ? '<span class="assets-badge on">KF</span>' : '') +
@@ -1079,7 +1084,7 @@
                 + '<div class="assets-detail-preview' + (pvUrl ? ' has-img' : '') + '">'
                 + '<div class="assets-detail-preview-icon">✨</div>'
                 + pvImg
-                + '<div class="assets-detail-preview-name">' + _esc(r.name) + '.ffx</div>'
+                + '<div class="assets-detail-preview-name">' + _esc(name) + '.ffx</div>'
                 + '<div class="assets-detail-preview-sub">' + pvSub + '</div>'
                 + flagsHtml
                 + '</div>'
@@ -1087,20 +1092,21 @@
                 + '<div class="assets-detail-section">'
                 + '<div class="assets-detail-section-title">' + AEI18n.t('详情') + '</div>'
                 + '<div class="assets-detail-section-body">'
-                + '<div class="assets-detail-row"><span class="k">' + AEI18n.t('名称') + '</span><span class="v">' + _esc(r.name) + '</span></div>'
+                + '<div class="assets-detail-row"><span class="k">' + AEI18n.t('名称') + '</span><span class="v" title="' + _esc(name) + '.ffx">' + _esc(name) + '</span></div>'
+                + '<div class="assets-detail-row"><span class="k">' + AEI18n.t('类型') + '</span><span class="v">' + AEI18n.t('预设') + ' · FFX</span></div>'
                 + '<div class="assets-detail-row"><span class="k">' + AEI18n.t('来源图层') + '</span><span class="v">' + _esc(srcLayerLabel) + '</span></div>'
                 + '<div class="assets-detail-row"><span class="k">' + AEI18n.t('属性') + '</span><span class="v">' + _esc(r.source && r.source.propertyPath ? r.source.propertyPath : '-') + '</span></div>'
                 + '<div class="assets-detail-row"><span class="k">' + AEI18n.t('大小') + '</span><span class="v">' + _fmtSize(r.size) + '</span></div>'
-                + '<div class="assets-detail-row"><span class="k">' + AEI18n.t('创建') + '</span><span class="v">' + _esc(r.createdAt || '') + '</span></div>'
+                + ui.dateRow(AEI18n.t('创建'), r.createdAt)
                 + '</div></div>'
                 // 操作按钮
                 + '<div class="assets-detail-actions">'
-                + '<button class="btn btn-slice secondary" data-act="apply" data-id="' + _esc(r.id) + '">' + AEI18n.t('应用到选中图层') + '</button>'
+                + '<button class="btn btn-slice secondary" data-act="apply" data-id="' + _esc(r.id) + '">' + icon('apply', 13) + AEI18n.t('应用到选中图层') + '</button>'
                 // 手工重生成：取 AE 当前画面覆盖旧预览，语义做成明文按钮
                 // （悬浮 ↻ 不明显，改常规按钮更易看见）。有无预览都显示——无预览正是要补的场景
                 + '<button class="btn btn-slice secondary" data-act="regenPreview" data-id="' + _esc(r.id) + '"'
-                    + ' title="' + _esc(AEI18n.t('取 AE 当前画面重新生成预览，约需 3 秒')) + '">' + AEI18n.t('重新截取预览') + '</button>'
-                + '<button class="btn btn-slice secondary" data-act="delete" data-id="' + _esc(r.id) + '">' + AEI18n.t('归档') + '</button>'
+                    + ' title="' + _esc(AEI18n.t('取 AE 当前画面重新生成预览，约需 3 秒')) + '">' + icon('image', 13) + AEI18n.t('重新截取预览') + '</button>'
+                + '<button class="btn btn-slice secondary" data-act="delete" data-id="' + _esc(r.id) + '">' + icon('archive', 13) + AEI18n.t('归档') + '</button>'
                 + '</div>'
                 // 备注
                 + '<textarea class="assets-presets-notes" data-id="' + _esc(r.id) + '" data-act="notes" maxlength="2000" placeholder="' + _esc(AEI18n.t('备注…')) + '">' + _esc(r.notes || '') + '</textarea>'
@@ -1325,20 +1331,21 @@
             _doSave();
         }
 
+        function _buildRows() {
+            return store.list().map(function (it) {
+                return { id: it.id, name: it.name, folder: it.folder, _raw: it };
+            });
+        }
+
         function _refresh() {
             if (_destroyed) return;
-            if (_editing) {
-                _tv.renderList(store.list().map(function (it) {
-                    return { id: it.id, name: it.name, folder: it.folder, _raw: it };
-                }));
-            } else {
-                _tv.render(store.list().map(function (it) {
-                    return { id: it.id, name: it.name, folder: it.folder, _raw: it };
-                }));
-            }
+            if (_editing) _tv.renderList(_buildRows());
+            else _tv.render(_buildRows());
             // 归档区按钮计数（删除=归档）
             var archN = _archivedCount();
-            btnArchive.textContent = archN > 0 ? (AEI18n.t('归档区 (') + archN + ')') : AEI18n.t('归档区');
+            var tools = global.AEAssetsShared.assetTools;
+            if (tools) tools.archive(btnArchive, archN);
+            else btnArchive.textContent = archN > 0 ? AEI18n.t('归档区 (') + archN + ')' : AEI18n.t('归档区');
         }
 
         async function init() {
@@ -1387,14 +1394,22 @@
                 tone: 'info',
                 dismissible: false
             }) : null;
+            var scan;
             try {
-                // 主动扫描检测 ffx 文件是否存在，更新 missing 标记
-                await store.scanMissing();
-            } catch (_) {}
+                scan = await store.scanMissing();
+            } catch (err) {
+                if (notice) notice.close();
+                _busy = false;
+                if (!_destroyed && global.AEToast) AEToast.error(AEI18n.t('扫描失败: {detail}', { detail: err.message || String(err) }));
+                return;
+            }
             if (_destroyed) { _busy = false; if (notice) notice.close(); return; }
             if (notice) notice.close();
             _busy = false;
-            var missing = store.listMissing();
+            var unknown = new Set((scan && scan.unknownIds) || []);
+            var missing = store.listMissing().filter(function (item) { return !unknown.has(item.id); });
+            if (unknown.size && global.AEToast) AEToast.warn(AEI18n.t('无法核验 {n} 个文件，已保留相关记录', { n: unknown.size }));
+            if (unknown.size && !missing.length) return;
             if (missing.length === 0) {
                 if (global.AEToast) AEToast.info(AEI18n.t('没有丢失索引的预设'));
                 return;
@@ -1407,7 +1422,10 @@
             ).then(function (ok) {
                 if (!ok) return;
                 _busy = true;
-                store.cleanMissing().then(function (res) {
+                store.cleanMissing(missing.map(function (item) { return item.id; })).then(function (res) {
+                    if (res.unknownIds && res.unknownIds.length && global.AEToast) {
+                        AEToast.warn(AEI18n.t('无法核验 {n} 个文件，已保留相关记录', { n: res.unknownIds.length }));
+                    }
                     _busy = false;
                     _refresh();
                     if (global.AEToast) AEToast.success(AEI18n.t('已清理 ') + res.cleaned + AEI18n.t(' 个丢失索引'));

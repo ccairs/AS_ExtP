@@ -1,6 +1,9 @@
 /* pet.css — 大肥鱼桌宠模块样式 */
 
 /* ========== 桌宠容器 ========== */
+.has-agent-drawer-overlay .dspet-container {
+    visibility: hidden;
+}
 .dspet-container {
     position: fixed;
     top: 0;

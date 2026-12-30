@@ -48,6 +48,7 @@ add_library(as_effect_host MODULE
     src/pixelConvert.cpp
     src/aeCamera.cpp
     src/aeLights.cpp
+    src/aeMasks.cpp
     src/aeParams.cpp
     src/customUI.cpp
     src/paramKeyframes.cpp
@@ -124,6 +125,8 @@ add_executable(glsl_core_tests
     tests/test_acp_name.cpp
     tests/test_frame_window.cpp
     tests/test_param_keyframe_policy.cpp
+    tests/test_ae_masks.cpp
+    tests/test_mask_source_output.cpp
     tests/test_i18n.cpp
     src/i18n.cpp
     ../shared/i18n/i18nRuntime.cpp

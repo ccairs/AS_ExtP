@@ -3,7 +3,7 @@
 // 数据落点（settingsStore 的 global 段，经注入的 load/persist 读写）：
 //   customThemePresets        命名方案列表 [{ id, name, colors, createdAt, updatedAt }]
 //   activeCustomThemePresetId 当前方案指针
-//   themePreset               仍是 default|eva01|eva02|custom 四档
+//   themePreset               内置配色的标识或 custom
 //   customThemeColors         当前生效色快照（仅 custom 档写，兼容既有读者）
 //
 // 不变量：
@@ -20,7 +20,6 @@
 
     var MAX_PRESETS = 20;
     var NAME_MAX = 24;
-    var PRESET_KEYS = ['default', 'eva01', 'eva02', 'custom'];
     // 方案缩略色卡取色键（面板方案列表预览用）：背景 → 控件 → 边框 → 主文字 → 强调，
     // 恰好是一条从暗到亮的读色梯度，且全是可编辑核心色（方案 colors 里必有）
     var SWATCH_KEYS = ['appBg', 'btnBg', 'border', 'textMain', 'accent'];
@@ -91,6 +90,7 @@
     function createPanelTheme(deps) {
         deps = deps || {};
         var presets = deps.presets || global.AE_THEME_PRESETS || {};
+        var presetKeys = Object.keys(presets).concat('custom');
         var labels = deps.labels || global.AE_THEME_PRESET_LABELS || {};
         var editableKeys = (deps.editableKeys || global.AE_THEME_EDITABLE_KEYS || []).slice();
         var load = deps.load || function () { return Promise.resolve({}); };
@@ -665,7 +665,7 @@
         function setPresetKey(key, opts) {
             opts = opts || {};
             return commit(function () {
-                if (PRESET_KEYS.indexOf(key) < 0) {
+                if (presetKeys.indexOf(key) < 0) {
                     return { ok: false, error: 'INVALID_PRESET', message: AEI18n.t('未知预设档：') + key };
                 }
                 if (key !== 'custom' && !presets[key]) {
@@ -728,7 +728,7 @@
         function init() {
             return Promise.resolve().then(function () { return load(); }).then(function (settings) {
                 settings = settings || {};
-                state.themePreset = PRESET_KEYS.indexOf(settings.themePreset) >= 0 ? settings.themePreset : 'default';
+                state.themePreset = presetKeys.indexOf(settings.themePreset) >= 0 ? settings.themePreset : 'default';
                 var seen = {};
                 state.customThemePresets = Array.isArray(settings.customThemePresets)
                     ? settings.customThemePresets.map(function (s) { return normalizeScheme(s, seen); })

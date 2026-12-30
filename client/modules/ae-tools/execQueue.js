@@ -66,6 +66,7 @@
     function _pump() {
         if (_running || !_queue.length) return;
         var item = _queue.shift();
+        if (item.detach) item.detach();
         // owner = 展示归属（lane id / 'single' / 'external'），与 laneId 分离：外接调用入队用
         // laneId='single'（保持取消/统计语义不变），展示上要写成「外接」而不是「single」。
         _running = {
@@ -96,11 +97,20 @@
         _pump();
     }
 
+    function cancelItem(item, reason) {
+        if (item.detach) item.detach();
+        var payload = { cancelled: true, laneId: item.laneId, reason: reason };
+        if (item.onCancel) {
+            try { item.onCancel(payload); } catch (_) {}
+        }
+        item.deferred.resolve(payload);
+    }
+
     // run(laneId, label, fn, opts)：入队执行，返回 fn 结果的 Promise。
     //   laneId —— lane 标识（'director' / 'ae-exec' / 'glsl'），用于诊断、等待文案与**按 lane 取消**；
     //   label  —— 工具名（如 'executeExtendScript'），同上；
     //   fn     —— 无参函数，返回 Promise（返回值原样透传给调用方）；
-    //   opts   —— 可选。
+    //   opts   —— 可选。signal 只撤销本条等待项，进入队头即脱离取消信号。
     //            `onCancel(payload)`：该等待项被 cancelQueuedForLane 取消时回调
     //            （没人接 run() 返回值的调用方靠它把「未下发」翻译成自己的失败回执）；
     //            `owner`：展示归属（'single' / 'external' / lane id，缺省 = laneId）。外接调用
@@ -110,7 +120,8 @@
         if (typeof fn !== 'function') {
             return Promise.reject(new Error('AEExecQueue.run: fn required'));
         }
-        if (!_enabled) return _passthrough(fn);
+        var signal = opts && opts.signal;
+        if (!_enabled && !(signal && signal.aborted)) return _passthrough(fn);
 
         var item = {
             laneId: (laneId === undefined || laneId === null || laneId === '') ? 'unknown' : String(laneId),
@@ -120,6 +131,20 @@
             onCancel: (opts && typeof opts.onCancel === 'function') ? opts.onCancel : null,
             deferred: _defer()
         };
+        if (signal) {
+            if (signal.aborted) {
+                cancelItem(item, 'request_cancelled');
+                return item.deferred.promise;
+            }
+            var abort = function () {
+                var index = _queue.indexOf(item);
+                if (index < 0) return;
+                _queue.splice(index, 1);
+                cancelItem(item, 'request_cancelled');
+            };
+            item.detach = function () { signal.removeEventListener('abort', abort); };
+            signal.addEventListener('abort', abort, { once: true });
+        }
         _queue.push(item);
         var outstanding = _queue.length + 1;   // 等待项 + 即将开始/正在执行的队头
         if (outstanding > _maxDepth) _maxDepth = outstanding;
@@ -147,11 +172,7 @@
             var item = _queue[i];
             if (item.laneId !== id) { kept.push(item); continue; }
             cancelled++;
-            var payload = { cancelled: true, laneId: id, reason: reason || 'lane_stopped' };
-            if (typeof item.onCancel === 'function') {
-                try { item.onCancel(payload); } catch (_) { /* 单个回调异常不阻断其余项的取消 */ }
-            }
-            item.deferred.resolve(payload);
+            cancelItem(item, reason || 'lane_stopped');
         }
         _queue = kept;
         return cancelled;

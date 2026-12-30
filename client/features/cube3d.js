@@ -54,16 +54,19 @@
             inner.appendChild(face);
         }
         iconEl.appendChild(inner);
-        iconEl.addEventListener('click', function(e) {
-            e.stopPropagation();
-            openCube();
-        });
+        iconEl.addEventListener('click', openCubeFromIcon);
+    }
+
+    function openCubeFromIcon(e) {
+        e.stopPropagation();
+        openCube();
     }
 
     function init(onNavigate) {
         _onNavigate = onNavigate;
         buildCubeIcon(document.getElementById('cubeIcon'));
-        buildCubeIcon(document.getElementById('moduleCubeIcon'));
+        var moduleIcon = document.getElementById('moduleCubeIcon');
+        if (moduleIcon) moduleIcon.addEventListener('click', openCubeFromIcon);
 
         var backdrop = document.getElementById('cubeBackdrop');
         if (backdrop) {
@@ -330,6 +333,7 @@
         var toEl = document.getElementById(CUBE_ROOT_IDS[toIdx]);
         cubeState.switching = true;
         cubeState.cubeIndex = toIdx;
+        if (typeof aeBeep === 'function') aeBeep('tab');
         updateCubeIndicator();
 
         // 移出画外所需距离：半屏宽 + cube 半宽 + 余量
@@ -620,7 +624,7 @@
         if (!modal) return;
         // 递增代际并捕获：done 执行时校验代际未变（期间被重新 openCube 则放弃收尾）
         var gen = cubeState.openGen = (cubeState.openGen || 0) + 1;
-        if (typeof aeBeep === 'function') aeBeep('close');
+        if (cubeState.active && typeof onComplete !== 'function' && typeof aeBeep === 'function') aeBeep('close');
         if (typeof aeCubeSpinStop === 'function') aeCubeSpinStop();
         // 面聚焦 600ms 高亮定时器在入口立即撤销：若延到 done()（350ms
         // 关闭动画之后），手动取消发生在等待窗后段（>250ms）时超时先触发，第二次

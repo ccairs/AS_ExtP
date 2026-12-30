@@ -189,13 +189,14 @@
         // 回调无 try/catch → unhandled rejection，弹窗不关、无任何提示。改为捕获后
         // 返回 false 让调用方感知失败（保存回调保持弹窗开启 + error toast）。localStorage
         // setItem 本身原子（单键覆盖），失败时磁盘仍是上一次成功写入的完整配置。
-        async function writeRaw(payload, failedFields) {
+        async function writeRaw(payload, failedFields, beforeCommit) {
             var normalized = normalize(payload);
+            var serialized;
             try {
                 if (global.AEShared && typeof global.AEShared.encryptSensitive === 'function') {
                     var encrypted = await global.AEShared.encryptSensitive(normalized);
                     encrypted = preserveUndecryptableCiphertexts(encrypted, failedFields);
-                    localStorage.setItem(SETTINGS_KEY, JSON.stringify(encrypted));
+                    serialized = JSON.stringify(encrypted);
                 } else {
                     // 加密层不可用：剔除敏感字段（API Key 等）后再写，避免明文落盘；
                     // 非敏感字段照常写入，保证设置不整体丢失
@@ -203,8 +204,17 @@
                     // 磁盘已有密文原样回填（见 preserveStoredEncryptedFields 注释）
                     sanitized = preserveStoredEncryptedFields(sanitized);
                     console.warn('[settings] 加密层不可用，敏感字段未写入（磁盘已有密文原样保留）');
-                    localStorage.setItem(SETTINGS_KEY, JSON.stringify(sanitized));
+                    serialized = JSON.stringify(sanitized);
                 }
+            } catch (e) {
+                console.error('[settings] 设置序列化失败: ' + (e && e.message ? e.message : e));
+                return false;
+            }
+            // 异步校验和目录发布结束后，在同一轮同步检查状态、写指针和设置。
+            if (beforeCommit && typeof beforeCommit.prepare === 'function') await beforeCommit.prepare();
+            if (typeof beforeCommit === 'function') beforeCommit();
+            try {
+                localStorage.setItem(SETTINGS_KEY, serialized);
                 return true;
             } catch (e) {
                 console.error('[settings] 写入失败（localStorage 配额满或加密异常）: ' +
@@ -228,6 +238,8 @@
                     visionModelId: '',
                     enableDeepseekPet: false,
                     lowPerfMode: false,  // 全局低性能模式：各模块据此降级自身性能开销
+                    moduleMotion: 'on',
+                    moduleTransitionStyle: 'card',
                     bgOverlayImage: '',       // 背景叠加层图片路径（数据目录内相对路径）
                     bgOverlayOpacity: 30,     // 透明度 0-100
                     bgOverlayBlendMode: 'normal', // CSS mix-blend-mode 默认值 normal（不做混合）。四处（本处 / main.js GLOBAL_DEFAULTS / applyBgOverlay / UI 回填）保持统一
@@ -349,8 +361,8 @@
         // set* 内部走 _writeAllDirect（在已持有的队列闭包内直接写，避免重入死锁）。
         // return await 贯穿——writeRaw 的 false（配额满/加密异常）须逐层透传到
         // set* 的返回值，被 await 吞掉会让调用方误判保存成功
-        async function _writeAllDirect(payload, failedFields) {
-            return await writeRaw(normalize(payload), failedFields);
+        async function _writeAllDirect(payload, failedFields, beforeCommit) {
+            return await writeRaw(normalize(payload), failedFields, beforeCommit);
         }
         // 裸写入口自带局部失败集——writeRaw 未收到 failedFields 时会回退
         // cryptoStore 模块级 _undecryptableFields，而并发的 decryptSensitive（如另一
@@ -389,7 +401,7 @@
             };
         }
 
-        async function setGlobalSettings(next) {
+        async function setGlobalSettings(next, beforeCommit) {
             return _serializedWrite(async function() {
                 // 闭包持有本次 read-modify-write 的局部失败集——readAll 记录、
                 // _writeAllDirect 消费同一份数据，并发 getGlobalSettings 的 decryptSensitive
@@ -401,7 +413,7 @@
                     ...(next || {})
                 };
                 // return await 透传 writeRaw 的写入结果（false = 配额满/加密异常）
-                return await _writeAllDirect(all, failedFields);
+                return await _writeAllDirect(all, failedFields, beforeCommit);
             });
         }
 

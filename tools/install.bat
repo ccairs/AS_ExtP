@@ -22,12 +22,13 @@ if %errorlevel% neq 0 (
 :: Temp directory name has a random suffix so an unprivileged process cannot pre-create a fixed-name junction
 set "TEMP_DIR=%TEMP%\as_extp_install_%RANDOM%%RANDOM%%RANDOM%"
 set "DEST=C:\Program Files (x86)\Common Files\Adobe\CEP\extensions\AS_ExtP"
+set INSTALL_EXIT=1
 
 :: -- Repository URLs --
 set "REPO_ZIP_URL=https://github.com/ccairs/AS_ExtP/archive/refs/heads/main.zip"
 set "REPO_GIT_URL=https://github.com/ccairs/AS_ExtP.git"
-set "NODE_URL=https://nodejs.org/dist/v22.23.2/node-v22.23.2-win-x64.zip"
-set "NODE_MIRROR=https://npmmirror.com/mirrors/node/v22.23.2/node-v22.23.2-win-x64.zip"
+set "NODE_URL=https://nodejs.org/dist/v22.24.0/node-v22.24.0-win-x64.zip"
+set "NODE_MIRROR=https://npmmirror.com/mirrors/node/v22.24.0/node-v22.24.0-win-x64.zip"
 :: Primary GitHub Release asset plus two third-party GitHub mirrors of the same asset.
 :: The pinned SHA256 below is the only integrity test, so a mirror cannot substitute a different file.
 set "FFMPEG_URL=https://github.com/GyanD/codexffmpeg/releases/download/8.1.2/ffmpeg-8.1.2-essentials_build.zip"
@@ -39,7 +40,7 @@ set "FFMPEG_SRC_3=%FFMPEG_MIRROR2%"
 
 :: -- Pinned download hashes (SHA256) --
 :: Value from the official nodejs.org SHASUMS256.txt; the npmmirror copy distributes the same zip, so the hash matches
-set "NODE_SHA256=1177b4137ba5adaa56354ae40f1080c7450e8ae09cecb47da459d1c52ac99f97"
+set "NODE_SHA256=4263b6f719b291ceec663d4416100e745429f3981e76eb97d362409e635e3366"
 :: Fixed asset ffmpeg-8.1.2-essentials_build.zip from the GitHub GyanD/codexffmpeg release 8.1.2
 set "FFMPEG_SHA256=db580001caa24ac104c8cb856cd113a87b0a443f7bdf47d8c12b1d740584a2ec"
 :: The repo tracks a moving branch, so no hash is pinned here. Set the official SHA256 to enforce verification; empty means a prominent warning after download
@@ -310,8 +311,14 @@ if exist "!REPO_SRC!\vendor\node\node.exe" (
 ) else (
     set NODE_SIZE=0
 )
+set "NODE_EXE_SHA256=f691be7921d1e32d13307f3ed4ef16958d2ea36b69586c5a51043cbd220ca825"
+set "BUNDLED_EXE=!REPO_SRC!\vendor\node\node.exe"
+if !NODE_SIZE! geq 1048576 (
+    powershell -NoProfile -Command "if ((Get-FileHash -LiteralPath $env:BUNDLED_EXE -Algorithm SHA256 -ErrorAction Stop).Hash -ne $env:NODE_EXE_SHA256) { exit 1 }"
+    if errorlevel 1 set NODE_SIZE=0
+)
 if !NODE_SIZE! lss 1048576 (
-    echo   Downloading Node.js v22.23.2 ^(^~34MB^)...
+    echo   Downloading Node.js v22.24.0 ^(^~34MB^)...
     set "DL_FILE=!TEMP_DIR!\node.zip"
     rem Both sources share the same pinned hash and the same zip
     call :Download "!NODE_URL!" "!DL_FILE!" "!NODE_SHA256!"
@@ -341,7 +348,13 @@ if !NODE_SIZE! lss 1048576 (
         echo   [WARN] node.exe unavailable ^(!NODE_SIZE2! bytes^) - bridge will use system Node.js
         echo          ^(possible git-lfs pointer - re-run this script, or run git lfs pull first^)
     ) else (
-        for %%s in ("!REPO_SRC!\vendor\node\node.exe") do echo   [OK] node.exe %%~zs bytes
+        powershell -NoProfile -Command "if ((Get-FileHash -LiteralPath $env:BUNDLED_EXE -Algorithm SHA256 -ErrorAction Stop).Hash -ne $env:NODE_EXE_SHA256) { exit 1 }"
+        if errorlevel 1 (
+            echo   [FAIL] Bundled Node.js verification failed.
+            pause
+            exit /b 1
+        )
+        echo   [OK] node.exe !NODE_SIZE2! bytes
     )
 ) else (
     echo   [OK] node.exe already present
@@ -449,10 +462,18 @@ if !FF_SIZE! lss 1048576 (
 :: node_modules (parse-doc deps: mammoth / @wwek/xlsx / unpdf)
 :: The deployed bridge resolves parse-doc dependencies from <extension root>\vendor\node_modules;
 :: the repo root node_modules is copied here when present. A clone that only ran npm ci lacks vendor deps.
-if not exist "!REPO_SRC!\vendor\node_modules\@wwek\xlsx\xlsx.js" (
+set "DEPS_NODE=!REPO_SRC!\vendor\node\node.exe"
+if not exist "!DEPS_NODE!" set "DEPS_NODE=node"
+"!DEPS_NODE!" "!REPO_SRC!\tools\release-check.js" --deps-only >nul 2>nul
+if errorlevel 1 (
     if exist "!REPO_SRC!\node_modules\" (
         echo   Copying node_modules to vendor\node_modules...
         robocopy "!REPO_SRC!\node_modules" "!REPO_SRC!\vendor\node_modules" /E /NJH /NJS /NP /NS /NDL /R:2 /W:2 >nul
+        if errorlevel 8 (
+            echo   [FAIL] Could not copy dependencies. Close AE and retry.
+            pause
+            exit /b 1
+        )
         if exist "!REPO_SRC!\tools\prune-vendor-modules.js" (
             if exist "!REPO_SRC!\vendor\node\node.exe" (
                 "!REPO_SRC!\vendor\node\node.exe" "!REPO_SRC!\tools\prune-vendor-modules.js" >nul 2>nul
@@ -463,41 +484,28 @@ if not exist "!REPO_SRC!\vendor\node_modules\@wwek\xlsx\xlsx.js" (
         )
     )
 )
+if exist "!REPO_SRC!\vendor\node_modules\" (
+    "!DEPS_NODE!" "!REPO_SRC!\tools\release-check.js" --deps-only
+    if errorlevel 1 (
+        echo   [FAIL] Vendor dependencies do not match package-lock.json. Run npm ci and retry.
+        pause
+        exit /b 1
+    )
+)
 if exist "!REPO_SRC!\vendor\node_modules\@wwek\xlsx\xlsx.js" (
     echo   [OK] vendor\node_modules ^(parse-doc deps^)
 ) else (
     echo   [WARN] vendor\node_modules missing - parse-doc ^(docx/xlsx/pdf^) unavailable
 )
 
-:: ========================================
-:: Step 3: Remove the old CEP deployment
-:: ========================================
 echo.
-echo [3/5] Cleaning old deployment...
-for %%d in (host client CSXS vendor) do (
-    if exist "!DEST!\%%d\" (
-        rmdir /S /Q "!DEST!\%%d" 2>nul
-        if exist "!DEST!\%%d\" (
-            echo   [WARN] Could not remove %%d - file in use? Close AE.
-            goto :cleanup
-        )
-    )
+echo [3/5] Staging and verifying CEP files...
+echo [4/5] Replacing the deployment after verification...
+"!DEPS_NODE!" "!REPO_SRC!\tools\deploy-cep.js" "!DEST!"
+if errorlevel 1 (
+    echo   [FAIL] CEP deployment failed. Check the message above and close AE before retrying.
+    goto :cleanup
 )
-if not exist "!DEST!" mkdir "!DEST!"
-
-:: ========================================
-:: Step 4: Deploy
-:: ========================================
-echo.
-echo [4/5] Deploying...
-for %%d in (host client CSXS vendor) do (
-    echo   Copying %%d...
-    robocopy "!REPO_SRC!\%%d" "!DEST!\%%d" /E /NJH /NJS /NP /NS /NDL /R:2 /W:2 >nul
-)
-if exist "!REPO_SRC!\LICENSE" copy /Y "!REPO_SRC!\LICENSE" "!DEST!\LICENSE" >nul 2>nul
-set "NOTICES_SRC=!REPO_SRC!\docs\THIRD-PARTY-NOTICES.md"
-if not exist "!NOTICES_SRC!" set "NOTICES_SRC=!REPO_SRC!\tools\public-overlay\docs\THIRD-PARTY-NOTICES.md"
-if exist "!NOTICES_SRC!" copy /Y "!NOTICES_SRC!" "!DEST!\THIRD-PARTY-NOTICES.md" >nul 2>nul
 
 :: -- Set PlayerDebugMode (multi-AE-version machines) --
 :: CSXS.N keys are shared by all Adobe CEP hosts and the AE major version -> CSXS number
@@ -619,6 +627,7 @@ if !FF_OK!==0 (
     echo          Re-run this script with network access, or place ffmpeg.exe under vendor\ffmpeg\.
 )
 if !OK!==1 (
+    set INSTALL_EXIT=0
     echo   Install complete!
     echo   Restart AE ^> Window ^> Extensions ^> AS_ExtP
 ) else (
@@ -635,7 +644,7 @@ if "!IS_REPARSE!"=="1" (
 )
 echo.
 pause
-exit /b
+exit /b !INSTALL_EXIT!
 
 :: ========================================
 :: :Download subroutine - three fallbacks + resume + pinned SHA256 verification

@@ -1,29 +1,7 @@
 /**
- * ext-mcp-http.js — Bridge 内嵌 Streamable HTTP MCP 端点
- *
- * 形态：
- *   Bridge 的 HTTP server 加 /mcp 路由，外部 Agent 以 remote 型客户端接入
- *   （Claude Code / Cursor 等填 http://127.0.0.1:<port>/mcp）。零新进程，
- *   协议核心与 stdio 入口（ext-mcp-server.js）同构——差异仅在传输薄壳。
- *
- * 传输语义（MCP Streamable HTTP，无会话无 SSE 的最简合法形态）：
- *   - POST /mcp：单条 JSON-RPC 2.0 消息，回 application/json（规范允许服务端
- *     只回 JSON；不开 SSE 流）
- *   - 不下发 Mcp-Session-Id → 无会话状态，客户端每连接自行 initialize
- *   - GET /mcp（SSE 流）/ DELETE /mcp（会话终止）→ 405：无 SSE 即无服务端
- *     主动推送通道
- *   - 安全：Host/Origin 双校验由 bridge-server routeHttp 前置把守（非浏览器
- *     客户端无 Origin 头放行，浏览器 file:// 外一律拒）——与既有端点同防线
- *
- * 确认语义：
- *   无 SSE 通道 ⇒ 无法下发 elicitation/create ⇒ capabilities 不广告 elicitation。
- *   tools/call 的两阶段确认：面板判定需确认时默认拒绝（CONFIRM_REQUIRED，
- *   fail-closed）——HTTP 客户端无确认交互通道，跳过确认放行会让
- *   memory_delete / 资产删除等不可逆工具可经 POST /mcp 绕过用户确认执行。
- *
- * 执行模型：tools/call 走本模块 FIFO 队列串行（与 ext-mcp-server 同规——
- *   AE evalScript 单线程硬约束 + 排队上限防恶意堆积）；initialize/ping/
- *   tools/list 为非执行类，即时处理不入队。
+ * POST /mcp 接收单条 JSON-RPC 消息。请求携带进度令牌且接受 SSE 时可返回进度事件。
+ * initialize 下发 Mcp-Session-Id，按会话区分取消通知和调用日志显示名，无会话调用仍可用。
+ * 面板要求确认的调用在 HTTP 通道返回 CONFIRM_REQUIRED。
  */
 
 'use strict';
@@ -32,31 +10,24 @@
 // 两通道对同一面板回包 content 的转换结果必须逐字节一致。
 var hoistInlineImages = require('./imageTranscode.js').hoistInlineImages;
 
+var { createCall, clientDisplayName } = require('./ext-mcp-call.js');
+var randomUUID = require('crypto').randomUUID;
+
 var SERVER_NAME = 'as-extp';
 var SERVER_VERSION = '1.0.0';
 var SUPPORTED_VERSIONS = ['2025-11-25', '2025-06-18', '2025-03-26', '2024-11-05'];
 var DEFAULT_PROTOCOL_VERSION = '2025-06-18';
 
 var MAX_PENDING_CALLS = 32;        // 排队上限（与 stdio 入口同值）
+var MAX_SESSION_NAMES = 256;
 var MAX_BODY_SIZE = 4 * 1024 * 1024;   // JSON-RPC 单消息体上限（无二进制载荷场景的保守值）
 
 function createExtMcpHttpHandler(relay, opts) {
     opts = opts || {};
     var log = opts.log || function () {};
 
-    function getInstructions() {
-        try {
-            var g = require('./external-guidelines.js');
-            if (g && typeof g.getInstructions === 'function') return g.getInstructions();
-            if (g && typeof g.INSTRUCTIONS === 'string') return g.INSTRUCTIONS;
-        } catch (e) {
-            log('[ext-mcp-http] guidelines load failed: ' + (e && e.message));
-        }
-        return '';
-    }
-
     var clientId = 'ext-http-' + Math.random().toString(36).slice(2, 10);
-    var clientName = 'http-client';
+    var sessionNames = new Map();
     var _rpcIdSeq = 0;
 
     function newLocalId() {
@@ -66,7 +37,7 @@ function createExtMcpHttpHandler(relay, opts) {
 
     // ── tools/call FIFO（AE 执行串行 + 防堆积，对齐 ext-mcp-server）──
     var callQueue = [];
-    var callBusy = false;
+    var activeCall = null;
     var stats = { totalCalls: 0, rejectedCalls: 0, queuePeak: 0, totalErrors: 0 };
 
     function getStats() {
@@ -76,12 +47,26 @@ function createExtMcpHttpHandler(relay, opts) {
             queuePeak: stats.queuePeak,
             totalErrors: stats.totalErrors,
             queueNow: callQueue.length,
-            busy: callBusy,
+            busy: !!activeCall,
             panelOnline: relay.panelOnline()
         };
     }
 
-    function enqueueToolsCall(id, params, reply) {
+    function generation() {
+        return relay.panelGeneration ? relay.panelGeneration() : 0;
+    }
+
+    function cancelCall(call) {
+        if (call.signal.aborted) return;
+        var index = callQueue.indexOf(call);
+        if (index >= 0) callQueue.splice(index, 1);
+        call.cancel();
+        call.reply(null);
+    }
+
+    function enqueueToolsCall(call) {
+        var id = call.id;
+        var reply = call.reply;
         stats.totalCalls++;
         if (callQueue.length >= MAX_PENDING_CALLS) {
             stats.rejectedCalls++;
@@ -94,25 +79,31 @@ function createExtMcpHttpHandler(relay, opts) {
             });
             return;
         }
-        callQueue.push({ id: id, params: params, reply: reply });
+        call.generation = generation();
+        callQueue.push(call);
         if (callQueue.length > stats.queuePeak) stats.queuePeak = callQueue.length;
         drainCallQueue();
     }
 
     function drainCallQueue() {
-        if (callBusy || callQueue.length === 0) return;
-        callBusy = true;
-        var item = callQueue.shift();
-        runToolsCall(item.id, item.params, item.reply, function () {
-            callBusy = false;
+        if (activeCall || callQueue.length === 0) return;
+        activeCall = callQueue.shift();
+        runToolsCall(activeCall, function () {
+            activeCall = null;
             drainCallQueue();
         });
     }
 
-    // tools/call 主链：check →（需确认即默认拒绝——HTTP 无 elicitation 通道，
-    // 修复：跳过放行改 fail-closed）→ call；done 在终态输出后回调（FIFO 放行）
-    function runToolsCall(id, params, reply, done) {
-        params = params || {};
+    function runToolsCall(call, done) {
+        var id = call.id;
+        var params = call.params;
+        var reply = call.reply;
+        if (call.generation !== generation()) {
+            reply({ jsonrpc: '2.0', id: id, result: { isError: true,
+                content: [{ type: 'text', text: 'PANEL_OFFLINE: 面板连接已变更，本次调用未派发' }] } });
+            done();
+            return;
+        }
         var toolName = params.name;
         var args = params.arguments || {};
         if (!toolName) {
@@ -121,7 +112,7 @@ function createExtMcpHttpHandler(relay, opts) {
             return;
         }
 
-        relay.requestVirtual({ type: 'ext_check', requestId: newLocalId(), clientId: clientId, tool: toolName, args: args })
+        relay.requestVirtual({ type: 'ext_check', requestId: newLocalId(), clientId: clientId, tool: toolName, args: args }, call)
             .then(function (check) {
                 if (!check.ok) throw new Error(check.error || 'check failed');
                 if (!check.confirm) return 'pass';
@@ -135,8 +126,10 @@ function createExtMcpHttpHandler(relay, opts) {
             })
             .then(function (go) {
                 if (go !== 'pass') throw new Error('INTERNAL: unexpected flow state');
-                var frame = { type: 'ext_call', requestId: newLocalId(), clientId: clientId, tool: toolName, args: args };
-                return relay.requestVirtual(frame);
+                var frame = { type: 'ext_call', requestId: newLocalId(), clientId: clientId, clientName: call.clientName, tool: toolName, args: args };
+                if (call.generation !== generation()) throw new Error('PANEL_OFFLINE: 面板连接已变更，本次调用未派发');
+                call.dispatched();
+                return relay.requestVirtual(frame, call);
             })
             .then(function (res) {
                 if (!res.ok) throw new Error(res.error || 'call failed');
@@ -155,9 +148,11 @@ function createExtMcpHttpHandler(relay, opts) {
                 // 内联图片（getShaderPreview/getPreviewFrame 的 imageDataUrl）提升为 MCP image
                 // block：HTTP 通道原样透传 r.content 时，整幅 base64 作为纯文本下行撞客户端
                 // 结果预算被截断、图片进不了视觉通道（该缺陷 stdio 侧同款，两通道处理一致）。
+                if (r && r.isError === true) stats.totalErrors++;
                 reply({ jsonrpc: '2.0', id: id, result: { content: hoistInlineImages(content, log), isError: !!(r && r.isError === true) } });
             })
             .catch(function (err) {
+                if (call.signal.aborted) return;
                 stats.totalErrors++;
                 reply({
                     jsonrpc: '2.0', id: id,
@@ -172,19 +167,37 @@ function createExtMcpHttpHandler(relay, opts) {
 
     // ── JSON-RPC 分发（单消息；MCP 2025-06-18 起无批量）──
     // reply(null) = notification → HTTP 层回 202 Accepted（规范对通知的合法响应）
-    function dispatch(msg, reply) {
+    function dispatch(msg, reply, req, res) {
         if (!msg || typeof msg !== 'object') {
             reply({ jsonrpc: '2.0', id: null, error: { code: -32600, message: 'Invalid Request' } });
             return;
         }
         // notification（无 id）：接受，无响应体
-        if (msg.id === undefined) { reply(null); return; }
+        var session = req.headers && req.headers['mcp-session-id'];
+        if (msg.id === undefined) {
+            if (msg.method === 'notifications/cancelled' && session && msg.params) {
+                var targetId = msg.params.requestId;
+                var target = [activeCall].concat(callQueue).find(function (item) {
+                    return item && item.session === session && item.id === targetId;
+                });
+                if (target) cancelCall(target);
+            }
+            reply(null);
+            return;
+        }
 
         switch (msg.method) {
             case 'initialize': {
                 var params = msg.params || {};
-                var info = params.clientInfo || {};
-                if (info && info.name) clientName = String(info.name).slice(0, 64);
+                if (res.setHeader) {
+                    var sessionId = randomUUID();
+                    res.setHeader('Mcp-Session-Id', sessionId);
+                    var name = clientDisplayName(params.clientInfo);
+                    if (name) {
+                        sessionNames.set(sessionId, name);
+                        if (sessionNames.size > MAX_SESSION_NAMES) sessionNames.delete(sessionNames.keys().next().value);
+                    }
+                }
                 var requested = params.protocolVersion;
                 var negotiated = (requested && SUPPORTED_VERSIONS.indexOf(requested) >= 0)
                     ? requested : DEFAULT_PROTOCOL_VERSION;
@@ -195,8 +208,7 @@ function createExtMcpHttpHandler(relay, opts) {
                         capabilities: {
                             tools: { listChanged: false }   // 无 SSE 通道，list_changed 推不出去
                         },
-                        serverInfo: { name: SERVER_NAME, version: SERVER_VERSION },
-                        instructions: getInstructions()
+                        serverInfo: { name: SERVER_NAME, version: SERVER_VERSION }
                     }
                 });
                 return;
@@ -214,9 +226,39 @@ function createExtMcpHttpHandler(relay, opts) {
                         reply({ jsonrpc: '2.0', id: msg.id, error: { code: -32003, message: err.message } });
                     });
                 return;
-            case 'tools/call':
-                enqueueToolsCall(msg.id, msg.params, reply);
+            case 'tools/call': {
+                if (res.destroyed || req.aborted) return;
+                var streaming = false;
+                var finished = false;
+                var acceptsStream = String((req.headers && req.headers.accept) || '').split(',').some(function (part) {
+                    return /^text\/event-stream(?:\s*;|$)/i.test(part.trim()) && !/;\s*q=0(?:\.0*)?(?:\s*;|$)/i.test(part);
+                });
+                function sendProgress(progress) {
+                    if (finished || res.destroyed || res.writableEnded) return;
+                    if (!streaming) {
+                        res.writeHead(200, { 'Content-Type': 'text/event-stream', 'Cache-Control': 'no-cache' });
+                        streaming = true;
+                    }
+                    res.write('data: ' + JSON.stringify({ jsonrpc: '2.0', method: 'notifications/progress', params: progress }) + '\n\n');
+                }
+                var call = createCall(msg.id, msg.params, acceptsStream ? sendProgress : null);
+                call.session = session;
+                call.clientName = sessionNames.get(session) || '';
+                call.reply = function (frame) {
+                    if (finished) return;
+                    finished = true;
+                    call.finish();
+                    if (res.destroyed || res.writableEnded) return;
+                    if (streaming) res.end(frame ? 'data: ' + JSON.stringify(frame) + '\n\n' : '');
+                    else reply(frame);
+                };
+                // 只监听响应流提前关闭。请求体正常读完也会触发 IncomingMessage.close。
+                if (res.once) res.once('close', function () {
+                    if (!finished && !res.writableEnded) cancelCall(call);
+                });
+                enqueueToolsCall(call);
                 return;
+            }
             default:
                 reply({ jsonrpc: '2.0', id: msg.id, error: { code: -32601, message: 'Method not found: ' + msg.method } });
         }
@@ -237,7 +279,7 @@ function createExtMcpHttpHandler(relay, opts) {
     }
 
     function handle(req, res) {
-        // 无 SSE 流 / 无会话：GET 与 DELETE 按 Streamable HTTP 规范回 405
+        // 进度仅走本次调用的 POST 响应。
         if (req.method === 'GET' || req.method === 'DELETE') {
             res.writeHead(405, { 'Allow': 'POST' });
             res.end();
@@ -275,7 +317,7 @@ function createExtMcpHttpHandler(relay, opts) {
             dispatch(msg, function (frame) {
                 if (frame === null) _json(res, 202, null);   // notification：202 Accepted 无响应体
                 else _json(res, 200, frame);
-            });
+            }, req, res);
         });
     }
 
@@ -283,7 +325,7 @@ function createExtMcpHttpHandler(relay, opts) {
         handle: handle,
         getStats: getStats,
         clientId: function () { return clientId; },
-        clientName: function () { return clientName; }
+        clientName: function (session) { return sessionNames.get(session) || 'http-client'; }
     };
 }
 

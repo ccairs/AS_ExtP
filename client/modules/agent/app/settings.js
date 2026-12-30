@@ -241,6 +241,48 @@
         if (pEl) pEl.value = String(platform == null ? '' : platform);
     }
 
+    async function persistLaneModel(laneId, providerId, modelId) {
+        var ctx = _teamThinkingContext();
+        var team = typeof cachedSettings === 'object' && cachedSettings && cachedSettings.team;
+        if (!ctx.on || ctx.laneId !== laneId || !team || typeof global.saveSettings !== 'function') return { ok: false };
+        if (!teamLaneProviders().some(function (p) { return p.id === providerId && _providerHasModel(p, modelId); })) return { ok: false };
+        var lanes = Object.assign({}, team.lanes);
+        var previous = lanes[laneId] || {};
+        lanes[laneId] = Object.assign({}, previous, { platform: providerId, model: modelId });
+        var next = Object.assign({}, cachedSettings, { team: Object.assign({}, team, { lanes: lanes }) });
+        // 运行时采集会读取仍挂载的设置表单，字段与模块缓存须同步。
+        var modelInput = document.getElementById('teamLaneModel_' + laneId);
+        var platformInput = document.getElementById('teamLanePlatform_' + laneId);
+        var previousModel = modelInput ? modelInput.value : previous.model;
+        var previousPlatform = platformInput ? platformInput.value : previous.platform;
+        _setTeamLaneModel(laneId, modelId);
+        _setTeamLanePlatform(laneId, providerId);
+        var saved = false;
+        try {
+            saved = (await global.saveSettings(next)) !== false;
+            return { ok: saved };
+        } finally {
+            // saveSettings 先同步更新缓存。失败时仅回滚仍属于本次提交的模型和平台。
+            if (!saved) {
+                var live = cachedSettings && cachedSettings.team && cachedSettings.team.lanes;
+                var lane = live && live[laneId];
+                if (lane && lane.model === modelId && lane.platform === providerId) {
+                    lane.model = previous.model || '';
+                    lane.platform = previous.platform || '';
+                }
+                var currentModel = document.getElementById('teamLaneModel_' + laneId);
+                var currentPlatform = document.getElementById('teamLanePlatform_' + laneId);
+                if ((!currentModel || currentModel.value === modelId) && (!currentPlatform || currentPlatform.value === providerId)) {
+                    _setTeamLaneModel(laneId, currentModel === modelInput ? previousModel : lane && lane.model);
+                    _setTeamLanePlatform(laneId, currentPlatform === platformInput ? previousPlatform : lane && lane.platform);
+                }
+            }
+            if (global.AEEngine && typeof global.AEEngine.refreshLaneModelConfig === 'function') {
+                global.AEEngine.refreshLaneModelConfig();
+            }
+        }
+    }
+
     // lane 显示名（弹窗标题用）：定义源只有 teamLaneDefs（标签取自 team/lanes.js）。
     function _laneLabelOf(laneId) {
         var defs = teamLaneDefs();
@@ -260,20 +302,30 @@
             try { document.removeEventListener('keydown', el.__escHandler); } catch (_) {}
             el.__escHandler = null;
         }
+        if (el.__anchor) {
+            global.removeEventListener('resize', closeTeamLaneModelPicker);
+            el.__anchor.setAttribute('aria-expanded', 'false');
+            el.__anchor.focus({ preventScroll: true });
+        }
         if (el.parentNode) el.parentNode.removeChild(el);
     }
 
     // 模型选择弹窗：搜索框 + 平台筛选 chip + 按平台分组的模型行；点行即提交（平台 + 模型），
     // 「跟随全局默认」清空两个字段。行用 <button>，键盘 Enter/Space 原生可用。
-    function openTeamLaneModelPicker(laneId) {
+    function openTeamLaneModelPicker(laneId, menu) {
         closeTeamLaneModelPicker();
         var providers = teamLaneProviders();
-        var mEl = null;
-        try { mEl = document.getElementById('teamLaneModel_' + laneId); } catch (_) { mEl = null; }
-        var pEl = null;
-        try { pEl = document.getElementById('teamLanePlatform_' + laneId); } catch (_) { pEl = null; }
-        var curModel = mEl ? String(mEl.value == null ? '' : mEl.value) : '';
-        var curPlatform = pEl ? String(pEl.value == null ? '' : pEl.value) : '';
+        var curModel, curPlatform;
+        if (menu) {
+            curModel = menu.modelId;
+            curPlatform = menu.providerId;
+            if (!providers.length) return false;
+        } else {
+            var mEl = document.getElementById('teamLaneModel_' + laneId);
+            var pEl = document.getElementById('teamLanePlatform_' + laneId);
+            curModel = mEl ? String(mEl.value == null ? '' : mEl.value) : '';
+            curPlatform = pEl ? String(pEl.value == null ? '' : pEl.value) : '';
+        }
         var curProvider = null;
         for (var ci = 0; ci < providers.length; ci++) {
             if (_providerHasModel(providers[ci], curModel)) { curProvider = providers[ci]; break; }
@@ -283,10 +335,12 @@
         for (var cpi = 0; cpi < providers.length; cpi++) {
             if (providers[cpi].id === curPlatform) { curPlatformOk = true; break; }
         }
-        var state = { query: '', platform: '' };
+        var defaultPlatform = menu && curPlatformOk ? curPlatform : '';
+        var state = { query: '', platform: defaultPlatform };
 
         function isSelected(p, m) {
             if (m.id !== curModel) return false;
+            if (menu) return p.id === curPlatform;
             // 有可用平台就按平台判定（模型 ID 只在平台内唯一）；平台已失效时只按模型高亮，
             // 让用户看出「模型还在候选里，只是平台没了」。
             if (curPlatform && curPlatformOk) return p.id === curPlatform;
@@ -306,10 +360,8 @@
                 var rows = '';
                 for (var j = 0; j < p.models.length; j++) {
                     var m = p.models[j];
-                    var hit = !q
-                        || p.id.toLowerCase().indexOf(q) >= 0
-                        || p.label.toLowerCase().indexOf(q) >= 0
-                        || m.id.toLowerCase().indexOf(q) >= 0;
+                    var hit = !q || m.id.toLowerCase().indexOf(q) >= 0
+                        || p.id.toLowerCase().indexOf(q) >= 0 || p.label.toLowerCase().indexOf(q) >= 0;
                     if (!hit) continue;
                     var selCls = isSelected(p, m) ? ' is-selected' : '';
                     rows += '<button type="button" class="st-mp-row' + selCls + '"'
@@ -330,13 +382,22 @@
                 }
             }
             listEl.innerHTML = shown ? html : AEI18n.html('<div class="st-mp-empty">没有匹配的模型</div>');
+            listEl.scrollTop = 0;
         }
 
         function commit(platform, model) {
-            // 平台 + 模型成对写：模型走可见按钮的唯一写点，平台写隐藏输入（readTeamFromUI 的契约）。
-            _setTeamLaneModel(laneId, model);
-            _setTeamLanePlatform(laneId, model ? (platform || '') : '');
-            closeTeamLaneModelPicker();
+            var changed = platform !== curPlatform || model !== curModel;
+            if (menu) {
+                if (!providers.some(function (p) { return p.id === platform && _providerHasModel(p, model); })) return;
+                closeTeamLaneModelPicker();
+                if (changed) menu.onPick(platform, model);
+            } else {
+                // 平台 + 模型成对写：模型走可见按钮的唯一写点，平台写隐藏输入（readTeamFromUI 的契约）。
+                _setTeamLaneModel(laneId, model);
+                _setTeamLanePlatform(laneId, model ? (platform || '') : '');
+                closeTeamLaneModelPicker();
+            }
+            if (typeof global.aeBeep === 'function') global.aeBeep(changed ? 'select' : 'close');
         }
 
         var chips = AEI18n.html('<button type="button" class="st-mp-chip is-active" data-platform="">全部平台</button>');
@@ -362,15 +423,17 @@
         // 拼好的复合串查不到 key）。lane 名已转义，可直接进 HTML。
         // 含中文的静态片段各自过 AEI18n.html：key 提取只认实参为字面量的调用，
         // 整段拼接塞进一个 html() 时这些片段取不到 key，运行期 t() 未命中就原样上中文。
-        var html = AEI18n.html('<div class="modal-head"><span>'
-            + AEI18n.t('选择模型 · {name}', { name: _escHtml(_laneLabelOf(laneId)) }) + '</span>'
-            + AEI18n.html('<button class="icon-btn" id="teamLaneModelPickerCloseBtn">关闭</button></div>')
-            + '<div class="st-mp-toolbar">'
+        var filters = '<div class="st-mp-chips" id="teamLaneModelPickerChips">' + chips + '</div>';
+        var pickerHtml = '<div class="st-mp-toolbar">'
             + AEI18n.html('<input type="text" class="st-mp-search" id="teamLaneModelPickerSearch" placeholder="搜索模型或平台" autocomplete="off" spellcheck="false">')
             + '</div>'
-            + '<div class="st-mp-chips" id="teamLaneModelPickerChips">' + chips + '</div>'
-            + note
-            + '<div class="modal-body ae-scrollbar st-mp-body" id="teamLaneModelPickerList"></div>'
+            + (menu ? '<div class="st-mp-filters">' + filters + '</div>' : filters)
+            + (menu ? '' : note)
+            + '<div class="modal-body ae-scrollbar st-mp-body" id="teamLaneModelPickerList"></div>';
+        var html = menu ? pickerHtml : AEI18n.html('<div class="modal-head"><span>'
+            + AEI18n.t('选择模型 · {name}', { name: _escHtml(_laneLabelOf(laneId)) }) + '</span>'
+            + AEI18n.html('<button class="icon-btn" id="teamLaneModelPickerCloseBtn">关闭</button></div>')
+            + pickerHtml
             + '<div class="st-mp-footer">'
             + AEI18n.html('<span class="st-mp-hint">选择后自动记录所属平台；留空 = 跟随全局默认</span>')
             + '<div class="st-mp-btns">'
@@ -391,28 +454,99 @@
         box.innerHTML = html;
         overlay.appendChild(box);
         document.body.appendChild(overlay);
+        if (menu) {
+            overlay.classList.add('ae-agent-model-mask');
+            box.classList.add('ae-agent-model-menu');
+            box.setAttribute('role', 'dialog');
+            box.setAttribute('aria-label', AEI18n.t('选择模型'));
+            overlay.__anchor = menu.anchor;
+            menu.anchor.setAttribute('aria-expanded', 'true');
+            var rect = menu.anchor.getBoundingClientRect();
+            var bottom = Math.max(8, Math.min(global.innerHeight - 190, global.innerHeight - rect.top + 6));
+            box.style.right = Math.max(8, Math.min(global.innerWidth - box.offsetWidth - 8, global.innerWidth - rect.right)) + 'px';
+            box.style.bottom = bottom + 'px';
+            box.style.maxHeight = Math.min(360, global.innerHeight - bottom - 8) + 'px';
+            global.addEventListener('resize', closeTeamLaneModelPicker);
+        }
 
         var searchEl = document.getElementById('teamLaneModelPickerSearch');
         if (searchEl) {
             searchEl.addEventListener('input', function () {
                 state.query = String(searchEl.value == null ? '' : searchEl.value).replace(/^\s+|\s+$/g, '');
+                if (menu) selectPlatform(state.query ? '' : defaultPlatform);
                 renderRows();
             });
         }
-        var chipEls = box.querySelectorAll('.st-mp-chip');
-        for (var chi = 0; chi < chipEls.length; chi++) {
-            (function (chip) {
-                chip.addEventListener('click', function () {
-                    state.platform = chip.getAttribute('data-platform') || '';
-                    for (var k = 0; k < chipEls.length; k++) {
-                        if (chipEls[k].classList) {
-                            chipEls[k].classList.toggle('is-active', chipEls[k] === chip);
-                        }
-                    }
-                    renderRows();
-                });
-            })(chipEls[chi]);
+        if (menu) {
+            box.addEventListener('keydown', function (e) {
+                if (e.isComposing || (e.key !== 'ArrowDown' && e.key !== 'ArrowUp' && e.key !== 'Enter')) return;
+                var rows = box.querySelectorAll('.st-mp-row');
+                if (!rows.length) return;
+                if (e.key === 'Enter') {
+                    if (e.target !== searchEl || rows.length !== 1) return;
+                    e.preventDefault();
+                    rows[0].click();
+                    return;
+                }
+                e.preventDefault();
+                var index = Array.prototype.indexOf.call(rows, e.target);
+                var next = e.key === 'ArrowDown' ? index + 1 : (index < 0 ? rows.length - 1 : index - 1);
+                (rows[next] || searchEl).focus();
+            });
         }
+        var chipEls = box.querySelectorAll('.st-mp-chip');
+        var chipBar = document.getElementById('teamLaneModelPickerChips');
+        var more, extra, pinned;
+        function expandPlatforms(open) {
+            extra.hidden = !open;
+            more.setAttribute('aria-expanded', open);
+            if (open) extra.scrollTop = 0;
+        }
+        // 按实际换行位置收纳平台，首行保留「全部平台」和当前筛选项。
+        if (menu && chipEls.length > 2 && chipEls[0].offsetTop !== chipEls[chipEls.length - 1].offsetTop) {
+            more = document.createElement('button');
+            more.type = 'button';
+            more.className = 'st-mp-more';
+            more.textContent = AEI18n.t('更多');
+            chipBar.parentNode.appendChild(more);
+            extra = document.createElement('div');
+            extra.className = 'st-mp-extra ae-scrollbar';
+            extra.id = 'teamLaneModelPickerExtra';
+            box.insertBefore(extra, chipBar.parentNode.nextElementSibling);
+            more.setAttribute('aria-controls', extra.id);
+            more.addEventListener('click', function () { expandPlatforms(extra.hidden); });
+        }
+        function selectPlatform(id) {
+            state.platform = id;
+            var preferred = chipEls[1];
+            chipEls.forEach(function (chip) {
+                var platform = chip.getAttribute('data-platform');
+                var active = platform === id;
+                chip.classList.toggle('is-active', active);
+                chip.setAttribute('aria-pressed', active);
+                if (platform && platform === (id || defaultPlatform)) preferred = chip;
+            });
+            if (!more) return;
+            expandPlatforms(false);
+            if (preferred === pinned) return;
+            pinned = preferred;
+            chipBar.appendChild(pinned);
+            chipEls.forEach(function (chip, index) {
+                if (index && chip !== pinned) chipBar.appendChild(chip);
+            });
+            var firstTop = chipEls[0].offsetTop;
+            var rest = Array.prototype.filter.call(chipEls, function (chip) { return chip.offsetTop !== firstTop; });
+            rest.forEach(function (chip) { extra.appendChild(chip); });
+        }
+        selectPlatform(defaultPlatform);
+        chipEls.forEach(function (chip) {
+            if (menu) chip.title = chip.textContent;
+            chip.addEventListener('click', function () {
+                selectPlatform(chip.getAttribute('data-platform') || '');
+                if (more) chip.focus({ preventScroll: true });
+                renderRows();
+            });
+        });
         var listEl = document.getElementById('teamLaneModelPickerList');
         if (listEl) {
             listEl.addEventListener('click', function (e) {
@@ -439,14 +573,25 @@
         });
         // Esc 关闭；监听挂在遮罩上，关闭函数统一摘除（见 closeTeamLaneModelPicker）。
         function escHandler(e) {
-            if (e.key === 'Escape' || e.keyCode === 27) closeTeamLaneModelPicker();
+            if (e.key !== 'Escape' && e.keyCode !== 27) return;
+            if (extra && !extra.hidden) {
+                expandPlatforms(false);
+                more.focus({ preventScroll: true });
+                return;
+            }
+            closeTeamLaneModelPicker();
         }
         overlay.__escHandler = escHandler;
         document.addEventListener('keydown', escHandler);
         renderRows();
+        if (menu) {
+            var active = box.querySelector('.st-mp-row.is-selected');
+            if (active && active.scrollIntoView) active.scrollIntoView({ block: 'nearest' });
+        }
         setTimeout(function () {
-            try { if (searchEl && typeof searchEl.focus === 'function') searchEl.focus(); } catch (_) {}
+            try { if (overlay.parentNode && searchEl && typeof searchEl.focus === 'function') searchEl.focus(); } catch (_) {}
         }, 0);
+        return true;
     }
 
     // 字段下方的可见提示（id 与 maxContextTokensHint 同款，样式复用 .st-field-hint）：面板没打开
@@ -622,6 +767,7 @@
         // 待发送消息派发时机：false = 下一轮 LLM 请求前注入（默认，现状）；
         // true = 等当前轮正式回复后作为新一轮发送。归一只有布尔夹取，语义消费在 controller。
         base.deferInjectUntilReply = !!base.deferInjectUntilReply;
+        base.agentStatusAutoOpen = base.agentStatusAutoOpen !== false;
         base.maxLlmStubTools = _normMaxLlmStubTools(base.maxLlmStubTools);
         // 目标默认轮数上限（1..500）：设置页读到的值与运行时实际用的一致
         base.goalDefaultMaxRounds = _normGoalDefaultMaxRounds(base.goalDefaultMaxRounds);
@@ -637,7 +783,7 @@
         // 聊天区本地路径点击确认：默认开启；关闭后单击直开所在目录
         base.confirmPathOpen = base.confirmPathOpen !== false;
         base.reasoningEffort = ['low', 'medium', 'high', 'xhigh'].indexOf(base.reasoningEffort) >= 0 ? base.reasoningEffort : 'high';
-        base.permissionMode = ['auto', 'balanced', 'conservative'].indexOf(base.permissionMode) >= 0 ? base.permissionMode : 'balanced';
+        base.permissionMode = base.permissionMode === 'auto' ? 'auto' : 'balanced';
         base.previewDraft = String(base.previewDraft || '');
         base.shaderDraft = String(base.shaderDraft || '');
         base.flowAnimOffsetMs = Math.max(-5000, Math.min(5000, Number(base.flowAnimOffsetMs) || 0));
@@ -776,6 +922,7 @@
                     scriptSubmitReview: resolved.scriptSubmitReview !== false,
                     webSearchEnabled: resolved.webSearchEnabled !== false,
                     deferInjectUntilReply: !!resolved.deferInjectUntilReply,
+                    agentStatusAutoOpen: resolved.agentStatusAutoOpen,
                     maxLlmStubTools: _normMaxLlmStubTools(resolved.maxLlmStubTools),
                     // 目标默认轮数上限：迁移写同样要带，否则这次迁移会把已存值抹回默认
                     goalDefaultMaxRounds: _normGoalDefaultMaxRounds(resolved.goalDefaultMaxRounds),
@@ -851,7 +998,7 @@
                 requestTimeoutMs: _normRequestTimeoutMs(normalized.requestTimeoutMs),
                 maxContextTokens: normalized.maxContextTokens,
                 reasoningEffort: ['low', 'medium', 'high', 'xhigh'].indexOf(normalized.reasoningEffort) >= 0 ? normalized.reasoningEffort : 'high',
-                permissionMode: ['auto', 'balanced', 'conservative'].indexOf(normalized.permissionMode) >= 0 ? normalized.permissionMode : 'balanced',
+                permissionMode: normalized.permissionMode === 'auto' ? 'auto' : 'balanced',
                 permissionConfirmTimeoutMs: _normPermissionConfirmTimeoutMs(normalized.permissionConfirmTimeoutMs),
                 askUserTimeoutMs: _normAskUserTimeoutMs(normalized.askUserTimeoutMs),
                 previewDraft: String(normalized.previewDraft || ''),
@@ -866,6 +1013,8 @@
                 goalDefaultMaxRounds: _normGoalDefaultMaxRounds(normalized.goalDefaultMaxRounds),
                 webSearchEnabled: normalized.webSearchEnabled !== false,
                 deferInjectUntilReply: !!normalized.deferInjectUntilReply,
+                ...(typeof normalized.agentStatusAutoOpen === 'boolean'
+                    ? { agentStatusAutoOpen: normalized.agentStatusAutoOpen } : {}),
                 confirmExternalLink: normalized.confirmExternalLink !== false,
                 confirmPathOpen: normalized.confirmPathOpen !== false,
                 // 团队段（开关 + 四条 lane 的模型/平台/思考等级 + 子 Agent 闸）
@@ -939,15 +1088,7 @@
         // 目标默认轮数上限：保存后就地回填，用户不必重开面板才看到生效值
         var goalDefaultMaxRoundsEl = document.getElementById('goalDefaultMaxRounds');
         if (goalDefaultMaxRoundsEl) goalDefaultMaxRoundsEl.value = _normGoalDefaultMaxRounds(s.goalDefaultMaxRounds);
-        // 工具执行权限：定位工具栏 strip（与 reasoningEffort 同机制）
-        var permLevels = ['auto', 'balanced', 'conservative'];
-        var permIdx = permLevels.indexOf(s.permissionMode);
-        if (permIdx < 0) permIdx = 1;
-        var permStripEl = document.getElementById('permissionModeStrip');
-        if (permStripEl) {
-            permStripEl.style.transform = 'translateY(' + (-permIdx * 18) + 'px)';
-        }
-        // 思考滚轮：团队档显示当前 Agent 的配置，单 Agent 显示全局值（同一写点，见 _syncThinkingWheel）
+        _syncComposerChoice('permissionModeSlot', s.permissionMode === 'auto' ? 'auto' : 'balanced');
         _syncThinkingWheel(s);
 
         scriptListUiState.openHeightPx = clampScriptListHeight(s.scriptListHeight, 320);
@@ -978,6 +1119,8 @@
 
         var deferInjectUntilReplyEl = document.getElementById('deferInjectUntilReply');
         if (deferInjectUntilReplyEl) deferInjectUntilReplyEl.checked = !!s.deferInjectUntilReply;
+        var statusToggle = document.getElementById('agentStatusAutoOpen');
+        if (statusToggle) statusToggle.checked = s.agentStatusAutoOpen !== false;
 
         // 工具可见性回填：隐藏输入是子面板草稿的载体，保存后按**归一后的已生效值**
         // 重写一次，用户不必重开设置页。值来自归一结果，序列化包 try 只为不让一次异常
@@ -1033,10 +1176,11 @@
         teamLaneProviders,
         setTeamLaneModel: _setTeamLaneModel,
         setTeamLanePlatform: _setTeamLanePlatform,
+        persistLaneModel,
         bindTeamLaneModelPickers: bindTeamLaneModelPickers,
         openTeamLaneModelPicker: openTeamLaneModelPicker,
         closeTeamLaneModelPicker: closeTeamLaneModelPicker,
-        // 静态工具栏「思考」滚轮：团队档 = 当前 Agent 的思考等级（main.js 的采集判据与单测共用）
+        // 团队模式的思考等级与当前成员绑定。
         teamThinkingContext: _teamThinkingContext,
         thinkingWheelEffort: _thinkingWheelEffort,
         syncThinkingWheel: _syncThinkingWheel,
@@ -1060,10 +1204,11 @@ function openSettingsModal() {
     var modalBody = mask.querySelector('.modal-body');
     if (modalBody) {
         modalBody.innerHTML = buildLlmSettingsHtml(cachedSettings);
+        modalBody.scrollTop = 0;
     }
     // 设置项输入随本次 innerHTML 注入，字段绑定（组合框/下拉高亮）必须在 DOM 构建完成后执行
     // （settingsPanel.bind 在模块 init 时执行，彼时 modal-body 为空，绑定全部落空）
-    bindSettingsInputsOnChange();
+    bindSettingsInputsOnChange(modalBody);
     // 同步 debug 选项可见性（动态注入的 DOM 不会自动应用当前 debug 状态）
     syncDebugOnlySettingsVisibility();
 
@@ -1250,17 +1395,91 @@ function _showPersonaEditor(currentVal, onSave) {
     document.addEventListener('keydown', escHandler);
 }
 
+function bindSettingsSearch(body) {
+    var search = document.getElementById('llmSettingsSearch');
+    var clear = document.getElementById('llmSettingsSearchClear');
+    var empty = document.getElementById('llmSettingsNoResults');
+    if (!search || !clear || !empty || !body.querySelectorAll) return;
+
+    // 过滤只改可见性，保留输入、选择器绑定和各字段自己的 hidden 状态。
+    function searchable(el) {
+        return [el.textContent, el.getAttribute('title')].concat(
+            Array.from(el.querySelectorAll('[title]'), function (child) { return child.getAttribute('title'); })
+        ).join(' ').toLowerCase();
+    }
+    var groups = Array.from(body.querySelectorAll('.st-section'), function (section) {
+        var grids = Array.from(section.children).filter(function (el) {
+            return ['st-grid', 'st-team-grid', 'st-toggle-grid'].some(function (name) { return el.classList.contains(name); });
+        });
+        var heading = section.querySelector('.st-section-title');
+        return {
+            section: section,
+            text: searchable(grids.length && heading ? heading : section),
+            grids: grids.map(function (grid) {
+                return { el: grid, rows: Array.from(grid.children) };
+            })
+        };
+    });
+    function filter() {
+        var query = search.value.trim().toLowerCase();
+        var words = query.split(/\s+/);
+        var shown = 0;
+        groups.forEach(function (group) {
+            var any = words.every(function (s) { return group.text.indexOf(s) !== -1; });
+            group.grids.forEach(function (grid) {
+                var hits = 0;
+                grid.rows.forEach(function (row) {
+                    var text = searchable(row);
+                    var match = words.every(function (s) { return group.text.indexOf(s) !== -1 || text.indexOf(s) !== -1; });
+                    row.classList.toggle('is-filtered-out', !match);
+                    if (match) hits++;
+                });
+                grid.el.classList.toggle('is-filtered-out', !hits);
+                if (hits) any = true;
+            });
+            group.section.classList.toggle('is-filtered-out', !any);
+            if (any) shown++;
+        });
+        clear.hidden = !search.value;
+        empty.hidden = !!shown;
+        body.scrollTop = 0;
+    }
+    function reset() {
+        search.value = '';
+        filter();
+        search.focus();
+    }
+    search.addEventListener('input', filter);
+    clear.addEventListener('click', reset);
+    search.addEventListener('keydown', function (e) {
+        if (e.key !== 'Escape' || !search.value || e.isComposing || e.keyCode === 229) return;
+        e.stopPropagation();
+        e.preventDefault();
+        reset();
+    });
+}
+
 function buildLlmSettingsHtml(settings) {
     var s = settings || cachedSettings || {};
     var esc = function (v) { return String(v || '').replace(/&/g, '&amp;').replace(/"/g, '&quot;').replace(/</g, '&lt;').replace(/>/g, '&gt;'); };
     // 开关项统一模板：名称在左、滑块在右；title 承载悬浮说明，danger 额外标注 ⚠
     var toggle = function (id, name, title, checked, danger) {
         return '<label class="toggle-wrap st-toggle" title="' + esc(title) + '">'
-            + '<span class="st-toggle-name">' + name + (danger ? '<span class="st-danger-mark">⚠</span>' : '') + '</span>'
+            + '<span class="st-toggle-name">' + esc(name) + (danger ? '<span class="st-danger-mark">⚠</span>' : '') + '</span>'
             + '<input type="checkbox" id="' + id + '" class="switch-input"' + (checked ? ' checked' : '') + '>'
             + '<span class="switch-slider" aria-hidden="true"></span></label>';
     };
     var h = '<div id="' + LLM_SETTINGS_CONTAINER + '">';
+    h += '<div class="st-search"><div class="st-search-box">'
+        + '<svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" aria-hidden="true"><circle cx="10.5" cy="10.5" r="7.5"/><path d="m16 16 5 5"/></svg>'
+        + AEI18n.html('<input id="llmSettingsSearch" type="text" autocomplete="off" spellcheck="false" placeholder="搜索模块设置" aria-label="搜索模块设置">')
+        + AEI18n.html('<button type="button" id="llmSettingsSearchClear" title="清除搜索" aria-label="清除搜索" hidden>×</button></div></div>')
+        + AEI18n.html('<div id="llmSettingsNoResults" role="status" hidden>没有匹配的设置</div>');
+
+    h += AEI18n.html('<div class="st-section"><div class="st-section-title">对话与提示</div><div class="st-toggle-grid">');
+    h += toggle('agentStatusAutoOpen', AEI18n.t('自动弹出 Agent 消息框'), AEI18n.t('关闭后，有消息时仅亮起提示，点击可展开。'), s.agentStatusAutoOpen !== false);
+    h += toggle('deferInjectUntilReply', AEI18n.t('待发送消息等回复后发送'), AEI18n.t('开启：执行中追加的消息等本轮正式回复后再作为新一轮发送；关闭：下一轮 LLM 请求前就注入（默认）'), s.deferInjectUntilReply);
+    h += '</div></div>';
 
     // ===== 分组：运行参数 =====
     h += AEI18n.html('<div class="st-section"><div class="st-section-title">运行参数</div><div class="st-grid">');
@@ -1269,7 +1488,7 @@ function buildLlmSettingsHtml(settings) {
     // 确认等待超时（描述放 hover title）
     h += AEI18n.html('<div class="st-field" title="权限确认弹窗的等待上限（默认 30 秒，0 = 不超时）。超时后待确认操作按拒绝处理"><label for="permissionConfirmTimeoutMs">确认等待超时（秒）</label><input type="number" id="permissionConfirmTimeoutMs" min="0" max="300" step="1" value="') + ((s.permissionConfirmTimeoutMs !== undefined ? s.permissionConfirmTimeoutMs : 30000) / 1000) + '"></div>';
     // 提问等待超时（askUser 问答卡；描述放 hover title）
-    h += AEI18n.html('<div class="st-field" title="Agent 调用 askUser 向你提问时的等待上限（默认 300 秒，0 = 不超时）。超时后工具返回未回答，Agent 可换问法或自行决定"><label for="askUserTimeoutMs">提问等待超时（秒）</label><input type="number" id="askUserTimeoutMs" min="0" max="3600" step="10" value="') + ((s.askUserTimeoutMs !== undefined ? s.askUserTimeoutMs : 300000) / 1000) + '"></div>';
+    h += AEI18n.html('<div class="st-field" title="同步和异步提问都使用此时限（默认 300 秒，0 = 不超时）。超时后关闭问题，异步提问不会唤醒 Agent。"><label for="askUserTimeoutMs">提问等待超时（秒）</label><input type="number" id="askUserTimeoutMs" min="0" max="3600" step="10" value="') + ((s.askUserTimeoutMs !== undefined ? s.askUserTimeoutMs : 300000) / 1000) + '"></div>';
     // Agent 请求超时（描述放 hover title）
     h += AEI18n.html('<div class="st-field" title="单次 LLM 请求的等待上限（默认 120 秒，10–300）"><label for="requestTimeoutMs">Agent 请求超时（秒）</label><input type="number" id="requestTimeoutMs" min="10" max="300" step="5" value="') + (_normRequestTimeoutMs(s.requestTimeoutMs) / 1000) + '"></div>';
     // 上下文 Token 上限：可输入 + 可下拉选预设（同一控件）。
@@ -1308,9 +1527,7 @@ function buildLlmSettingsHtml(settings) {
     h += AEI18n.html('<div class="st-field" title="单轮注入 LLM 的工具数上限（核心工具不占名额；0 = 不限制）。超出上限的工具本轮不注入，仍可经 tool_search 取回完整定义">')
         + AEI18n.html('<label for="maxLlmStubTools">工具上限</label>')
         + '<input type="number" id="maxLlmStubTools" min="0" max="10000" step="50" value="' + _normMaxLlmStubTools(s.maxLlmStubTools) + '"></div>';
-    // 目标默认轮数上限：goal 自动续轮时 create_goal 不带 max_goal_rounds 的缺省值。
-    // 单个目标可用 max_goal_rounds 覆盖，故 tooltip 只讲范围与来源。控件沿用本页既有
-    // .st-field + type=number 行，不新增样式面。
+    // create_goal 未指定 max_goal_rounds 时，自动续轮使用此上限。
     h += AEI18n.html('<div class="st-field" title="长期目标自动续轮的默认轮数上限（1–500，默认 25）；单个目标可用 max_goal_rounds 覆盖"><label for="goalDefaultMaxRounds">目标默认轮数上限</label><input type="number" id="goalDefaultMaxRounds" min="1" max="500" step="1" value="') + _normGoalDefaultMaxRounds(s.goalDefaultMaxRounds) + '"></div>';
     // 「Shader 预览帧率（fps）」设置项已整体移除（理由「彻底移除，预览
     // 按照 30FPS」）：预览解算帧率固定 30fps，真源 = engine/settings.js 的
@@ -1320,7 +1537,7 @@ function buildLlmSettingsHtml(settings) {
     // 工具执行权限已移至输入框上方工具栏（思考强度左侧），此处不再渲染
 
     // ===== 分组：权限与功能 =====
-    h += AEI18n.html('<div class="st-section"><div class="st-section-title">权限与功能</div><div class="st-toggle-grid">');
+    h += AEI18n.html('<div class="st-section"><div class="st-section-title"><span>权限与功能</span><button class="btn secondary" id="llmGateConfigBtn">AST 门能力配置</button></div><div class="st-toggle-grid">');
     h += toggle('skipRunConfirm', AEI18n.t('运行脚本免确认'), AEI18n.t('运行脚本不再弹二次确认'), s.skipRunConfirm);
     // 「脚本权限」开关已收割（对齐落定 3——直接删除无迁移）：能力域
     // 语义统一收敛到「AST 门能力配置」弹窗（ast-gate/config.js）
@@ -1332,9 +1549,6 @@ function buildLlmSettingsHtml(settings) {
     h += toggle('confirmExternalLink', AEI18n.t('链接确认'), AEI18n.t('点击外部链接前弹确认框；关闭则直接交给系统浏览器'), s.confirmExternalLink !== false);
     // 聊天区本地路径点击：默认弹确认，关闭 = 单击直开所在目录并选中文件
     h += toggle('confirmPathOpen', AEI18n.t('路径打开确认'), AEI18n.t('点击聊天中的本地路径前弹确认框；关闭则直接打开所在文件夹并选中文件'), s.confirmPathOpen !== false);
-    // 待发送消息派发时机：悬浮待发送队列里的消息是下一轮 LLM 请求前就
-    // 注入，还是等当前轮 Agent 给出正式回复后再作为新一轮发送。开关形态与本节其余项一致。
-    h += toggle('deferInjectUntilReply', AEI18n.t('待发送消息等回复后发送'), AEI18n.t('开启：执行中追加的消息等本轮正式回复后再作为新一轮发送；关闭：下一轮 LLM 请求前就注入（默认）'), s.deferInjectUntilReply);
     h += '</div></div>';
 
     // ===== 分组：Agent 人格 =====
@@ -1453,9 +1667,8 @@ function buildLlmSettingsHtml(settings) {
     h += '</div>';
 
     // 按钮行
-    h += AEI18n.html('<div class="btn-row"><button class="btn" id="llmSaveSettingsBtn">保存模块设置</button>');
-    h += AEI18n.html('<button class="btn secondary" id="llmGateConfigBtn">AST 门能力配置</button>');
-    h += AEI18n.html('<button class="btn secondary" id="llmAboutModuleBtn">关于模块</button></div>');
+    h += AEI18n.html('<div class="btn-row"><button class="btn secondary" id="llmAboutModuleBtn">关于模块</button>');
+    h += AEI18n.html('<button class="btn" id="llmSaveSettingsBtn">保存模块设置</button></div>');
     h += '</div>';
     return h;
 }
@@ -1475,7 +1688,7 @@ function handleSaveSettings() {
     };
     // 「脚本权限」安全警告确认分支已随开关收割——能力域确认统一
     // 走「AST 门能力配置」弹窗（agent-tool/llm-preview 通道开启警告在彼处）
-    _doSaveSettings(settings);
+    return _doSaveSettings(settings);
 }
 
 async function _doSaveSettings(settings) {
@@ -1484,7 +1697,7 @@ async function _doSaveSettings(settings) {
     var saveResult;
     try {
         if (typeof window.saveSettings === 'function') {
-            saveResult = await window.saveSettings(settings);
+            saveResult = await window.saveSettings(settings, true);
         }
     } catch (e) {
         console.error('[AgentSettings] 保存模块设置失败: ' + (e && (e.stack || e.message) || e));
@@ -1562,7 +1775,8 @@ function _persistSettingsFromUI() {
 // （handleSaveSettings → _doSaveSettings）。change/input 即 _persistSettingsFromUI 时，
 // 「点一下下拉」「把数字改完」当场落盘并生效，保存按钮形同虚设。
 // _persistSettingsFromUI 保留给静态工具栏 strip（思考强度/权限循环切换），不在此处调用。
-function bindSettingsInputsOnChange() {
+function bindSettingsInputsOnChange(body) {
+    if (body) bindSettingsSearch(body);
     bindContextTokenPicker();
     // 团队段：模型按钮 / 平台下拉在任何 DOM 重建后都要重新挂一遍（设置面板每次 open 都 innerHTML 重建）
     bindTeamLaneModelPickers();
@@ -1644,10 +1858,7 @@ function alignPickerList() {
     cs.list.style.width = Math.round(r.width) + 'px';
 }
 
-// ── 静态工具栏「思考」滚轮：团队档 = **当前 Agent** 的思考等级 ────────
-// 单 Agent 档仍是全局设置（行为不变）。团队档改成按 lane 读写的原因：设置页里每条 Agent
-// 各有一份思考等级，滚轮若继续改全局值，在团队档既看不见效果、还会把全局值改脏
-//（因此团队档改的是当前 Agent 的思考等级）。
+// 工具栏思考等级在团队模式下跟随当前成员。
 var THINKING_LEVELS = ['low', 'medium', 'high', 'xhigh'];
 var _thinkingSyncBound = false;
 
@@ -1689,13 +1900,15 @@ function _thinkingWheelEffort(settingsObj) {
     return THINKING_LEVELS.indexOf(effort) >= 0 ? effort : 'high';
 }
 
-// 滚轮显示同步（位置 + 悬停说明）。切 lane / 开关团队 / 保存设置后都要重跑。
+function _syncComposerChoice(id, value) {
+    var select = document.getElementById(id);
+    if (!select || select.value === value) return;
+    select.value = value;
+    if (typeof global.refreshCustomSelect === 'function') global.refreshCustomSelect(select);
+}
+
 function _syncThinkingWheel(settingsObj) {
-    var effort = _thinkingWheelEffort(settingsObj);
-    var idx = THINKING_LEVELS.indexOf(effort);
-    if (idx < 0) idx = 2;
-    var strip = document.getElementById('reasoningEffortStrip');
-    if (strip && strip.style) strip.style.transform = 'translateY(' + (-idx * 18) + 'px)';
+    _syncComposerChoice('reasoningEffortSlot', _thinkingWheelEffort(settingsObj));
     var slider = document.getElementById('aeAgentThinkingSlider');
     if (slider && typeof slider.setAttribute === 'function') {
         var ctx = _teamThinkingContext();
@@ -1705,7 +1918,7 @@ function _syncThinkingWheel(settingsObj) {
     }
 }
 
-// 团队档的滚轮点击：把下一档写进**当前 Agent** 的团队配置。
+// 思考等级只写入当前成员的团队配置。
 // 保存链仍是 window.saveSettings（唯一落盘口；归一/写盘失败提示都在那条链上），
 // 这里只构造「显式 team 段」的那一份 next，别的不动。
 function _persistLaneThinkingEffort(effort) {
@@ -1769,59 +1982,37 @@ function _bindThinkingWheelContextSync() {
     }
 }
 
-// 静态工具栏 strip（reasoningEffortSlot/permissionModeSlot 为 index.html 固有元素，
-// 模块 init 时即存在）：仍由 settingsPanel.bind 一次性绑定
+function _bindComposerChoice(id, values, labels, selected, onChange) {
+    var select = document.getElementById(id);
+    if (!select || select.options.length) return;
+    values.forEach(function (val, index) {
+        var option = document.createElement('option');
+        option.value = val;
+        option.textContent = labels[index];
+        select.appendChild(option);
+    });
+    select.value = selected;
+    var custom = global.initCustomSelect(select);
+    custom.list.classList.add('ae-agent-choice-menu');
+    custom.list.setAttribute('data-label', select.getAttribute('aria-label'));
+    custom.refresh();
+    select.addEventListener('change', function () {
+        if (typeof aeSlotSpin === 'function') aeSlotSpin();
+        onChange(select.value);
+    });
+}
+
 function syncSettingsFromUIOnChange() {
-    var slotEl = document.getElementById('reasoningEffortSlot');
-    if (slotEl) {
-        slotEl.addEventListener('click', function () {
-            if (typeof aeSlotSpin === 'function') aeSlotSpin();
-            var strip = document.getElementById('reasoningEffortStrip');
+    var current = (typeof cachedSettings === 'object' && cachedSettings) || {};
+    _bindComposerChoice('permissionModeSlot', ['balanced', 'auto'], [AEI18n.t('平衡'), AEI18n.t('自动')],
+        current.permissionMode === 'auto' ? 'auto' : 'balanced', _persistSettingsFromUI);
+    _bindComposerChoice('reasoningEffortSlot', THINKING_LEVELS,
+        [AEI18n.t('低'), AEI18n.t('中'), AEI18n.t('高'), AEI18n.t('极高')], _thinkingWheelEffort(),
+        function (effort) {
             var ctx = _teamThinkingContext();
-            // 团队档：当前值以**当前 Agent 的配置**为准（滚轮显示可能滞后一拍）
-            var currentIdx = (ctx.on && ctx.laneId) ? THINKING_LEVELS.indexOf(_laneThinkingEffort(ctx.laneId)) : -1;
-            if (currentIdx < 0) {
-                currentIdx = 2;
-                if (strip) {
-                    var transform = strip.style.transform || '';
-                    var match = transform.match(/-?\d+/);
-                    if (match) currentIdx = Math.round(-parseInt(match[0], 10) / 18);
-                }
-                if (currentIdx < 0 || currentIdx >= THINKING_LEVELS.length) currentIdx = 2;
-            }
-            var nextIdx = (currentIdx + 1) % THINKING_LEVELS.length;
-            if (strip) {
-                strip.style.transform = 'translateY(' + (-nextIdx * 18) + 'px)';
-            }
-            // 团队档写当前 Agent 的配置；单 Agent 档保留全局即时保存（行为不变）
-            if (ctx.on && ctx.laneId) _persistLaneThinkingEffort(THINKING_LEVELS[nextIdx]);
+            if (ctx.on && ctx.laneId) _persistLaneThinkingEffort(effort);
             else _persistSettingsFromUI();
         });
-    }
-
-    // 工具执行权限 strip：点击循环切换（与 reasoningEffort 同机制）
-    var permSlotEl = document.getElementById('permissionModeSlot');
-    if (permSlotEl) {
-        permSlotEl.addEventListener('click', function () {
-            if (typeof aeSlotSpin === 'function') aeSlotSpin();
-            var levels = ['auto', 'balanced', 'conservative'];
-            var strip = document.getElementById('permissionModeStrip');
-            var currentIdx = 1;
-            if (strip) {
-                var transform = strip.style.transform || '';
-                var match = transform.match(/-?\d+/);
-                if (match) currentIdx = Math.round(-parseInt(match[0], 10) / 18);
-                if (currentIdx < 0 || currentIdx >= levels.length) currentIdx = 1;
-            }
-            var nextIdx = (currentIdx + 1) % levels.length;
-            if (strip) {
-                strip.style.transform = 'translateY(' + (-nextIdx * 18) + 'px)';
-            }
-            _persistSettingsFromUI();
-        });
-    }
-
-    // 团队档「思考」滚轮跟随当前 Agent：绑定事件通道并先按当前上下文落一次初值
     _bindThinkingWheelContextSync();
     _syncThinkingWheel();
 }

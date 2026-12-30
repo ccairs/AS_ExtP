@@ -78,6 +78,7 @@
             // 启动后 reportOnce 转存 temp/logs/unload-timing.log。依赖 AEFS（转存同步写）
             // 与 Bridge（同步 XHR 统计），故排在两者之后；三个 beforeunload 钩子按名取用。
             'shared/unloadTrace.js',
+            'shared/coordinateGrid.js',
             'shared/imageTranscode.js',
             'shared/tempSweep.js',
             'shared/videoPreview.js',
@@ -143,7 +144,6 @@
             'modules/agent/engine/hl-engine.js',
             'modules/agent/utils/modules.js',
             'modules/agent/utils/highlighter.js',
-            'modules/agent/utils/particles.js',
             'modules/agent/utils/markdown.js',
             // 输入区 chip token 语法单一真源（代码行号引用 + 图层引用）：app/main.js 的
             // overlay/原子编辑/发送解析、engine/view.js 的气泡标签、chatViewHelpers 的
@@ -198,6 +198,7 @@
             'modules/agent/engine/validator.js',
             'modules/agent/engine/permissions.js',
             'modules/agent/engine/executor.js',
+            'modules/agent/engine/executionHistory.js',
             'modules/agent/engine/view.js',
             'modules/agent/shader/shaderPreviewRenderer.js',
             'modules/agent/shader/glslHighlight.js',

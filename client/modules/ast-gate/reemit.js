@@ -101,7 +101,9 @@
             var s = lines[i];
             _scanEl++;
             for (var j = 0; j < s.length; j++) {
-                if (s.charCodeAt(j) === 10) _scanEl++;
+                var code = s.charCodeAt(j);
+                if (code === 10 || code === 0x2028 || code === 0x2029 ||
+                    (code === 13 && s.charCodeAt(j + 1) !== 10)) _scanEl++;
             }
         }
         _scanIdx = lines.length;
@@ -193,6 +195,7 @@
             case 'DoWhileStatement':
                 pushStmt(lines, ind, 'do');
                 emitBodyOrStmt(node.body, lines, ind);
+                _recordAnchor(node.test, lines);
                 pushStmt(lines, ind, 'while (' + emitExpr(node.test, 0) + ');');
                 break;
             case 'ReturnStatement':
@@ -220,6 +223,7 @@
                 pushStmt(lines, ind, 'switch (' + emitExpr(node.discriminant, 0) + ') {');
                 for (var c = 0; c < node.cases.length; c++) {
                     var cs = node.cases[c];
+                    _recordAnchor(cs.test || cs, lines);
                     pushStmt(lines, ind + INDENT, cs.test ? 'case ' + emitExpr(cs.test, 0) + ':' : 'default:');
                     emitBlockBody({ body: cs.consequent }, lines, ind + INDENT + INDENT);
                 }
@@ -322,20 +326,14 @@
                 for (var i = 0; i < node.elements.length; i++) {
                     els.push(node.elements[i] === null ? '' : emitExpr(node.elements[i], 0));
                 }
-                return '[' + els.join(', ') + ']';
+                // 末尾空槽的逗号是数组长度的一部分。
+                return '[' + els.join(', ') + (node.elements[els.length - 1] === null ? ',' : '') + ']';
             case 'ObjectExpression':
                 var props = [];
                 for (var p = 0; p < node.properties.length; p++) {
                     var pr = node.properties[p];
-                    // 键保持原形态：Identifier 裸名 / 数字字面量保持数字（值类型敏感——
-                    // "123" 字符串键 ≠ 123 数字键）/ 字符串键合法标识符裸名否则引号
-                    var keyOut;
-                    if (pr.key.type === 'Identifier') keyOut = pr.key.name;
-                    else if (typeof pr.key.value === 'number') keyOut = String(pr.key.value);
-                    else {
-                        var ks = String(pr.key.value);
-                        keyOut = /^[A-Za-z_$][A-Za-z0-9_$]*$/.test(ks) ? ks : JSON.stringify(ks);
-                    }
+                    // 字面量键保留原始引号和 ES3 行分隔符转义。
+                    var keyOut = pr.key.type === 'Identifier' ? pr.key.name : literal(pr.key);
                     props.push(keyOut + ': ' + emitExpr(pr.value, 1));
                 }
                 var objOut = '{' + props.join(', ') + '}';
@@ -369,10 +367,12 @@
                 var ls = emitExpr(node.left, lp) + ' ' + node.operator + ' ' + emitExpr(node.right, lp + 1);
                 return lp < ctxPrec ? '(' + ls + ')' : ls;
             }
-            case 'AssignmentExpression':
-                return emitExpr(node.left, 0) + ' ' + node.operator + ' ' + emitExpr(node.right, 1);
+            case 'AssignmentExpression': {
+                var assignment = emitExpr(node.left, 0) + ' ' + node.operator + ' ' + emitExpr(node.right, 0);
+                return ctxPrec > 0 ? '(' + assignment + ')' : assignment;
+            }
             case 'ConditionalExpression':
-                return '(' + emitExpr(node.test, 0) + ' ? ' + emitExpr(node.consequent, 1) + ' : ' + emitExpr(node.alternate, 1) + ')';
+                return '(' + emitExpr(node.test, 1) + ' ? ' + emitExpr(node.consequent, 1) + ' : ' + emitExpr(node.alternate, 1) + ')';
             case 'SequenceExpression': {
                 var exprs = [];
                 for (var q = 0; q < node.expressions.length; q++) exprs.push(emitExpr(node.expressions[q], 0));

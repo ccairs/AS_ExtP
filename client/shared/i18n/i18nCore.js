@@ -66,6 +66,7 @@
         if (str == null) return '';
         var key = String(str);
         if (!key) return '';
+        if (!DICT[current] && current !== SOURCE_LOCALE) consumePending();
         var dict = DICT[current];
         var hit = !!(dict && Object.prototype.hasOwnProperty.call(dict, key));
         var out = hit ? dict[key] : key;
@@ -175,13 +176,22 @@
         return changed;
     }
 
-    function init() {
-        // 先吸收静态加载的语言包（locales/*.js 在 core 之前执行，用 pending 队列）
+    function consumePending() {
         var pending = global.AEI18nPending || [];
+        if (!pending.length) return;
         for (var i = 0; i < pending.length; i++) register(pending[i][0], pending[i][1]);
         global.AEI18nPending = [];
+    }
+
+    function init() {
+        consumePending();
         setting = getLocaleSetting();
         current = resolveLocale(setting, hostLocale());
+        // 按需词典在当前脚本结束后、下一份清单脚本之前执行，首次翻译时接收。
+        var manifest = global.SCRIPTS_MANIFEST;
+        if (current !== SOURCE_LOCALE && !DICT[current] && manifest && manifest.loadLocale) {
+            manifest.loadLocale(current);
+        }
         applyDocumentLocale();
         // 本脚本在 body 中段执行时，其后的静态节点尚未入树：等解析完成再翻一次。
         // 不在解析期先翻一半再补一遍——二次扫描会把已翻译文本当 key，污染缺 key 统计。

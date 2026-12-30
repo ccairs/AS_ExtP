@@ -1350,6 +1350,18 @@ window.ScriptTree = (function () {
 
     // validateName 已移至 agent/scripts/scriptSecurity.js，顶部 var 引用
 
+    function bindTreeNameKeys(input, submit, cancel) {
+        if (typeof aeBeep === 'function') aeBeep('open');
+        input.addEventListener('keydown', function (e) {
+            if (e.key === 'Enter') { e.preventDefault(); submit(); }
+            else if (e.key === 'Escape') {
+                e.preventDefault();
+                cancel();
+                if (typeof aeBeep === 'function') aeBeep('close');
+            }
+        });
+    }
+
     function newFolder(parentPath) {
         if (!parentPath) {
             parentPath = normalizeScriptDir(getDefaultScriptDir());
@@ -1404,10 +1416,7 @@ window.ScriptTree = (function () {
             if (done) return; done = true;
             row.remove();
         };
-        input.addEventListener('keydown', function (e) {
-            if (e.key === 'Enter') { e.preventDefault(); submit(); }
-            else if (e.key === 'Escape') { e.preventDefault(); cancel(); }
-        });
+        bindTreeNameKeys(input, submit, cancel);
         input.addEventListener('blur', function () { submit(); });
     }
 
@@ -1469,10 +1478,7 @@ window.ScriptTree = (function () {
             if (done) return; done = true;
             row.remove();
         };
-        input.addEventListener('keydown', function (e) {
-            if (e.key === 'Enter') { e.preventDefault(); submit(); }
-            else if (e.key === 'Escape') { e.preventDefault(); cancel(); }
-        });
+        bindTreeNameKeys(input, submit, cancel);
         input.addEventListener('blur', function () { submit(); });
     }
 
@@ -1523,10 +1529,7 @@ window.ScriptTree = (function () {
             done = true;
             renderTree();
         };
-        input.addEventListener('keydown', function (e) {
-            if (e.key === 'Enter') { e.preventDefault(); submit(); }
-            else if (e.key === 'Escape') { e.preventDefault(); cancel(); }
-        });
+        bindTreeNameKeys(input, submit, cancel);
         // blur（点击空白）时非法名直接放弃编辑恢复原名，不再抢回焦点形成陷阱
         input.addEventListener('blur', function () {
             if (!validateName(input.value.trim())) { cancel(); return; }

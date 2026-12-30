@@ -5,9 +5,37 @@
     var _hostApi = null;
     var _dataDir = '';
     var _canvasIndex = null;
+    var _unmountWrites = new Set();
+    var _failedUnmount = null;
+    var _waitingCanvas = false;
+    var _unmountRevision = 0;
     var _activeTab = 'form';
     var _readyCheckInterval = null;  // _showTab 等 controller 就绪的轮询句柄（unmount 时清理）
     var _initFailed = false;  // controller.init() 失败标记：isReady() 恒 false，切画布 tab 不再空轮询
+
+    function _trackUnmount(canvas, writes) {
+        var pending = Promise.resolve(writes).catch(function () { return false; });
+        _unmountWrites.add(pending);
+        pending.then(function (ok) {
+            _failedUnmount = ok === false ? canvas : null;
+            _unmountWrites.delete(pending);
+        });
+    }
+
+    async function _waitForUnmount() {
+        if (_failedUnmount && !_unmountWrites.size && _failedUnmount.retryUnmount) {
+            _trackUnmount(_failedUnmount, _failedUnmount.retryUnmount());
+        }
+        var results = await Promise.all(_unmountWrites);
+        return !_failedUnmount && !results.includes(false) && !_unmountWrites.size;
+    }
+
+    function _hasUnsavedResults() {
+        var mgr = global.AEComfyUI._genSessionManager;
+        return mgr && mgr.getAllSessions && mgr.getAllSessions().some(function (s) {
+            return s.hasPendingResult;
+        });
+    }
 
     var comfyuiModule = {
         id: 'comfyui',
@@ -87,6 +115,34 @@
 
         getController: function () { return _controller; },
 
+        flushForMigration: async function () {
+            try {
+                if (!await _waitForUnmount() || _waitingCanvas || _hasUnsavedResults() || (_readyCheckInterval && _activeTab === 'canvas')) return false;
+                var revision = _unmountRevision;
+                var controller = _controller || global.AEComfyUI._preinitController;
+                var view = _view || global.AEComfyUI._view;
+                var checkForm = view && view.getMigrationGuard ? view.getMigrationGuard() : null;
+                var checkWrites = controller && controller.getMigrationGuard ? controller.getMigrationGuard() : null;
+                var checkOutputs = global.AEComfyUI.getOutputMigrationGuard && global.AEComfyUI.getOutputMigrationGuard();
+                if (checkForm === false || checkWrites === false || checkOutputs === false) return false;
+                var canvas = _canvasIndex;
+                if (!canvas && global.AEComfyUI.checkCanvasDeletes && !await global.AEComfyUI.checkCanvasDeletes()) return false;
+                var checkCanvas = canvas ? await canvas.flushForMigration() : true;
+                if (checkCanvas === false) return false;
+                if (!checkForm && !checkWrites && !checkOutputs && !canvas && !global.AEComfyUI._genSessionManager) return true;
+                function unchanged() {
+                    return !_hasUnsavedResults() && !_waitingCanvas && revision === _unmountRevision && canvas === _canvasIndex && controller === (_controller || global.AEComfyUI._preinitController)
+                        && view === (_view || global.AEComfyUI._view) && (!checkForm || checkForm())
+                        && (!checkOutputs || checkOutputs()) && (!checkWrites || checkWrites())
+                        && (checkCanvas === true || checkCanvas());
+                }
+                return unchanged() && unchanged;
+            } catch (e) {
+                console.warn('[ComfyUI] 数据迁移前保存失败:', (e && e.message) || e);
+                return false;
+            }
+        },
+
         showSettings: function () {
             var v = _view || (global.AEComfyUI && global.AEComfyUI._view);
             if (v && typeof v.showSettings === 'function') v.showSettings();
@@ -103,7 +159,8 @@
             if (_view && typeof _view.unbind === 'function') _view.unbind();
 
             if (_canvasIndex) {
-                _canvasIndex.unmount();
+                _unmountRevision++;
+                _trackUnmount(_canvasIndex, _canvasIndex.unmount());
                 _canvasIndex = null;
             }
 
@@ -189,6 +246,22 @@
         }
     }
 
+    // 新实例读注册表和浮聊前，必须等旧实例的最后一批写入完成。
+    function _mountCanvas() {
+        if (_canvasIndex || _waitingCanvas || !mounted || _activeTab !== 'canvas') return;
+        if (_unmountWrites.size || _failedUnmount) {
+            _waitingCanvas = true;
+            _waitForUnmount().then(function (ok) {
+                _waitingCanvas = false;
+                if (ok) _mountCanvas();
+                else if (global.AEToast) AEToast.warn(AEI18n.t('旧画布存盘失败，未保存改动可能丢失'));
+            });
+            return;
+        }
+        _canvasIndex = global.AEComfyUI.createCanvasIndex();
+        _canvasIndex.mount({ controller: _controller, hostApi: _hostApi, dataDir: _dataDir || '' });
+    }
+
     function _showTab(tab) {
         _activeTab = tab;
         var panel = document.getElementById('comfyuiPanel');
@@ -219,12 +292,7 @@
 
             // 首次切画布 → mount
             if (!_canvasIndex && _controller && _controller.isReady()) {
-                _canvasIndex = global.AEComfyUI.createCanvasIndex();
-                _canvasIndex.mount({
-                    controller: _controller,
-                    hostApi: _hostApi,
-                    dataDir: _dataDir || ''
-                });
+                _mountCanvas();
             } else if (!_canvasIndex && _controller && !_controller.isReady() && !_initFailed) {
                 // 等 controller 就绪（句柄存模块级，unmount 清理：controller 初始化失败时不
                 // 永久轮询；等待期间卸载则就绪后不在隐藏面板上挂载画布——僵尸 DOM/定时器）
@@ -233,12 +301,7 @@
                     if (!_controller || !_controller.isReady()) return;
                     _clearReadyCheck();
                     if (!mounted || _activeTab !== 'canvas') return;
-                    _canvasIndex = global.AEComfyUI.createCanvasIndex();
-                    _canvasIndex.mount({
-                        controller: _controller,
-                        hostApi: _hostApi,
-                        dataDir: _dataDir || ''
-                    });
+                    _mountCanvas();
                 }, 200);
             }
         }

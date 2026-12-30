@@ -51,6 +51,8 @@
     var _expandedName = null;
     var _scopeFilter = 'all';
     var _activeTab = 'memories';
+    var _ruleDrafts = new Map();
+    var _editorTrigger = null;
     // 多选删除（管理模式）：_selectedNames 按 name 记录选中（跨过滤条件保留），
     // _filteredNames 缓存当前过滤结果（"全选"的作用域），由 refreshList 刷新
     var _selectMode = false;
@@ -64,6 +66,8 @@
     var _countEl = null;
     var _editingName = null;
     var _searchTimer = null;
+    var _listSnapshot = [];
+    var _lastSearch = '';
     var _searchDebounceMs = 250;
 
     function _escapeHtml(str) {
@@ -109,69 +113,64 @@
     function _buildHtml() {
       var html = '';
 
-      // Tabs
-      html += '<div class="memory-tabs">';
-      html += AEI18n.html('<button class="memory-tab active" data-tab="memories" id="memoryTabMemories">记忆</button>');
-      html += AEI18n.html('<button class="memory-tab" data-tab="rules" id="memoryTabRules">规则</button>');
-      html += '</div>';
-
-      // Toolbar
       html += '<div class="memory-toolbar">';
-      html += '<div class="memory-scope-filters" id="memoryScopeFilters">';
-      html += AEI18n.html('<button class="memory-scope-btn active" data-scope="all">全部</button>');
-      html += '<button class="memory-scope-btn" data-scope="script">Script</button>';
-      html += '<button class="memory-scope-btn" data-scope="agent">Agent</button>';
-      html += '<button class="memory-scope-btn" data-scope="shader">Shader</button>';
+      html += '<div class="memory-tabs">';
+      html += AEI18n.html('<button class="memory-tab active" data-tab="memories" aria-pressed="true" id="memoryTabMemories">记忆</button>');
+      html += AEI18n.html('<button class="memory-tab" data-tab="rules" aria-pressed="false" id="memoryTabRules">规则</button>');
       html += '</div>';
       html += '<div class="memory-search-wrap">';
-      html += AEI18n.html('<input type="text" class="memory-search-input" id="memorySearchInput" placeholder="搜索记忆...">');
+      html += '<svg viewBox="0 0 24 24" aria-hidden="true"><circle cx="10.5" cy="10.5" r="6.8"/><path d="m16 16 5 5"/></svg>';
+      html += AEI18n.html('<input type="text" class="memory-search-input" id="memorySearchInput" aria-label="搜索记忆..." placeholder="搜索记忆...">');
       html += '</div>';
-      html += AEI18n.html('<button class="btn" id="memoryNewBtn">新建</button>');
-      html += AEI18n.html('<button class="btn secondary" id="memoryManageBtn">管理</button>');
-      // 管理模式批量操作按钮（默认隐藏，_updateSelectToolbar 同步显隐）
-      html += AEI18n.html('<button class="btn secondary hidden" id="memorySelectAllBtn">全选</button>');
-      html += AEI18n.html('<button class="btn danger hidden" id="memoryBatchDeleteBtn">删除 (0)</button>');
-      html += AEI18n.html('<button class="btn secondary hidden" id="memoryExitSelectBtn">取消</button>');
+      html += '<div class="memory-toolbar-actions" id="memoryActions">';
+      html += AEI18n.html('<button class="btn run" id="memoryNewBtn" title="新建记忆"><svg viewBox="0 0 24 24" aria-hidden="true"><path d="M12 5v14M5 12h14"/></svg><span>新建</span></button>');
+      html += AEI18n.html('<button class="btn secondary" id="memoryManageBtn" title="管理"><svg viewBox="0 0 24 24" aria-hidden="true"><path d="m3 6 2 2 3-4m-5 9 2 2 3-4m3-5h10m-10 7h10M4 20h17"/></svg><span>管理</span></button>');
+      html += AEI18n.html('<button class="btn secondary hidden" id="memorySelectAllBtn"><svg viewBox="0 0 24 24" aria-hidden="true"><path d="M4 4h16v16H4zm4 8 3 3 5-6"/></svg><span>全选</span></button>');
+      html += AEI18n.html('<button class="btn danger hidden" id="memoryBatchDeleteBtn"><svg viewBox="0 0 24 24" aria-hidden="true"><path d="M3 6h18M9 6V3h6v3m-9 0 1 15h10l1-15m-8 4v7m4-7v7"/></svg><span>删除 (0)</span></button>');
+      html += AEI18n.html('<button class="btn secondary hidden" id="memoryExitSelectBtn" title="取消"><svg viewBox="0 0 24 24" aria-hidden="true"><path d="M6 6l12 12M18 6 6 18"/></svg><span>取消</span></button>');
+      html += '</div></div>';
+
+      html += '<div class="memory-scope-filters" id="memoryScopeFilters">';
+      html += AEI18n.html('<button class="memory-scope-btn active" data-scope="all" aria-pressed="true">全部</button>');
+      html += '<button class="memory-scope-btn" data-scope="script" aria-pressed="false">Script</button>';
+      html += '<button class="memory-scope-btn" data-scope="agent" aria-pressed="false">Agent</button>';
+      html += '<button class="memory-scope-btn" data-scope="shader" aria-pressed="false">Shader</button>';
+      html += AEI18n.html('<span class="memory-count" id="memoryCount" aria-live="polite">共 0 条记忆</span>');
       html += '</div>';
 
       // Editor modal
       html += '<div class="memory-modal-mask hidden" id="memoryEditorModal">';
-      html += '<div class="memory-modal">';
+      html += '<div class="memory-modal" role="dialog" aria-modal="true" aria-labelledby="memoryEditorTitle" data-fit-selects>';
       html += '<div class="memory-modal-head">';
       html += AEI18n.html('<span class="memory-modal-title" id="memoryEditorTitle">新建记忆</span>');
       html += '</div>';
-      html += '<div class="memory-modal-body">';
+      html += '<div class="memory-modal-body ae-scrollbar">';
       html += '<div class="memory-modal-row">';
-      html += AEI18n.html('<label>名称</label>');
+      html += AEI18n.html('<label for="memoryEditName">名称</label>');
       html += AEI18n.html('<input type="text" id="memoryEditName" placeholder="例如：my-coding-style">');
       html += '</div>';
       html += '<div class="memory-modal-row">';
-      html += AEI18n.html('<label>描述</label>');
+      html += AEI18n.html('<label for="memoryEditDesc">描述</label>');
       html += AEI18n.html('<input type="text" id="memoryEditDesc" placeholder="一句话描述">');
       html += '</div>';
       html += '<div class="memory-modal-row memory-inline-row">';
       html += AEI18n.html('<div class="memory-inline-field"><label for="memoryEditType">类型</label><select id="memoryEditType"></select></div>');
-      html += '<div class="memory-inline-field"><label for="memoryEditScope">Scope</label><select id="memoryEditScope"></select></div>';
+      html += AEI18n.html('<div class="memory-inline-field"><label for="memoryEditScope">作用域</label><select id="memoryEditScope"></select></div>');
       html += '</div>';
       html += '<div class="memory-modal-row">';
-      html += AEI18n.html('<label>正文 (Markdown)</label>');
+      html += AEI18n.html('<label for="memoryEditContent">正文 (Markdown)</label>');
       html += AEI18n.html('<textarea id="memoryEditContent" rows="6" class="ae-scrollbar" placeholder="记忆正文，支持 Markdown。用 [[名称]] 引用其他记忆"></textarea>');
       html += '</div>';
       html += '</div>';
       html += '<div class="memory-modal-footer">';
       html += AEI18n.html('<button class="btn secondary" id="memoryEditorCancel">取消</button>');
-      html += AEI18n.html('<button class="btn" id="memoryEditorSave">创建</button>');
+      html += AEI18n.html('<button class="btn run" id="memoryEditorSave">创建</button>');
       html += '</div>';
       html += '</div>';
       html += '</div>';
 
       // List container
       html += '<div class="memory-list ae-scrollbar" id="memoryList"></div>';
-
-      // Footer count
-      html += '<div class="memory-footer">';
-      html += AEI18n.html('<span class="memory-count" id="memoryCount">共 0 条记忆</span>');
-      html += '</div>';
 
       return html;
     }
@@ -204,35 +203,40 @@
     function _renderMemoryRow(entry) {
       // 管理模式下不展开详情（行点击让位给选中切换）
       var isExpanded = _expandedName === entry.name && !_selectMode;
-      var isSelected = _selectMode && !!_selectedNames[entry.name];
-      var typeLabel = TYPE_LABELS[entry.type] || entry.type;
-      var html = '<div class="memory-row' + (isSelected ? ' selected' : '') + '" data-name="' + _escapeAttr(entry.name) + '">';
-      html += '<div class="memory-row-header">';
-      // 顺序：[管理模式复选框] → 文件图标 → 类型徽章（经验等）→ 类别徽章 → 名称 → 描述 → 关系 → 操作
+      var isSelected = _selectMode && _selectedNames[entry.name] === true;
+      var nameAttr = _escapeAttr(entry.name);
+      var html = '<div class="memory-row' + (isSelected ? ' selected' : '') + (isExpanded ? ' expanded' : '') + '" data-name="' + nameAttr + '">';
+      var state = _selectMode ? 'aria-pressed="' + isSelected + '"' : 'aria-expanded="' + isExpanded + '"';
+      html += '<button type="button" class="memory-row-header" ' + state + '>';
       if (_selectMode) {
-        html += '<span class="memory-row-check"><span class="memory-icon-check"></span></span>';
+        html += '<span class="memory-row-check" aria-hidden="true"><svg viewBox="0 0 24 24"><path d="m5 12 5 5 9-10"/></svg></span>';
+      } else {
+        html += '<svg class="memory-row-chevron" viewBox="0 0 24 24" aria-hidden="true"><path d="m9 6 6 6-6 6"/></svg>';
       }
-      html += '<span class="memory-row-icon"><span class="memory-icon-file"></span></span>';
-      html += '<span class="memory-type-badge memory-type-' + _escapeAttr(entry.type) + '">' + _escapeHtml(typeLabel) + '</span>';
       var scope = entry.scope || 'both';
+      html += '<span class="memory-row-copy"><span class="memory-row-title">';
+      html += '<span class="memory-row-name" title="' + nameAttr + '">' + _escapeHtml(entry.name) + '</span>';
       html += '<span class="memory-scope-badge memory-scope-' + _escapeAttr(scope) + '">' + _escapeHtml(SCOPE_LABELS[scope] || scope) + '</span>';
-      html += '<span class="memory-row-name">' + _escapeHtml(entry.name) + '</span>';
-      html += '<span class="memory-row-desc">' + _escapeHtml(entry.description) + '</span>';
-      // 折叠态关系指示：↗引用数 ↖被引用数（无关系不渲染，展开后可见明细标签）
       var linksCount = (entry.links && entry.links.length) || 0;
       var backlinksCount = (entry.backlinks && entry.backlinks.length) || 0;
       if (linksCount > 0 || backlinksCount > 0) {
         var relText = (linksCount > 0 ? '↗' + linksCount : '') + (backlinksCount > 0 ? ' ↖' + backlinksCount : '');
-        html += '<span class="memory-rel-badge" title="' + AEI18n.t('引用 {out} 条 / 被引用 {in} 条', { out: linksCount, in: backlinksCount }) + '">' + _escapeHtml(relText) + '</span>';
+        var hint = AEI18n.t('引用 {out} 条 / 被引用 {in} 条', { out: linksCount, in: backlinksCount });
+        html += '<span class="memory-rel-badge" title="' + _escapeAttr(hint) + '">' + _escapeHtml(relText) + '</span>';
       }
-      // 管理模式隐藏行内编辑/删除（批量操作统一走工具栏，减少误触）
+      html += '</span>';
+      html += '<span class="memory-row-desc" title="' + _escapeAttr(entry.description) + '">' + _escapeHtml(entry.description) + '</span>';
+      html += '</span></button>';
       if (!_selectMode) {
+        var editLabel = _escapeAttr(AEI18n.t('编辑'));
+        var deleteLabel = _escapeAttr(AEI18n.t('删除'));
         html += '<div class="memory-row-actions">';
-        html += '<button class="btn secondary memory-edit-btn" data-name="' + _escapeAttr(entry.name) + '"><span class="memory-icon-edit"></span></button>';
-        html += '<button class="btn danger memory-delete-btn" data-name="' + _escapeAttr(entry.name) + '"><span class="memory-icon-delete"></span></button>';
+        html += '<button class="memory-edit-btn" data-name="' + nameAttr + '" type="button" aria-label="' + editLabel + ' · ' + nameAttr + '" title="' + editLabel + '">'
+          + '<svg viewBox="0 0 24 24" aria-hidden="true"><path d="m15 5 4 4M4 20l5-1L21 7a2 2 0 0 0 0-3l-1-1a2 2 0 0 0-3 0L5 15z"/></svg></button>';
+        html += '<button class="memory-delete-btn" data-name="' + nameAttr + '" type="button" aria-label="' + deleteLabel + ' · ' + nameAttr + '" title="' + deleteLabel + '">'
+          + '<svg viewBox="0 0 24 24" aria-hidden="true"><path d="M3 6h18M9 6V3h6v3m-9 0 1 15h10l1-15m-8 4v7m4-7v7"/></svg></button>';
         html += '</div>';
       }
-      html += '</div>';
 
       // Expanded detail
       if (isExpanded) {
@@ -240,23 +244,23 @@
         // 时间标注行：创建/修改（标时间戳上线前建的旧条目无记录，如实显示「未记录」）
         html += AEI18n.html('<div class="memory-row-times">创建：') + (_escapeHtml(_formatStamp(entry.created)) || AEI18n.t('未记录'))
           + AEI18n.t(' · 更新：') + (_escapeHtml(_formatStamp(entry.updated)) || AEI18n.t('未记录')) + '</div>';
-        html += '<pre class="memory-content-preview">' + _escapeHtml(entry.content || '(无正文)') + '</pre>';
+        html += '<pre class="memory-content-preview ae-scrollbar">' + _escapeHtml(entry.content || AEI18n.t('（无正文）')) + '</pre>';
 
         var links = entry.links || [];
         var backlinks = entry.backlinks || [];
         html += '<div class="memory-links">';
-        html += AEI18n.html('<span class="memory-links-label"><span class="memory-icon-link"></span>引用：</span>');
+        html += AEI18n.html('<span class="memory-links-label">引用：</span>');
         if (links.length > 0) {
           for (var l = 0; l < links.length; l++) {
-            html += '<span class="memory-link-tag" data-name="' + _escapeAttr(links[l]) + '">' + _escapeHtml(links[l]) + '</span>';
+            html += '<button type="button" class="memory-link-tag" data-name="' + _escapeAttr(links[l]) + '">' + _escapeHtml(links[l]) + '</button>';
           }
         } else {
           html += AEI18n.html('<span class="memory-links-none">无</span>');
         }
-        html += AEI18n.html(' | <span class="memory-links-label">被引用：</span>');
+        html += AEI18n.html('<span class="memory-links-label">被引用：</span>');
         if (backlinks.length > 0) {
           for (var b = 0; b < backlinks.length; b++) {
-            html += '<span class="memory-link-tag" data-name="' + _escapeAttr(backlinks[b]) + '">' + _escapeHtml(backlinks[b]) + '</span>';
+            html += '<button type="button" class="memory-link-tag" data-name="' + _escapeAttr(backlinks[b]) + '">' + _escapeHtml(backlinks[b]) + '</button>';
           }
         } else {
           html += AEI18n.html('<span class="memory-links-none">无</span>');
@@ -283,11 +287,38 @@
       return true;
     }
 
-    /**
-     * Refresh the list display from registry data
-     */
+    function _updateRuleStatus(editor) {
+      var scope = editor.getAttribute('data-scope');
+      var dirty = editor.value !== editor.defaultValue.replace(/\r\n?/g, '\n');
+      if (dirty) _ruleDrafts.set(scope, editor.value);
+      else _ruleDrafts.delete(scope);
+      var card = editor.parentElement;
+      card.classList.toggle('dirty', dirty);
+      var status = card.querySelector('.memory-rule-status');
+      var count = editor.value ? editor.value.length + AEI18n.t(' 字符') : AEI18n.t('未设置');
+      status.textContent = dirty ? AEI18n.t('未保存') + ' · ' + count : count;
+    }
+
+    // 注册表会原地更新条目。单行操作前核对上次显示的内容和筛选条件。
+    function _syncListIfNeeded() {
+      var registry = _ctrl.getRegistry();
+      var all = registry ? registry.getAll() : [];
+      var searchText = _searchInput ? _searchInput.value.trim() : '';
+      var changed = searchText !== _lastSearch || all.length !== _listSnapshot.length || all.some(function (entry, i) {
+        var old = _listSnapshot[i];
+        return old.name !== entry.name || old.scope !== entry.scope || old.type !== entry.type ||
+          old.updated !== entry.updated || old.content !== entry.content || old.description !== entry.description;
+      });
+      if (changed) refreshList();
+      return changed;
+    }
+
     function refreshList() {
       if (!_listEl) return;
+      if (_searchTimer) {
+        clearTimeout(_searchTimer);
+        _searchTimer = null;
+      }
       var registry = _ctrl.getRegistry();
       var all = registry ? registry.getAll() : [];
       var searchText = _searchInput ? _searchInput.value.trim() : '';
@@ -296,19 +327,20 @@
       if (_activeTab === 'rules') {
         var html = '';
         var scopes = ['script', 'agent', 'shader'];
+        var ruleValues = {};
         for (var s = 0; s < scopes.length; s++) {
           if (_scopeFilter !== 'all' && _scopeFilter !== scopes[s]) continue;
           var rule = registry && registry.getRule ? registry.getRule(scopes[s]) : null;
-          var ruleContent = rule ? (rule.content || '') : '';
+          ruleValues[scopes[s]] = rule ? (rule.content || '') : '';
+          var scopeName = SCOPE_LABELS[scopes[s]] || scopes[s];
+          var placeholder = AEI18n.t('输入 ') + scopeName + AEI18n.t(' 模式行为规则...');
           html += '<div class="memory-rule-card">';
           html += '<div class="memory-rule-header">';
-          html += '<span class="memory-scope-badge memory-scope-' + scopes[s] + '">' + (SCOPE_LABELS[scopes[s]] || scopes[s]) + '</span>';
-          html += '<span class="memory-rule-status">' + (ruleContent ? ruleContent.length + AEI18n.t(' 字符') : AEI18n.t('未设置')) + '</span>';
-          html += '</div>';
-          html += '<textarea class="memory-rule-editor ae-scrollbar" data-scope="' + scopes[s] + '" placeholder="' + AEI18n.t('输入 ') + (SCOPE_LABELS[scopes[s]] || scopes[s]) + AEI18n.t(' 模式行为规则...') + '">' + _escapeHtml(ruleContent) + '</textarea>';
-          html += '<div class="memory-rule-actions">';
+          html += '<label class="memory-scope-badge memory-scope-' + scopes[s] + '" for="memoryRule-' + scopes[s] + '">' + _escapeHtml(scopeName) + '</label>';
+          html += '<span class="memory-rule-status"></span>';
           html += '<button class="btn memory-rule-save-btn" data-scope="' + scopes[s] + '">' + AEI18n.t('保存') + '</button>';
           html += '</div>';
+          html += '<textarea class="memory-rule-editor ae-scrollbar" id="memoryRule-' + scopes[s] + '" data-scope="' + scopes[s] + '" placeholder="' + _escapeAttr(placeholder) + '"></textarea>';
           html += '</div>';
         }
         _listEl.innerHTML = html || AEI18n.html('<div class="memory-empty">暂无规则</div>');
@@ -316,8 +348,16 @@
         // 规则页无多选语义：清空过滤缓存并同步工具栏（批量按钮隐藏）
         _filteredNames = [];
         _updateSelectToolbar();
-        // 保存：写回 store 并就地更新本卡字符数状态（不整表 refreshList——
-        // 重绘会丢弃其他卡片未保存的编辑内容）
+        // 每个作用域单独保留草稿，切换页签不写入规则。
+        var editors = _listEl.querySelectorAll('.memory-rule-editor');
+        for (var ri = 0; ri < editors.length; ri++) {
+          var editor = editors[ri];
+          var ruleScope = editor.getAttribute('data-scope');
+          editor.defaultValue = ruleValues[ruleScope];
+          if (_ruleDrafts.has(ruleScope)) editor.value = _ruleDrafts.get(ruleScope);
+          _updateRuleStatus(editor);
+          editor.addEventListener('input', function () { _updateRuleStatus(this); });
+        }
         var ruleSaveBtns = _listEl.querySelectorAll('.memory-rule-save-btn');
         for (var rs = 0; rs < ruleSaveBtns.length; rs++) {
           ruleSaveBtns[rs].addEventListener('click', function () {
@@ -326,9 +366,12 @@
             if (!ta) return;
             var ok = _ctrl.getRegistry().setRule(scope, ta.value);
             if (!ok) { showStatus(AEI18n.t('保存规则失败'), 'error'); return; }
+            _ruleDrafts.delete(scope);
+            ta.defaultValue = ta.value;
             showStatus((SCOPE_LABELS[scope] || scope) + AEI18n.t(' 模式规则已保存'), 'success');
             var card = ta.parentElement;
             if (card) {
+              card.classList.remove('dirty');
               var statusEl = card.querySelector('.memory-rule-status');
               if (statusEl) statusEl.textContent = ta.value ? (ta.value.length + AEI18n.t(' 字符')) : AEI18n.t('未设置');
             }
@@ -338,6 +381,17 @@
       }
 
       // Filter by scope
+      _lastSearch = searchText;
+      _listSnapshot = all.map(function (entry) {
+        return { name: entry.name, type: entry.type, scope: entry.scope,
+          updated: entry.updated, content: entry.content, description: entry.description };
+      });
+      if (_selectMode) {
+        var present = new Set(all.map(entry => entry.name));
+        Object.keys(_selectedNames).forEach(function (name) {
+          if (!present.has(name)) delete _selectedNames[name];
+        });
+      }
       var filtered = all;
       if (_scopeFilter !== 'all') {
         filtered = [];
@@ -375,7 +429,7 @@
         var html = '';
         // 按 type 分组渲染（顺序对齐 VALID_TYPES：经验/项目/偏好），空分组不渲染；
         // 未知类型（手改 frontmatter 等旁路数据）归入尾部"其他"组
-        var groups = {};
+        var groups = Object.create(null);
         var extraTypes = [];
         for (var i = 0; i < filtered.length; i++) {
           var t = filtered[i].type;
@@ -402,38 +456,70 @@
       }
 
       if (_countEl) {
-        _countEl.textContent = AEI18n.t('共 ') + all.length + AEI18n.t(' 条记忆') + (searchText ? AEI18n.t('（显示 ') + filtered.length + AEI18n.t(' 条）') : '');
+        _countEl.textContent = AEI18n.t('共 ') + all.length + AEI18n.t(' 条记忆') + (searchText || _scopeFilter !== 'all' ? AEI18n.t('（显示 ') + filtered.length + AEI18n.t(' 条）') : '');
       }
 
       _bindRowEvents();
       _updateSelectToolbar();
     }
 
-    /**
-     * Bind click events on list rows
-     */
-    function _bindRowEvents() {
+    function _replaceRow(row) {
+      var entry = _ctrl.getRegistry().get(row.getAttribute('data-name'));
+      if (!entry) {
+        refreshList();
+        return null;
+      }
+      var wrapper = document.createElement('div');
+      wrapper.innerHTML = _renderMemoryRow(entry);
+      var next = wrapper.firstElementChild;
+      row.replaceWith(next);
+      _bindRowEvents(next);
+      return next;
+    }
+
+    function _bindRowEvents(root) {
       if (!_listEl) return;
+      root = root || _listEl;
 
       // Click header → toggle expand（管理模式下 → toggle select）
-      var headers = _listEl.querySelectorAll('.memory-row-header');
+      var headers = root.querySelectorAll('.memory-row-header');
       for (var i = 0; i < headers.length; i++) {
         (function (header) {
           header.addEventListener('click', function () {
             var name = header.parentElement.getAttribute('data-name');
+            var current = header;
+            if (_syncListIfNeeded()) {
+              current = Array.from(_listEl.querySelectorAll('.memory-row-header')).find(function (el) {
+                return el.parentElement.getAttribute('data-name') === name;
+              });
+              if (!current) return;
+              current.focus({ preventScroll: true });
+            }
             // 管理模式：整行点击切换选中，不展开
             if (_selectMode) {
               _toggleSelect(name);
+              var selected = _selectedNames[name] === true;
+              current.parentElement.classList.toggle('selected', selected);
+              current.setAttribute('aria-pressed', String(selected));
               return;
             }
+            var row = current.parentElement;
+            var start = row.getBoundingClientRect().top;
+            var previous = _listEl.querySelector('.memory-row.expanded');
             _expandedName = (_expandedName === name) ? null : name;
-            refreshList();
+            if (previous && previous !== row && !_replaceRow(previous)) return;
+            var next = _replaceRow(row);
+            if (!next) return;
+            _listEl.scrollTop += next.getBoundingClientRect().top - start;
+            var nextHeader = next.querySelector('.memory-row-header');
+            nextHeader.focus({ preventScroll: true });
+            nextHeader.scrollIntoView({ block: 'nearest' });
           });
         })(headers[i]);
       }
 
       // Edit button
-      var editBtns = _listEl.querySelectorAll('.memory-edit-btn');
+      var editBtns = root.querySelectorAll('.memory-edit-btn');
       for (var j = 0; j < editBtns.length; j++) {
         editBtns[j].addEventListener('click', function (e) {
           e.stopPropagation();
@@ -442,7 +528,7 @@
       }
 
       // Delete button
-      var deleteBtns = _listEl.querySelectorAll('.memory-delete-btn');
+      var deleteBtns = root.querySelectorAll('.memory-delete-btn');
       for (var k = 0; k < deleteBtns.length; k++) {
         deleteBtns[k].addEventListener('click', function (e) {
           e.stopPropagation();
@@ -451,7 +537,7 @@
       }
 
       // Link tag click → expand that memory and scroll it into view
-      var linkTags = _listEl.querySelectorAll('.memory-link-tag');
+      var linkTags = root.querySelectorAll('.memory-link-tag');
       for (var l = 0; l < linkTags.length; l++) {
         linkTags[l].addEventListener('click', function (e) {
           e.stopPropagation();
@@ -468,6 +554,7 @@
             if (rows[ri].getAttribute('data-name') === target) { row = rows[ri]; break; }
           }
           if (row && typeof row.scrollIntoView === 'function') {
+            if (row.querySelector) row.querySelector('.memory-row-header').focus({ preventScroll: true });
             row.scrollIntoView({ block: 'nearest', behavior: 'smooth' });
           }
         });
@@ -520,14 +607,27 @@
         if (contentArea) contentArea.value = '';
       }
 
+      _editorTrigger = document.activeElement;
       _editorEl.classList.remove('hidden');
-      if (nameInput && !editName) setTimeout(function(){ nameInput.focus(); }, 100);
+      if (typeof global.refreshCustomSelect === 'function') {
+        if (typeSelect) global.refreshCustomSelect(typeSelect);
+        if (scopeSelect) global.refreshCustomSelect(scopeSelect);
+      }
+      var focusEl = editName ? descInput : nameInput;
+      if (focusEl && focusEl.focus) {
+        focusEl.focus({ preventScroll: true });
+        if (focusEl.setSelectionRange) focusEl.setSelectionRange(0, 0);
+      }
+      var editorBody = _editorEl.querySelector('.memory-modal-body');
+      if (editorBody) editorBody.scrollTop = 0;
     }
 
     function hideEditor() {
       if (!_editorEl) return;
       _editingName = null;
       _editorEl.classList.add('hidden');
+      if (_editorTrigger && _editorTrigger.isConnected) _editorTrigger.focus({ preventScroll: true });
+      _editorTrigger = null;
     }
 
     /**
@@ -627,27 +727,34 @@
     /** 切换单条选中（管理模式下整行/复选框点击） */
     function _toggleSelect(name) {
       if (!name) return;
-      if (_selectedNames[name]) delete _selectedNames[name];
+      if (_selectedNames[name] === true) delete _selectedNames[name];
       else _selectedNames[name] = true;
-      refreshList();
+      _updateSelectToolbar();
     }
 
-    /** 全选/取消全选：作用于当前过滤结果（跨搜索/scope 切换已选保留） */
+    function _allFilteredSelected() {
+      return _filteredNames.length > 0 && _filteredNames.every(name => _selectedNames[name] === true);
+    }
+
+    // 取消针对按钮所对应的可见集合。新增选择必须同时符合点击时显示的列表和当前筛选。
     function _toggleSelectAll() {
-      if (_filteredNames.length === 0) return;
-      var allSelected = true;
-      for (var i = 0; i < _filteredNames.length; i++) {
-        if (!_selectedNames[_filteredNames[i]]) { allSelected = false; break; }
-      }
-      for (var j = 0; j < _filteredNames.length; j++) {
-        if (allSelected) delete _selectedNames[_filteredNames[j]];
-        else _selectedNames[_filteredNames[j]] = true;
+      var displayed = _filteredNames;
+      var cancel = _allFilteredSelected();
+      var changed = _syncListIfNeeded();
+      if (cancel) {
+        displayed.forEach(name => { delete _selectedNames[name]; });
+      } else {
+        var visible = changed ? new Set(displayed) : null;
+        _filteredNames.forEach(name => {
+          if (!visible || visible.has(name)) _selectedNames[name] = true;
+        });
       }
       refreshList();
     }
 
     /** 批量删除选中记忆：确认后逐条 remove，部分失败如实汇报（对齐素材库批量删除） */
     function _confirmBatchDelete() {
+      _syncListIfNeeded();
       var names = Object.keys(_selectedNames);
       if (names.length === 0) return;
 
@@ -687,10 +794,15 @@
     }
 
     /** 同步工具栏按钮显隐/文案/禁用态（refreshList 内调用，幂等） */
+    function _setActionLabel(button, text) {
+      button.title = text;
+      var label = button.querySelector('span');
+      if (label) label.textContent = text;
+    }
+
     function _updateSelectToolbar() {
       var isRules = _activeTab === 'rules';
-      var registry = _ctrl.getRegistry();
-      var hasEntries = registry ? registry.getAll().length > 0 : false;
+      var hasEntries = _listSnapshot.length > 0;
       // 常规态（记忆页 + 非管理）：新建/管理；管理态：全选/删除/取消
       var showNormal = !_selectMode && !isRules;
       var showBatch = _selectMode && !isRules;
@@ -710,15 +822,14 @@
 
       var selectedCount = Object.keys(_selectedNames).length;
       if (deleteBtn) {
-        deleteBtn.textContent = AEI18n.t('删除 (') + selectedCount + ')';
+        _setActionLabel(deleteBtn, AEI18n.t('删除 (') + selectedCount + ')');
+        if (deleteBtn.dataset) deleteBtn.dataset.count = String(selectedCount);
         deleteBtn.disabled = selectedCount === 0;
       }
       if (selectAllBtn) {
-        var allSelected = _filteredNames.length > 0;
-        for (var i = 0; i < _filteredNames.length; i++) {
-          if (!_selectedNames[_filteredNames[i]]) { allSelected = false; break; }
-        }
-        selectAllBtn.textContent = allSelected ? AEI18n.t('取消全选') : AEI18n.t('全选');
+        var allSelected = _allFilteredSelected();
+        _setActionLabel(selectAllBtn, allSelected ? AEI18n.t('取消全选') : AEI18n.t('全选'));
+        selectAllBtn.classList.toggle('all-selected', allSelected);
         selectAllBtn.disabled = _filteredNames.length === 0;
       }
     }
@@ -754,8 +865,18 @@
           // Debounce search
           if (_searchTimer) clearTimeout(_searchTimer);
           _searchTimer = setTimeout(function () {
+            _searchTimer = null;
             refreshList();
           }, _searchDebounceMs);
+        });
+        _searchInput.addEventListener('keydown', function (e) {
+          if (e.key !== 'Escape' || !_searchInput.value || e.isComposing) return;
+          e.preventDefault();
+          e.stopPropagation();
+          clearTimeout(_searchTimer);
+          _searchTimer = null;
+          _searchInput.value = '';
+          refreshList();
         });
       }
 
@@ -777,15 +898,33 @@
 
       var saveBtn = document.getElementById('memoryEditorSave');
       if (saveBtn) saveBtn.addEventListener('click', function () { _saveEditor(); });
+      if (_editorEl) _editorEl.addEventListener('keydown', function (e) {
+        if (e.isComposing || e.defaultPrevented) return;
+        if (e.key === 'Escape') {
+          e.preventDefault();
+          e.stopPropagation();
+          hideEditor();
+        } else if (e.key === 'Tab') {
+          var fields = _editorEl.querySelectorAll('input:enabled, button:enabled, textarea:enabled');
+          var first = fields[0], last = fields[fields.length - 1];
+          if ((e.shiftKey && e.target === first) || (!e.shiftKey && e.target === last)) {
+            e.preventDefault();
+            (e.shiftKey ? last : first).focus();
+          }
+        }
+      });
 
       // Scope filter buttons
       var scopeBtns = document.querySelectorAll('#memoryScopeFilters .memory-scope-btn');
       for (var s = 0; s < scopeBtns.length; s++) {
         scopeBtns[s].addEventListener('click', function () {
           var btns = document.querySelectorAll('#memoryScopeFilters .memory-scope-btn');
-          for (var b = 0; b < btns.length; b++) btns[b].classList.remove('active');
-          this.classList.add('active');
+          for (var b = 0; b < btns.length; b++) {
+            btns[b].classList.toggle('active', btns[b] === this);
+            btns[b].setAttribute('aria-pressed', String(btns[b] === this));
+          }
           _scopeFilter = this.getAttribute('data-scope') || 'all';
+          _listEl.scrollTop = 0;
           refreshList();
         });
       }
@@ -794,10 +933,16 @@
       var tabBtns = document.querySelectorAll('.memory-tab');
       for (var t = 0; t < tabBtns.length; t++) {
         tabBtns[t].addEventListener('click', function () {
+          if (_activeTab === this.getAttribute('data-tab')) return;
+          clearTimeout(_searchTimer);
+          _searchTimer = null;
           var allTabs = document.querySelectorAll('.memory-tab');
-          for (var tb = 0; tb < allTabs.length; tb++) allTabs[tb].classList.remove('active');
-          this.classList.add('active');
+          for (var tb = 0; tb < allTabs.length; tb++) {
+            allTabs[tb].classList.toggle('active', allTabs[tb] === this);
+            allTabs[tb].setAttribute('aria-pressed', String(allTabs[tb] === this));
+          }
           _activeTab = this.getAttribute('data-tab') || 'memories';
+          _listEl.scrollTop = 0;
           if (_activeTab === 'rules') {
             _scopeFilter = 'all';
             // 规则页无条目多选语义，进页即退出管理模式
@@ -809,11 +954,14 @@
           var syncBtns = document.querySelectorAll('#memoryScopeFilters .memory-scope-btn');
           for (var sb = 0; sb < syncBtns.length; sb++) {
             syncBtns[sb].classList.toggle('active', (syncBtns[sb].getAttribute('data-scope') || 'all') === _scopeFilter);
+            syncBtns[sb].setAttribute('aria-pressed', String(syncBtns[sb].classList.contains('active')));
           }
           var isRules = _activeTab === 'rules';
           // newBtn 显隐已移交 _updateSelectToolbar（refreshList 内调用，同时接管管理模式切换）
           var searchWrap = document.querySelector('.memory-search-wrap');
           var scopeFilters = document.getElementById('memoryScopeFilters');
+          var actions = document.getElementById('memoryActions');
+          if (actions) actions.classList.toggle('hidden', isRules);
           if (searchWrap) searchWrap.style.display = isRules ? 'none' : '';
           if (scopeFilters) scopeFilters.style.display = isRules ? 'none' : '';
           refreshList();
@@ -868,6 +1016,9 @@
       showEditor: showEditor,
       hideEditor: hideEditor,
       destroy: function () {
+        _ruleDrafts.clear();
+        _listSnapshot = [];
+        _editorTrigger = null;
         // Clear debounce timer
         if (_searchTimer) {
           clearTimeout(_searchTimer);

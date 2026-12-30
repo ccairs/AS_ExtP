@@ -25,10 +25,7 @@
 
     // 分类表：锁定工具（`VIEW_LOCKS` 是**唯一**名单，不写进各工具注册代码）。
     // views = 允许本工具出现的视图 id 集合；空数组 = 无面板视图（仅外接客户端可调，面板内恒不可见）。
-    // 清单固定 33 件 = 锁定 24 件 + 多视图限定 8 件 + 单视图专属 1 件：
-    //   · 机器可判的 24 件（team 6 / external 2 / Shader 7 / AE 执行族 9）由覆盖测试按注册表元数据核对；
-    //   · 多视图限定 8 件（askUser / goal 3 / plan 3 / script_manager）靠测试内名单快照断言；
-    //   · 单视图专属 1 件（panel_theme，只在 Agent 模式提供）。
+    // 覆盖测试按注册表元数据核对团队、外接、Shader 和 AE 执行工具，其余限定项按名单快照断言。
     // 增删清单只改这里；改完跑分类覆盖测试。
     //
     // 文案契约：text / short 都是 zh-CN 源文（词典 key），本模块不做语言判断、不拼接、不解析文案。
@@ -69,8 +66,8 @@
         createAETool: _lock(['agent', 'shader', 'director', 'ae-exec', 'glsl', 'asset-gen'], 'Script 视图不可用（Script 模式只产出代码，不直接操作 AE）', '仅特定视图可用'),
         deleteAETool: _lock(['agent', 'shader', 'director', 'ae-exec', 'glsl', 'asset-gen'], 'Script 视图不可用（Script 模式只产出代码，不直接操作 AE）', '仅特定视图可用'),
         shader_params: _lock(['agent', 'shader', 'director', 'ae-exec', 'glsl', 'asset-gen'], 'Script 视图不可用（Script 模式只产出代码，不直接操作 AE）', '仅特定视图可用'),
-        // ── 多视图限定（8）：依赖面板，只在有对应面板面的视图可见 ──
-        askUser: _lock(['agent', 'script', 'shader', 'director'], '仅 Agent / Script / Shader / 导演可用（依赖输入区问答面板）', '仅 Agent / Script / Shader / 导演可用'),
+        // ── 面板工具：视图锁优先于设置中保存的放宽选项 ──
+        askUser: _lock(['agent', 'script', 'shader', 'director'], '仅 Agent / Script / Shader / 导演可用（依赖聊天区提问浮窗）', '仅 Agent / Script / Shader / 导演可用'),
         // goal 三件放开到 Script/Shader 档（三档共用同一顶栏目标条与目标驱动器；
         // Script 档的续轮落点同批补上，见 controller._goalSupported）。
         get_goal: _lock(['agent', 'script', 'shader', 'director'], '仅 Agent / Script / Shader / 导演可用（依赖顶栏目标条与目标驱动器）', '仅 Agent / Script / Shader / 导演可用'),
@@ -80,6 +77,8 @@
         getPlanStatus: _lock(['agent', 'director', 'ae-exec', 'glsl', 'asset-gen'], '仅 Agent 与团队 lane 可用（依赖侧栏计划树）', '仅 Agent 与团队 lane 可用'),
         updatePlan: _lock(['agent', 'director', 'ae-exec', 'glsl', 'asset-gen'], '仅 Agent 与团队 lane 可用（依赖侧栏计划树）', '仅 Agent 与团队 lane 可用'),
         script_manager: _lock(['script'], '仅 Script 可用（依赖脚本树）', '仅 Script 可用'),
+        get_current_script: _lock(['script', 'shader', 'director', 'ae-exec', 'glsl', 'asset-gen'], 'Agent 模式不可用（没有脚本编辑区）', 'Agent 模式不可用'),
+        submit_script: _lock(['script', 'shader', 'director', 'ae-exec', 'glsl', 'asset-gen'], 'Agent 模式不可用（没有脚本编辑区）', 'Agent 模式不可用'),
         // ── 单视图专属（1）：面板主题工具只属于 Agent 模式 ──
         panel_theme: _lock(['agent'], '仅 Agent 可用（面板主题工具只在 Agent 模式提供）', '仅 Agent 可用')
     };

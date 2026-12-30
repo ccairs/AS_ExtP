@@ -88,13 +88,7 @@ textarea, input[type="text"], input[type="search"], input:not([type]), [contente
             --surface-modal: rgba(20,24,32,.96);
             --border-modal: rgba(255,255,255,.08);
             --border-modal-light: rgba(255,255,255,.06);
-            /* 弹窗内次级控件的中性灰阶：**刻意不随主题档位**——applier 不写这一组
-               （不进 THEME_PRESETS / 不进 applyThemeVars），只在此静态定义，取值 = 各站点改前原字面量。
-               原因：初号机/二号机的 --btn-border / --btn-text 本身就是橙色（#f8a409 / #D87A15），
-               弹窗里的次级按钮与输入框若跟随档位会长出橙描边/橙字，与「确认 · 免责」这类
-               中性语境不符。
-               注：--popup-ctrl-field-bg 与确认弹窗输入框原值同为 #0d1117，
-               --popup-ctrl-field-text 对应免责弹窗输入框原值 #e6edf3（与前者本就不同灰）。 */
+            /* 确认与免责弹窗的次级控件使用独立于主题预设的中性灰阶。 */
             --popup-ctrl-border: #30363d;
             --popup-ctrl-border-hover: #484f58;
             --popup-ctrl-text: #c9d1d9;
@@ -181,6 +175,92 @@ textarea, input[type="text"], input[type="search"], input:not([type]), [contente
             border-bottom: 6px solid var(--accent);
             transform: translateY(50%);
         }
+        #moduleView > .topbar {
+            /* 导航提示要高于素材库手柄等模块内容，低于模态框。 */
+            z-index: 60;
+            height: 44px;
+            padding: 4px 10px;
+            gap: 6px;
+            border-bottom-width: 1px;
+        }
+        #moduleView > .topbar::after,
+        #moduleView > .topbar .btn::before,
+        #moduleView > .topbar .btn > span { display: none; }
+        #moduleView > .topbar .left-group {
+            gap: 2px;
+            min-width: 0;
+        }
+        #moduleView > .topbar .title {
+            margin-left: 1px;
+            transform: none;
+            font-family: inherit;
+            font-size: 15px;
+            font-weight: 600;
+            letter-spacing: 0;
+            white-space: nowrap;
+            overflow: hidden;
+            text-overflow: ellipsis;
+        }
+        #moduleView > .topbar .btn-row {
+            gap: 5px;
+            flex: none;
+            flex-wrap: nowrap;
+        }
+        #moduleView > .topbar .btn {
+            display: inline-flex;
+            flex: none;
+            align-items: center;
+            justify-content: center;
+            width: 30px;
+            height: 30px;
+            padding: 0;
+            overflow: visible;
+            background: transparent;
+            border: 0;
+            border-radius: 6px;
+            transition: color .15s ease, background .15s ease;
+        }
+        #moduleView > .topbar .module-nav-icon {
+            display: block;
+            width: 17px;
+            height: 17px;
+            fill: none;
+            stroke: currentColor;
+            stroke-linecap: round;
+            stroke-linejoin: round;
+            stroke-width: 1.7;
+            pointer-events: none;
+        }
+        #moduleView > .topbar #moduleCubeIcon .module-nav-icon {
+            width: 19px;
+            height: 19px;
+            fill: currentColor;
+            stroke: none;
+        }
+        #moduleView > .topbar .btn:is(:hover, :focus-visible) {
+            color: var(--accent);
+            background: var(--btn-hover-bg);
+        }
+        #moduleView > .topbar .btn:is(:hover, :focus-visible)::after {
+            content: attr(aria-label);
+            inset: calc(100% + 5px) 0 auto auto;
+            z-index: 35;
+            opacity: 1;
+            animation: none;
+            background: var(--surface-modal);
+            border: 1px solid var(--btn-border);
+            border-radius: 5px;
+            box-shadow: 0 3px 10px rgba(0,0,0,.28);
+            padding: 4px 8px;
+            color: var(--text-main);
+            font-size: 11px;
+            font-weight: 400;
+            white-space: nowrap;
+        }
+        #moduleView > .topbar .left-group .btn:is(:hover, :focus-visible)::after {
+            left: 0;
+            right: auto;
+        }
         .left-group {
             display: flex;
             align-items: center;
@@ -194,46 +274,84 @@ textarea, input[type="text"], input[type="search"], input:not([type]), [contente
             display: inline-block;
             font-family: "Noto Serif SC", "SimSun", "STSong", serif;
         }
+        #homeView > .topbar { gap: 8px; }
+        #homeView .left-group { min-width: 0; }
+        #homeView .title {
+            white-space: nowrap;
+            overflow: hidden;
+            text-overflow: ellipsis;
+        }
+        #homeView .btn-row {
+            flex: none;
+            flex-wrap: nowrap;
+        }
+        #openGlobalSettingsBtn {
+            display: inline-flex;
+            align-items: center;
+            justify-content: center;
+            gap: 4px;
+            min-width: 32px;
+            min-height: 34px;
+            line-height: 1.25;
+        }
         .home-content {
             flex: 1;
             min-height: 0;
             overflow: auto;
             padding: 14px;
-            display: flex;
-            flex-direction: column;
-            gap: 14px;
             contain: paint;
-        }
-        .home-intro {
-            border: 1px solid var(--border);
-            border-radius: 0;
-            background: var(--surface-2);
-            padding: 12px;
-            color: var(--text-muted);
-            font-size: 13px;
-            line-height: 1.5;
-            position: relative;
-            clip-path: polygon(10px 0, 100% 0, 100% 100%, 0 100%, 0 10px);
         }
         .module-card-list {
             display: grid;
-            grid-template-columns: repeat(auto-fill, minmax(230px, 1fr));
+            grid-template-columns: repeat(auto-fill, minmax(min(230px, 100%), 1fr));
             gap: 12px;
         }
         .module-card {
-            border: 1px solid var(--border);
-            border-radius: 4px;
-            background: var(--surface-2);
-            padding: 12px;
+            appearance: none;
+            /* 透视固定在外层，卡面回正和再次倾斜只过渡旋转与缩放。 */
+            perspective: 820px;
+            min-width: 0;
+            display: flex;
+            flex-direction: column;
+            align-items: stretch;
+            padding: 0;
+            border: 0;
+            outline: none;
+            background: transparent;
+            font: inherit;
+            text-align: left;
+            cursor: pointer;
+        }
+        .module-card-face {
+            flex: 1 0 auto;
+            min-width: 0;
+            position: relative;
             display: flex;
             flex-direction: column;
             gap: 8px;
-            cursor: pointer;
-            position: relative;
+            padding: 12px;
+            border: 1px solid var(--border);
+            border-radius: 4px;
+            background: var(--surface-2);
             clip-path: polygon(8px 0, 100% 0, 100% 100%, 0 100%, 0 8px);
-            transition: border-color .15s cubic-bezier(0.35,0,0.65,1), transform .12s cubic-bezier(0.35,0,0.65,1), box-shadow .15s cubic-bezier(0.35,0,0.65,1);
+            transition: transform .24s cubic-bezier(.2,.75,.22,1), border-color .15s ease, box-shadow .15s ease;
         }
-        .module-card::after {
+        #moduleCardList .module-card:hover > .module-card-face {
+            transform: var(--card-tilt);
+            transition-duration: .095s, .15s, .15s;
+        }
+        #moduleCardList .module-card:active > .module-card-face {
+            transform: var(--card-tilt) scale(.975);
+            transition-duration: .065s, .15s, .15s;
+        }
+        #moduleCardList .module-card-face::before {
+            content: "";
+            position: absolute;
+            inset: 0;
+            pointer-events: none;
+            background: radial-gradient(ellipse at var(--card-light), rgba(0,0,0,.16), transparent 72%);
+        }
+        .module-card-face::after {
             content: "";
             position: absolute;
             top: 0;
@@ -242,27 +360,85 @@ textarea, input[type="text"], input[type="search"], input:not([type]), [contente
             height: 14px;
             background: linear-gradient(135deg, var(--accent) 50%, transparent 50%);
             opacity: 0;
-            transition: opacity .15s cubic-bezier(0.35,0,0.65,1);
+            transition: opacity .15s ease;
         }
-        .module-card:hover::after {
+        .module-card:hover > .module-card-face::after,
+        .module-card:focus-visible > .module-card-face::after {
             opacity: .25;
         }
-        .module-card:hover {
+        .module-card:hover > .module-card-face,
+        .module-card:focus-visible > .module-card-face {
             border-color: var(--accent);
-            transform: translateY(-2px);
             box-shadow: 0 0 12px var(--accent-soft);
+        }
+        .module-card:focus-visible > .module-card-face {
+            outline: 1px solid var(--accent);
+            outline-offset: -2px;
         }
         .module-card-title {
             color: var(--text-main);
             font-weight: 700;
             font-size: 14px;
+            line-height: 1.4;
+            overflow-wrap: anywhere;
         }
         .module-card-desc {
-            color: var(--text-muted);
+            color: var(--text-main);
+            opacity: .7;
             font-size: 12px;
-            line-height: 1.45;
-            min-height: 34px;
-            flex: 1;
+            line-height: 1.5;
+            min-height: 3em;
+            flex: 1 0 auto;
+            overflow-wrap: anywhere;
+        }
+        .module-card-action {
+            flex: none;
+            text-align: center;
+            font-size: 13px;
+            line-height: 1.3;
+            overflow-wrap: anywhere;
+        }
+        @media (max-width: 499px) {
+            .home-content { padding: 10px; }
+            .module-card-list { gap: 8px; grid-template-columns: minmax(0, 1fr); }
+            .module-card-face { padding: 10px 12px; gap: 6px; }
+            .module-card-desc { min-height: 0; }
+            .module-card-action { padding: 6px 10px; }
+        }
+        @media (max-width: 480px) {
+            #homeView > .topbar { padding: 6px 10px; }
+            #homeView .left-group { gap: 6px; }
+            #homeView .btn-row { gap: 5px; }
+            #openGlobalSettingsBtn { padding: 6px; font-size: 16px; }
+            #openGlobalSettingsBtn .home-settings-label { display: none; }
+        }
+        @media (max-width: 325px) {
+            #homeView .title {
+                font-size: 14px;
+                line-height: 1.2;
+                letter-spacing: 0;
+                white-space: normal;
+                overflow-wrap: anywhere;
+            }
+        }
+        @media (max-width: 255px) {
+            #homeView #sysTagText { display: none; }
+        }
+        @media (min-width: 500px) and (max-width: 741px) {
+            .home-content, .module-card { --home-gap: clamp(4px, 3vh - 12px, 8px); }
+            .home-content { padding: calc(1.5 * var(--home-gap) + 2px) 10px; }
+            .module-card-list { gap: calc(var(--home-gap) + 4px) 8px; }
+            .module-card-face {
+                padding: calc(1.25 * var(--home-gap) + 2px) clamp(8px, 5vw - 20px, 12px);
+                gap: var(--home-gap);
+            }
+            .module-card-desc { min-height: 2.9em; line-height: 1.45; }
+            .module-card-action { padding: var(--home-gap) 10px; }
+        }
+        @media (prefers-reduced-motion: reduce) {
+            .module-card.stagger-in { animation: none; }
+            .module-card-action, .module-card-action::before { transition: none; }
+            .module-card-action:active::after { animation: none; }
         }
         .module-content {
             flex: 1;
@@ -421,7 +597,6 @@ textarea, input[type="text"], input[type="search"], input:not([type]), [contente
             border: 1px solid var(--border);
             border-radius: 4px;
             overflow: hidden;
-            background: rgba(22,28,36,0.8);
             max-height: 72vh;
             resize: vertical;
         }
@@ -470,7 +645,6 @@ textarea, input[type="text"], input[type="search"], input:not([type]), [contente
             height: auto;
             border: 1px solid var(--border);
             border-radius: 4px;
-            background: var(--surface-3);
             overflow: hidden;
             box-shadow: inset 0 1px 4px rgba(0,0,0,0.2);
         }
@@ -630,21 +804,6 @@ textarea, input[type="text"], input[type="search"], input:not([type]), [contente
         #scriptProductCode .pl-row.hl-err-rt {
             background: rgba(192, 57, 43, 0.16);
             box-shadow: inset 2px 0 0 #c0392b;
-        }
-        #previewParticleStage {
-            position: absolute;
-            inset: 0;
-            background: radial-gradient(circle at 50% 120%, var(--btn-bg) 0%, var(--surface-3) 68%);
-            box-shadow: inset 0 0 26px var(--accent-soft);
-            overflow: hidden;
-            pointer-events: none;
-            z-index: 0;
-        }
-        .particle-canvas {
-            width: 100%;
-            height: 100%;
-            display: block;
-            pointer-events: none;
         }
         .modal-mask {
             position: fixed;
@@ -979,10 +1138,17 @@ textarea, input[type="text"], input[type="search"], input:not([type]), [contente
             box-shadow: 0 0 12px rgba(var(--accent-rgb),.08);
             transform: translateY(-1px);
         }
-        .mgmt-actions-cell {
-            display: flex;
-            gap: 6px;
-            flex-wrap: wrap;
+        .mgmt-actions-cell > .action-row {
+            width: max-content;
+            gap: 4px;
+        }
+        .mgmt-table-servers .mgmt-actions-cell > .action-row {
+            max-width: clamp(120px, 45vw, 300px);
+        }
+        .mgmt-actions-cell .mgmt-badge {
+            min-width: 0;
+            white-space: normal;
+            overflow-wrap: anywhere;
         }
         .mgmt-table-wrap {
             flex: 1;
@@ -995,26 +1161,29 @@ textarea, input[type="text"], input[type="search"], input:not([type]), [contente
         }
         .mgmt-table {
             width: 100%;
-            table-layout: fixed;
             border-collapse: separate;
             border-spacing: 0;
             font-size: 13px;
         }
-        .mgmt-table .col-name { width: 130px; }
-        .mgmt-table .col-desc { width: 200px; }
-        .mgmt-table .col-cat { width: 80px; }
-        .mgmt-table .col-scope { width: 70px; }
-        .mgmt-table .col-tokens { width: 60px; }
-        .mgmt-table .col-toggle { width: 60px; }
-        .mgmt-table .col-actions { width: 120px; }
-        .mgmt-table .col-source { width: 90px; }
-        .mgmt-table .col-status { width: 80px; }
-        .mgmt-table .col-num { width: 70px; }
+        /* 短列按内容排版，名称与描述保留可读宽度，窄屏由外层横向滚动。 */
+        .mgmt-table .col-name { width: 20%; min-width: 130px; }
+        .mgmt-table .mgmt-name { max-width: 220px; }
+        .mgmt-table .col-desc { min-width: 160px; }
+        .mgmt-table .col-cat,
+        .mgmt-table .col-scope,
+        .mgmt-table .col-tokens,
+        .mgmt-table .col-toggle,
+        .mgmt-table .col-actions,
+        .mgmt-table .col-source { width: 1%; }
+        .mgmt-table .mgmt-badge-cell { max-width: 144px; }
+        .mgmt-table .mgmt-badge-cell .mgmt-badge {
+            max-width: 100%;
+            overflow: hidden;
+            text-overflow: ellipsis;
+            vertical-align: middle;
+        }
 
         /* Server 表格：自适应宽度 */
-        .mgmt-table-servers {
-            table-layout: auto;
-        }
         .mgmt-table-servers .col-name-srv { width: 1%; white-space: nowrap; }
         .mgmt-table-servers .col-desc-srv { /* flex fill remaining */ }
         .mgmt-table-servers .col-status-srv { width: 1%; white-space: nowrap; }
@@ -1024,52 +1193,49 @@ textarea, input[type="text"], input[type="search"], input:not([type]), [contente
         .mgmt-table-servers .col-actions-srv { width: 1%; white-space: nowrap; }
         .mgmt-table-servers .mgmt-desc { max-width: none; }
 
+        /* 固定区与同行共用填色，底层遮盖滚过的文字。 */
+        .mgmt-table th,
+        .mgmt-table td {
+            background: linear-gradient(var(--mgmt-fill), var(--mgmt-fill)), var(--app-bg);
+            padding: 12px;
+            overflow: hidden;
+            text-overflow: ellipsis;
+            white-space: nowrap;
+        }
         .mgmt-table th {
+            --mgmt-fill: var(--surface-bar);
             position: sticky;
             top: 0;
             z-index: 2;
-            background: rgba(14,18,24,.95);
             color: var(--accent);
             text-align: left;
-            padding: 12px 16px;
             font-size: 10px;
             font-weight: 600;
             letter-spacing: .08em;
             text-transform: uppercase;
-            overflow: hidden;
-            text-overflow: ellipsis;
-            white-space: nowrap;
             border-bottom: 1px solid rgba(var(--accent-rgb),.1);
-            white-space: nowrap;
-            position: relative;
         }
         .mgmt-table td {
-            padding: 12px 16px;
             border-bottom: 1px solid rgba(var(--border-rgb),.14);
             color: var(--btn-text);
             vertical-align: middle;
-            transition: background .12s cubic-bezier(0.35,0,0.65,1);
-            position: relative;
-            overflow: hidden;
-            text-overflow: ellipsis;
-            white-space: nowrap;
         }
         .mgmt-table .mgmt-toggle-cell { text-overflow: clip; }
         .mgmt-table .mgmt-badge-cell { text-overflow: clip; }
         .mgmt-table .mgmt-status-cell { text-overflow: clip; }
         .mgmt-table td:first-child {
             border-left: 3px solid transparent;
-            padding-left: 13px;
+            padding-left: 9px;
             transition: border-color .15s cubic-bezier(0.35,0,0.65,1);
         }
-        .mgmt-table tbody tr:nth-child(even) {
-            background: rgba(14,18,24,.5);
+        .mgmt-table tbody tr {
+            --mgmt-fill: var(--surface-panel);
         }
-        .mgmt-table tbody tr:nth-child(odd) {
-            background: transparent;
+        .mgmt-table tbody tr:nth-child(even) {
+            --mgmt-fill: var(--surface-table-wrap);
         }
         .mgmt-table tbody tr:hover {
-            background: rgba(var(--accent-rgb),.06) !important;
+            --mgmt-fill: rgba(var(--accent-rgb),.09);
         }
         .mgmt-table tbody tr:hover td:first-child {
             border-left-color: var(--accent);
@@ -1077,24 +1243,15 @@ textarea, input[type="text"], input[type="search"], input:not([type]), [contente
         .mgmt-table tbody tr:last-child td {
             border-bottom: none;
         }
-        /* Sticky right column - 保证右侧最后一列在横向缩放/滚动时始终可见 */
         .mgmt-table th:last-child,
         .mgmt-table td:last-child {
             position: sticky;
             right: 0;
             z-index: 1;
-            background: rgba(14,18,24,.95);
-            border-left: 1px solid rgba(var(--accent-rgb),.1);
+            border-left: 1px solid rgba(var(--border-rgb),.36);
         }
         .mgmt-table th:last-child {
-            top: auto;
-            z-index: 2;
-        }
-        .mgmt-table tbody tr:nth-child(odd) td:last-child {
-            background: rgba(10,14,20,.95);
-        }
-        .mgmt-table tbody tr:hover td:last-child {
-            background: rgba(35,28,15,.95);
+            z-index: 3;
         }
         .mgmt-name {
             font-weight: 600;
@@ -1102,8 +1259,8 @@ textarea, input[type="text"], input[type="search"], input:not([type]), [contente
             color: var(--btn-text);
             font-size: 13px;
         }
-        .mgmt-desc {
-            max-width: 240px;
+        .mgmt-table:not(.mgmt-table-servers) .mgmt-desc {
+            max-width: 0;
             overflow: hidden;
             text-overflow: ellipsis;
             white-space: nowrap;
@@ -1128,8 +1285,6 @@ textarea, input[type="text"], input[type="search"], input:not([type]), [contente
             text-transform: uppercase;
             text-overflow: clip;
             transition: all .15s cubic-bezier(0.35,0,0.65,1);
-        }
-        .mgmt-badge:not(.global):not(.module):not(.local):not(.server) {
             background: rgba(28,34,42,.4);
             border: 1px solid rgba(var(--border-rgb),.4);
             color: var(--text-muted);
@@ -1440,9 +1595,9 @@ textarea, input[type="text"], input[type="search"], input:not([type]), [contente
             font-weight: 500;
         }
         .mgmt-table .btn.secondary {
-            background: rgba(28,34,42,.5);
-            border-color: rgba(105,112,128,.2);
-            color: var(--text-muted);
+            background: var(--btn-bg);
+            border-color: var(--btn-border);
+            color: var(--btn-text);
         }
         .mgmt-table .btn.secondary:hover {
             background: rgba(var(--accent-rgb),.08);
@@ -1779,18 +1934,14 @@ textarea, input[type="text"], input[type="search"], input:not([type]), [contente
             font-family: 'Courier New', monospace;
             letter-spacing: 1px;
         }
-        /* 顶部角标文字跟随主题切换（编号与当前机体一致）*/
         .nerv-tactical-corner::before {
             content: "Auxiliary Data Repository Input · 大肥鱼";
         }
         .nerv-tactical-corner-right::before {
             content: "UNIT-00 · STANDBY";
         }
-        [data-theme="eva01"] .nerv-tactical-corner-right::before {
-            content: "UNIT-01 · STANDBY";
-        }
-        [data-theme="eva02"] .nerv-tactical-corner-right::before {
-            content: "UNIT-02 · STANDBY";
+        [data-theme^="eva"] .nerv-tactical-corner-right::before {
+            content: "STANDBY";
         }
         .tac-divider {
             height: 1px;
@@ -1967,9 +2118,7 @@ textarea, input[type="text"], input[type="search"], input:not([type]), [contente
         }
 
         .stagger-in {
-            opacity: 0;
-            transform: translateY(10px);
-            animation: stagger-rise .3s cubic-bezier(0.35,0,0.65,1) forwards;
+            animation: stagger-rise .3s cubic-bezier(0.35,0,0.65,1) backwards;
         }
         @keyframes stagger-rise {
             0% { opacity: 0; transform: translateY(10px); }
@@ -3068,13 +3217,45 @@ textarea, input[type="text"], input[type="search"], input:not([type]), [contente
             grid-template-columns: 1fr;
         }
 
-        /* ===== EVA 系列主题配色比例覆盖（7:3:1 = 主色:橙:绿）===== */
-        /* 作用于 [data-theme^="eva"]（eva01 紫 / eva02 红），默认主题完全不受影响。
-           主色 70%：背景表面 + 结构性边框（app-bg / surface-1~3 / --border）
-           橙 30%：按钮填充/边框 + 标题文字（--btn-bg / --btn-border / --accent-2）
-           绿 10%：交互状态 hover/focus（--accent，悬停边框已并入主强调色） */
+        /* 深色预设只在当前入口和主操作上使用实色。 */
+        [data-theme^="eva"] {
+            --run-shadow: none;
+        }
+        [data-theme^="eva"] .module-card-desc {
+            color: var(--text-muted);
+            opacity: 1;
+        }
+        [data-theme^="eva"] .module-card:is(:hover, :focus-visible) > .module-card-face {
+            border-color: var(--btn-border);
+            box-shadow: none;
+        }
+        [data-theme^="eva"] .module-card:is(:hover, :focus-visible) .module-card-action,
+        [data-theme^="eva"] #skillInstallBtn,
+        [data-theme^="eva"] #mcpServerInstallBtn {
+            background: var(--run-bg);
+            border-color: var(--run-border);
+            color: var(--run-text);
+            box-shadow: none;
+        }
+        [data-theme^="eva"] #skillInstallBtn:hover,
+        [data-theme^="eva"] #mcpServerInstallBtn:hover {
+            background: var(--run-hover-bg);
+        }
 
-        /* 标题文字 → 橙色 */
+        /* 授权边光只覆盖边缘。 */
+        [data-theme^="eva"] .ae-ext-edge-glow {
+            box-shadow:
+                inset 0 0 0 1px rgba(var(--accent-rgb), .48),
+                inset 0 0 4px rgba(var(--accent-rgb), .27),
+                inset 0 0 18px -4px rgba(var(--accent-rgb), .25);
+        }
+        [data-theme^="eva"] .ae-ext-pinned.ae-toast-ring::after {
+            box-shadow:
+                0 0 0 1px rgba(var(--accent-rgb), .45),
+                0 0 10px -2px rgba(var(--accent-rgb), .24);
+        }
+
+        /* 标题使用次要强调色 */
         [data-theme^="eva"] .panel-head {
             color: var(--accent-2);
         }
@@ -3082,7 +3263,7 @@ textarea, input[type="text"], input[type="search"], input:not([type]), [contente
             color: var(--accent-2);
         }
 
-        /* 输入框/下拉框描边 → 紫色（按钮保持橙色描边不变） */
+        /* 输入框与下拉框使用结构边框色 */
         [data-theme^="eva"] input,
         [data-theme^="eva"] select,
         [data-theme^="eva"] textarea,
@@ -3098,15 +3279,7 @@ textarea, input[type="text"], input[type="search"], input:not([type]), [contente
         }
 
         /* --- Agent 模块特定元素覆盖 --- */
-        /* 上下文压缩条背景 → 紫色 */
-        [data-theme^="eva"] .ctx-bar-wrap {
-            background: var(--border);
-        }
-        /* 输入框辉光 → 橙色 */
-        [data-theme^="eva"] #chatInputParticleStage {
-            box-shadow: inset 0 0 24px var(--accent-2-soft);
-        }
-        /* 左右抽屉按钮 → 紫色 */
+        /* 左右抽屉按钮 */
         [data-theme^="eva"] .drawer-toggle {
             background: var(--surface-3);
             border-color: var(--border);
@@ -3118,16 +3291,15 @@ textarea, input[type="text"], input[type="search"], input:not([type]), [contente
             background: var(--accent-soft);
             border-color: var(--accent);
         }
-        /* 抽屉内容区背景 -> 更明显的紫色 */
-        [data-theme^="eva"] .script-list-shell,
-        [data-theme^="eva"] #scriptPreviewWrap {
-            background: var(--surface-2);
+        /* 抽屉内容区 */
+        [data-theme^="eva"] .drawer-body {
+            --drawer-surface: var(--surface-2);
         }
         /* 预览激活 tab 背景跟随 wrap（pane 表面）——folder tab 融合同色 */
         [data-theme^="eva"] .preview-tab.active {
             background: var(--surface-2);
         }
-        /* 用户信息竖条 -> 绿色 */
+        /* 用户消息标记 */
         [data-theme^="eva"] .ae-agent-message.user .ae-agent-message-body {
             border-left-color: var(--accent);
         }
@@ -3162,52 +3334,46 @@ textarea, input[type="text"], input[type="search"], input:not([type]), [contente
             --warning-soft: rgba(251,191,36,.15);
         }
 
-        /* --- skill / mcp tab 选中态 → 橙色（静态状态避免绿+橙同现）--- */
-        [data-theme^="eva"] .skill-install-tab {
-            border-color: var(--border);
-            background: var(--surface-3);
-            color: var(--text-muted);
-        }
-        [data-theme^="eva"] .skill-install-tab.active {
-            color: var(--accent-2);
-            background: var(--accent-2-soft);
-            border-color: var(--accent-2);
-        }
-        [data-theme^="eva"] .modal .mcp-modal-tab.active {
-            color: var(--accent-2);
-            background: var(--accent-2-soft);
-        }
-
-        /* --- skill/mcp 列表筛选 tab（全部/全局/模块/Server）：紫色常态，橙色选中 --- */
-        [data-theme^="eva"] .mgmt-filter-btn {
-            background: var(--surface-3);
-            border-color: var(--border);
-            color: var(--text-main);
-        }
-        [data-theme^="eva"] .mgmt-filter-btn.active {
-            background: var(--accent-2-soft);
-            border-color: var(--accent-2);
-            color: var(--accent-2);
-            box-shadow: 0 0 12px rgba(var(--accent-2-rgb),.08);
-        }
-
-        /* --- mcp 工具/Server 主 tab：紫色常态，橙色选中 --- */
+        /* 管理页的选中项使用浅色底纹，表头和分类标签保持次要层级。 */
+        [data-theme^="eva"] .skill-install-tab,
+        [data-theme^="eva"] .mgmt-filter-btn,
         [data-theme^="eva"] .mgmt-main-tab {
             color: var(--text-muted);
+            background: transparent;
+            border-color: transparent;
         }
+        [data-theme^="eva"] .mgmt-filter-btn:hover,
+        [data-theme^="eva"] .mgmt-main-tab:hover,
+        [data-theme^="eva"] .skill-install-tab:hover {
+            color: var(--text-main);
+            background: var(--btn-hover-bg);
+        }
+        [data-theme^="eva"] .skill-install-tab.active,
+        [data-theme^="eva"] .modal .mcp-modal-tab.active,
+        [data-theme^="eva"] .mgmt-filter-btn.active,
         [data-theme^="eva"] .mgmt-main-tab.active {
             color: var(--accent-2);
-            background: var(--accent-2-soft);
-            border-color: var(--accent-2);
-            box-shadow: 0 0 12px rgba(var(--accent-2-rgb),.08);
+            background: rgba(var(--accent-2-rgb),.1);
+            border-color: rgba(var(--accent-2-rgb),.18);
+            box-shadow: none;
+        }
+        [data-theme^="eva"] .mgmt-table th {
+            color: var(--text-muted);
+            border-bottom-color: var(--border);
+        }
+        [data-theme^="eva"] .mgmt-table .mgmt-badge {
+            background: transparent;
+            color: var(--text-muted);
+            border-color: var(--border);
+            box-shadow: none;
         }
 
-        /* --- Agent 权限/思考选项文字 → 橙色 --- */
+        /* Agent 权限与思考选项 */
         [data-theme^="eva"] .thinking-strip-item {
             color: var(--accent-2);
         }
 
-        /* --- 记忆模块筛选按钮：非选中态紫色描边，选中态绿色 --- */
+        /* 记忆模块筛选按钮 */
         [data-theme^="eva"] .memory-scope-btn {
             border-color: var(--accent-purple);
         }
@@ -3216,23 +3382,21 @@ textarea, input[type="text"], input[type="search"], input:not([type]), [contente
             color: var(--accent);
         }
 
-        /* --- 复选框 / 开关激活态 → 紫色 --- */
-        [data-theme^="eva"] input[type="checkbox"] {
-        }
+        /* 复选框与开关 */
         [data-theme^="eva"] .toggle-wrap .switch-input:checked + .switch-slider {
             background: var(--accent-purple);
             border-color: var(--accent-purple);
-            box-shadow: 0 0 0 2px rgba(143,109,206,.15);
+            box-shadow: 0 0 0 2px rgba(var(--accent-purple-rgb),.09);
         }
         [data-theme^="eva"] .toggle-wrap .switch-input:checked + .switch-slider::after {
             background: #fff;
         }
 
-        /* --- AE工具：添加参数按钮文字 → 橙色 --- */
+        /* AE 工具的添加参数按钮 */
         [data-theme^="eva"] .ae-schema-add-btn {
             color: var(--accent-2);
         }
-        /* AE工具 input Schema：最外层保持橙色描边，内部 input/select 描边改紫色 */
+        /* 参数输入框和下拉框采用结构边框色 */
         [data-theme^="eva"] .ae-schema-param-row .ae-param-name,
         [data-theme^="eva"] .ae-schema-param-row .ae-param-type,
         [data-theme^="eva"] .ae-schema-param-row .cs-btn,
@@ -3240,28 +3404,32 @@ textarea, input[type="text"], input[type="search"], input:not([type]), [contente
             border-color: var(--border);
         }
 
-        /* --- AE工具：运行/保存按钮背景 → 绿色 --- */
-        [data-theme^="eva"] #aeDrawerRun,
+        /* AE 工具抽屉将运行作为主操作。 */
+        [data-theme^="eva"] #aeDrawerRun {
+            background: var(--run-bg) !important;
+            border-color: var(--run-border) !important;
+            color: var(--run-text) !important;
+        }
+        [data-theme^="eva"] #aeDrawerRun:hover {
+            background: var(--run-hover-bg) !important;
+        }
         [data-theme^="eva"] #aeDrawerSave {
             background: var(--btn-bg) !important;
             border-color: var(--btn-border) !important;
             color: var(--btn-text) !important;
         }
-        [data-theme^="eva"] #aeDrawerRun:hover,
         [data-theme^="eva"] #aeDrawerSave:hover {
+            background: var(--btn-hover-bg) !important;
             border-color: var(--accent) !important;
         }
-        /* 运行/发送类主按钮（.btn.run）统一在 common.css 定义：暗底 + 亮描边 + 亮字，走
-                   --run-* 四个主题变量（默认档 = 暗金签名配色，自定义档没改 accent 时保持原值）。
-                   此处不按档位覆盖——覆盖规则只写在 common.css 那一处。 */
 
-        /* --- Agent 任务清单未执行常态 → 紫色 --- */
+        /* Agent 任务清单的待执行项 */
         [data-theme^="eva"] .plan-sidebar-step {
             border-color: var(--accent-purple);
             background: var(--input-bg);
         }
 
-        /* --- 素材库搜索栏 → 橙色 --- */
+        /* 素材库搜索栏 */
         [data-theme^="eva"] .assets-search-input {
             border-color: var(--border);
         }
@@ -3273,17 +3441,15 @@ textarea, input[type="text"], input[type="search"], input:not([type]), [contente
             box-shadow: 0 0 8px var(--accent-soft);
         }
 
-        /* --- skill 安装按钮 / mcp 添加 Server 按钮：跟模块设置按钮一致（默认 .btn 橙色边框 + 暗橙棕底） --- */
-        [data-theme^="eva"] #skillInstallBtn,
-        [data-theme^="eva"] #mcpServerInstallBtn {
-            background: var(--btn-bg);
-            border-color: var(--btn-border);
-            color: var(--btn-text);
+        [data-theme^="eva"] .skill-uninstall-btn,
+        [data-theme^="eva"] #skillConfirmOkBtn {
+            color: var(--danger) !important;
+            border-color: var(--btn-border) !important;
         }
-        [data-theme^="eva"] #skillInstallBtn:hover,
-        [data-theme^="eva"] #mcpServerInstallBtn:hover {
-            background: var(--btn-hover-bg);
-            border-color: var(--accent);
+        [data-theme^="eva"] .mgmt-table .skill-uninstall-btn:hover,
+        [data-theme^="eva"] #skillConfirmOkBtn:hover {
+            background: var(--btn-bg);
+            border-color: var(--danger) !important;
         }
 
         /* --- 自定义主题颜色编辑弹窗 --- */

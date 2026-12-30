@@ -34,7 +34,7 @@ function _emitProgressObj(obj) {
 // 替换集对齐 _sanitizeFileName——补引号/%$/控制字符 → _（AEFS 拒引号/%，
 // 落盘文件名带这些字符会让条目后续 fileSize/删除/改名全被 AEFS 拒绝）
 function _sanitizePngName(s) {
-    return String(s).replace(/\.psd$/i, '').replace(/[\/\\:*?"'<>|%$]/g, '_').replace(/[\x00-\x1f\x7f]/g, '_').replace(/\s/g, '_');
+    return String(s).replace(/\.ps[db]$/i, '').replace(/[\/\\:*?"'<>|%$]/g, '_').replace(/[\x00-\x1f\x7f]/g, '_').replace(/\s/g, '_');
 }
 
 // ── 保存产物核查：分档判据 ──
@@ -99,7 +99,7 @@ function _arrContains(arr, v) {
 // dataRoot 由 panel 侧传入（= dataDir），防止 panel 异常或调用方绕过 AEFS 时路径越界。
 // 路径比较前统一规范化（\ → /，去末尾 /），大小写不敏感（Windows）。
 // 拒绝含 .. 段的路径，防穿越（如 C:/data/../Windows 会被误判为 C:/data 子路径）。
-function _ensureUnderRoot(p, root) {
+function _ensureUnderRoot(p, root, projectFolder) {
     if (!p || !root) return false;
     var ps = String(p);
     // 与 AEFS _checkPath 对齐：拒 % / 控制字符 / 引号 / DOS 设备名
@@ -123,8 +123,15 @@ function _ensureUnderRoot(p, root) {
     // 拒绝含 .. 段的路径（防穿越）
     if (/(^|\/)\.\.(\/|$)/.test(normP)) return false;
     if (/(^|\/)\.\.(\/|$)/.test(normRoot)) return false;
-    if (normP === normRoot) return false;          // 不能等于根目录本身
-    return normP.indexOf(normRoot + "/") === 0;     // 必须是 root 的子路径
+    if (normP === normRoot) return false;
+    if (projectFolder) {
+        var rel = normP.substring(normRoot.length).split("/");
+        for (var i = 0; i < rel.length; i++) {
+            if (rel[i] === "___archive__" || rel[i].indexOf("___trash__") === 0 || /[. ]$/.test(rel[i])) return false;
+            if (/^index\.json(?:\.|$)|^\.folders\.json(?:\.|$)|\.(?:part|bak)$|\.recovery-/.test(rel[i])) return false;
+        }
+    }
+    return normP.indexOf(normRoot + "/") === 0;
 }
 
 // 等 saveFrameToPng 输出文件写完（渐进写入，参考 aeTools.jsx getPreviewFrame）
@@ -255,6 +262,276 @@ function getProjectState(args) {
     }
 }
 
+// 只复用源件本身或同一次导出已完成的副本。其他文件、目录和别名占用的名称均跳过。
+function _copyAssetFootage(src, footageDir, copiedByName, name) {
+    if (!src || !src.exists || !footageDir || footageDir.alias || !name) return null;
+    var srcKey = _assetProjectPathKey(src.fsName);
+    var dot = name.lastIndexOf(".");
+    var stem = dot > 0 ? name.substring(0, dot) : name;
+    var ext = dot > 0 ? name.substring(dot) : "";
+    for (var n = 1; n <= 1000; n++) {
+        var candidate = n === 1 ? name : stem + "_" + n + ext;
+        var key = candidate.toLowerCase();
+        var dstPath = footageDir.fsName + "/" + candidate;
+        if (!_ensureUnderRoot(dstPath, footageDir.fsName)) return null;
+        var dstFile = new File(dstPath);
+        if (dstFile.alias || (!dstFile.exists && new Folder(dstPath).exists)) continue;
+        if (dstFile.exists && _assetProjectPathKey(dstFile.fsName) === srcKey) return src;
+        if (copiedByName[key] && copiedByName[key] !== srcKey) continue;
+        if (dstFile.exists) {
+            if (copiedByName[key] === srcKey) return dstFile;
+            continue;
+        }
+        try {
+            if (!src.copy(dstPath)) return null;
+            dstFile = new File(dstPath);
+            if (!dstFile.exists || dstFile.alias || dstFile.length !== src.length) return null;
+        } catch (_) { return null; }
+        copiedByName[key] = srcKey;
+        return dstFile;
+    }
+    return null;
+}
+
+function _assetProjectPathKey(value) {
+    return String(value || "").replace(/\\/g, "/").toLowerCase();
+}
+
+// 精简工程会移除未使用的图层，必须在精简前按源文件路径记录分层身份。
+function _assetLayeredSources() {
+    var seen = {}, layered = {};
+    for (var i = 1; i <= app.project.numItems; i++) {
+        try {
+            var it = app.project.item(i);
+            if (!(it instanceof FootageItem) || !it.mainSource || !it.mainSource.file) continue;
+            var src = it.mainSource.file;
+            var key = _assetProjectPathKey(src.fsName);
+            if (!/\.(psd|psb)$/i.test(key)) continue;
+            if (seen[key] || String(it.name).toLowerCase() !== String(src.name).toLowerCase()) layered[key] = true;
+            seen[key] = true;
+        } catch (_) {}
+    }
+    return layered;
+}
+
+// 只收集首帧起相同命名与补零规则的连续帧。每组使用独立目录，避免重链时读到其它序列。
+function _copyAssetSequence(it, src, footageDir) {
+    var path = String(src.fsName).replace(/\\/g, "/");
+    var cut = path.lastIndexOf("/");
+    var pattern = /^(.*?)(\d+)(\.[^.]+)$/.exec(path.substring(cut + 1));
+    if (cut < 1 || !pattern || footageDir.alias) return null;
+    var root = path.substring(0, cut);
+    var files = new Folder(root).getFiles();
+    if (!files) return null;
+    var first = Number(pattern[2]), width = pattern[2].length;
+    var expected = it.frameDuration > 0 && it.duration > 0 ? Math.round(it.duration / it.frameDuration) : 0;
+    if (expected < 1) return null;
+    var frames = [], prefix = pattern[1].toLowerCase(), ext = pattern[3].toLowerCase();
+    for (var i = 0; i < files.length; i++) {
+        var file = files[i];
+        if (!file || !file.fsName || file instanceof Folder) continue;
+        var fp = _assetProjectPathKey(file.fsName);
+        if (fp.substring(0, fp.lastIndexOf("/")) !== root.toLowerCase()) continue;
+        var parts = /^(.*?)(\d+)(\.[^.]+)$/.exec(fp.substring(fp.lastIndexOf("/") + 1));
+        if (!parts || parts[1] !== prefix || parts[3] !== ext) continue;
+        var number = Number(parts[2]);
+        if (number < first || number >= first + expected) continue;
+        var padded = String(number);
+        while (padded.length < width) padded = "0" + padded;
+        if (padded !== parts[2]) continue;
+        frames.push({ number: number, file: file });
+    }
+    if (frames.length !== expected) return null;
+    frames.sort(function (a, b) { return a.number - b.number; });
+    for (var j = 0; j < frames.length; j++) {
+        if (frames[j].number !== first + j || frames[j].file.alias || !(frames[j].file.length > 0)) return null;
+    }
+    var stem = _sanitizeFileName(pattern[1] || "frames") + "_sequence";
+    var seqDir = null;
+    for (var k = 1; k <= 1000; k++) {
+        var dest = footageDir.fsName + "/" + stem + (k === 1 ? "" : "_" + k);
+        if (!_ensureUnderRoot(dest, footageDir.fsName)) return null;
+        var sub = new Folder(dest);
+        if (sub.alias || sub.exists || new File(dest).exists) continue;
+        if (!sub.create()) return null;
+        seqDir = new Folder(dest);
+        break;
+    }
+    if (!seqDir || !seqDir.exists || seqDir.alias) return null;
+    var firstCopy = null, copied = {};
+    for (var f = 0; f < frames.length; f++) {
+        var frame = frames[f].file;
+        var name = _sanitizeFileName(String(frame.fsName).replace(/^.*[\\\/]/, ""));
+        var dst = _copyAssetFootage(frame, seqDir, copied, name);
+        if (!dst || _assetProjectPathKey(dst.fsName) !== _assetProjectPathKey(seqDir.fsName + "/" + name)) return null;
+        if (!firstCopy) firstCopy = dst;
+    }
+    var saved = seqDir.getFiles();
+    return saved && saved.length === frames.length ? firstCopy : null;
+}
+
+// 记录 AE 对原素材的解释，换链后需要保留帧率、时长和图像属性。
+function _assetInterpretation(it) {
+    var source = it.mainSource, values = [source.isStill, it.width, it.height, it.pixelAspect];
+    if (source.isStill === false) values.push(it.duration, it.frameDuration);
+    var properties = ["conformFrameRate", "fieldSeparationType", "removePulldown", "loop",
+        "hasAlpha", "alphaMode", "invertAlpha", "premulColor"];
+    for (var i = 0; i < properties.length; i++) {
+        try { values.push(String(source[properties[i]])); } catch (_) { values.push(""); }
+    }
+    return values.join("|");
+}
+
+function _assetLinkMatches(it, pathKey, interpretation) {
+    try {
+        var source = it.mainSource;
+        return !!source && !!source.file && !it.footageMissing && _assetProjectPathKey(source.file.fsName) === pathKey &&
+            _assetInterpretation(it) === interpretation;
+    } catch (_) { return false; }
+}
+
+function _collectAssetFiles(footageDir, collectPsD, layered) {
+    if (footageDir.alias || (!footageDir.exists && !footageDir.create())) throw new Error("无法创建目标目录: " + footageDir.fsName);
+    var copiedByName = {};
+    var unredirected = [], copyFailed = [], relinkFailed = [];
+    var seenNames = {}, entries = [], psdTotal = 0, psdDone = 0, collected = 0;
+    function mark(list, value) { if (!_arrContains(list, value)) list.push(value); }
+    for (var i = 1; i <= app.project.numItems; i++) {
+        var it = app.project.item(i);
+        if (!(it instanceof FootageItem) && !(it instanceof CompItem)) continue;
+        var proxyPath = "", proxyActive = false;
+        try {
+            var proxy = it.proxySource;
+            var proxyFile = proxy && proxy.file;
+            var useProxy = it.useProxy;
+            proxyActive = !!useProxy || (!!proxy && useProxy !== false);
+            if (proxyFile) proxyPath = String(proxyFile.fsName || it.name);
+        } catch (_) { proxyActive = true; proxyPath = it.name; }
+        if (proxyPath) { mark(copyFailed, proxyPath); mark(unredirected, proxyPath); }
+        if (!(it instanceof FootageItem)) continue;
+        var file = null, unreadable = false;
+        try { file = it.mainSource && it.mainSource.file; } catch (_) { unreadable = true; }
+        if (!file) {
+            if (unreadable || it.footageMissing) { mark(copyFailed, it.name); mark(unredirected, it.name); }
+            continue;
+        }
+        var key = _assetProjectPathKey(file.fsName), name = String(file.name);
+        var nameKey = "$" + name.toLowerCase();
+        if (seenNames[nameKey] && seenNames[nameKey] !== key) seenNames[nameKey] = "*";
+        else seenNames[nameKey] = key;
+        var convert = collectPsD && layered[key] && !proxyActive && it.mainSource.isStill === true;
+        if (convert) psdTotal++;
+        entries.push({ item: it, file: file, convert: convert, key: key, nameKey: nameKey });
+    }
+    for (var j = 0; j < entries.length; j++) {
+        var entry = entries[j], src = entry.file;
+        it = entry.item;
+        var label = seenNames[entry.nameKey] === "*" ? String(src.fsName) : String(src.name);
+        var copied = false, attempted = false, sequence = false, before = "";
+        try {
+            if (!src.exists || src.alias) throw new Error("素材不可用");
+            before = _assetInterpretation(it);
+            // 单一引用也可能是只导入了一层的素材，无法确认时保留原引用。
+            if (/\.(psd|psb|ai)$/i.test(entry.key)) {
+                if (entry.convert) {
+                    psdDone++;
+                    _emitProgressObj({ message: "PSD 转 PNG: " + it.name,
+                        progress: Math.round(psdDone / psdTotal * 100), progressLabel: psdDone + "/" + psdTotal });
+                    attempted = true;
+                    if (_psdFootageToPng(it, footageDir, copiedByName)) {
+                        var png = it.mainSource.file && _assetProjectPathKey(it.mainSource.file.fsName);
+                        if (!png || !/\.png$/.test(png) || png.substring(0, png.lastIndexOf("/")) !== _assetProjectPathKey(footageDir.fsName) ||
+                            it.mainSource.isStill !== true || it.footageMissing) throw new Error("PNG 重链失败");
+                        collected++;
+                        continue;
+                    }
+                    if (!_assetLinkMatches(it, entry.key, before)) throw new Error("分层素材引用已变化");
+                    mark(relinkFailed, label);
+                }
+                var backup = it.mainSource.isStill === false ? _copyAssetSequence(it, src, footageDir)
+                    : _copyAssetFootage(src, footageDir, copiedByName, _sanitizeFileName(src.name));
+                if (!backup) mark(copyFailed, label);
+                mark(unredirected, label);
+                continue;
+            }
+            var image = /\.(png|jpe?g|tiff?|bmp|tga|dpx|exr|cin|hdr|rla|rpf|iff|sgi|webp|dng)$/i.test(entry.key);
+            var stream = /\.(mov|mp4|m4v|avi|mxf|mpe?g|m2[vts]|mts|m2ts|webm|wmv|flv|r3d|braw|wav|wave|aif|aiff|mp3|m4a|aac|flac|ogg|wma)$/i.test(entry.key);
+            sequence = it.mainSource.isStill === false && image;
+            if (it.mainSource.isStill !== true && !sequence && !stream) throw new Error("无法确认序列范围");
+            var dstFile = sequence ? _copyAssetSequence(it, src, footageDir)
+                : _copyAssetFootage(src, footageDir, copiedByName, _sanitizeFileName(src.name));
+            if (!dstFile) throw new Error("素材复制失败");
+            copied = true;
+            attempted = true;
+            if (sequence) it.replaceWithSequence(dstFile, false);
+            else it.replace(dstFile);
+            if (!_assetLinkMatches(it, _assetProjectPathKey(dstFile.fsName), before)) throw new Error("素材重链失败");
+            collected++;
+        } catch (_) {
+            if (attempted && !_assetLinkMatches(it, entry.key, before)) {
+                if (!entry.convert) {
+                    try {
+                        if (sequence) it.replaceWithSequence(src, false);
+                        else it.replace(src);
+                    } catch (_restore) {}
+                }
+                if (!_assetLinkMatches(it, entry.key, before)) throw new Error("无法还原素材引用，已停止保存: " + label);
+            }
+            mark(copied ? relinkFailed : copyFailed, label);
+            mark(unredirected, label);
+        }
+    }
+    var summary = "素材收集完成: " + collected + " / " + entries.length;
+    if (psdTotal) _emitProgressObj({ message: summary, progress: null });
+    else _emitProgress(summary);
+    return { unredirected: unredirected, copyFailed: copyFailed, relinkFailed: relinkFailed,
+        incomplete: !!(copyFailed.length || relinkFailed.length) };
+}
+
+function _assetExportOrigin(args, output) {
+    if (args.expectedOriginalPath === undefined) return "";
+    var current = app.project.file ? app.project.file.fsName : "";
+    if (!current || _assetProjectPathKey(current) !== _assetProjectPathKey(args.expectedOriginalPath)) {
+        throw new Error("当前工程已变化，已取消导出");
+    }
+    if (_assetProjectPathKey(current) === _assetProjectPathKey(output)) throw new Error("导出目标不能是原工程");
+    return current;
+}
+
+function _saveAssetOrigin(originalPath) {
+    if (app.project.file) app.project.save();
+    if (originalPath && (!app.project.file || !app.project.file.exists || app.project.dirty !== false ||
+        _assetProjectPathKey(app.project.file.fsName) !== _assetProjectPathKey(originalPath))) {
+        throw new Error("无法确认原工程已保存，已取消导出");
+    }
+}
+
+// 已有同尺寸的目标可能保留旧内容，按块比对原件和副本。
+function _assetCopyMatches(source, output, previousLength) {
+    var length = source.length;
+    if (!source.exists || !output.exists || output.alias || !(length > 0) || output.length !== length) return false;
+    if (previousLength !== length) return true;
+    var openedSource = false, openedOutput = false;
+    try {
+        openedSource = source.open("r");
+        if (!openedSource) return false;
+        openedOutput = output.open("r");
+        if (!openedOutput) return false;
+        source.encoding = "BINARY";
+        output.encoding = "BINARY";
+        if (!source.seek(0) || !output.seek(0)) return false;
+        for (var offset = 0; offset < length; offset += 65536) {
+            var count = Math.min(65536, length - offset);
+            var chunk = source.read(count);
+            if (chunk.length !== count || chunk !== output.read(count)) return false;
+        }
+        return true;
+    } finally {
+        if (openedOutput) { try { output.close(); } catch (_) {} }
+        if (openedSource) { try { source.close(); } catch (_) {} }
+    }
+}
+
 // ── 整工程导出 ──
 // args: { targetFolder, projectName, collectAssets }
 // collectAssets=false（默认）：非破坏，save + copy .aep 到目标目录，素材指向原路径
@@ -264,7 +541,8 @@ function exportWholeProject(args) {
     var suppressStarted = false;
     var tempFile;
     var tempPath = "";
-    var tempSavePath = "";   // 未保存工程的 Save-As 临时副本：不在此处删，路径回传面板走 AEFS
+    var tempSavePath = "";
+    var originalPath = "", tempSaved = false;
     var collectAssets = false;
     var collectPsD = false;
     var setExporting = false;
@@ -278,7 +556,7 @@ function exportWholeProject(args) {
         if (!targetStr) throw new Error("targetFolder 必填");
         // 路径白名单兜底：targetFolder 必须在 dataRoot 下
         var dataRoot = args.dataRoot || "";
-        if (!dataRoot || !_ensureUnderRoot(targetStr, dataRoot)) {
+        if (!dataRoot || !_ensureUnderRoot(targetStr, dataRoot, true)) {
             throw new Error("目标目录不在数据目录下，拒绝执行: " + targetStr);
         }
         var target = new Folder(targetStr);
@@ -287,40 +565,37 @@ function exportWholeProject(args) {
             if (!parentOk) throw new Error("无法创建目标目录: " + targetStr);
         }
         var outputPath = targetStr + "/" + projectName + ".aep";
+        originalPath = _assetExportOrigin(args, outputPath);
 
         if (!collectAssets) {
-            // 非破坏：先保存原工程（如有），再 File.copy 到目标目录——避免 Save As 改变当前工程路径
+            var prior = new File(outputPath);
+            if (prior.alias || target.alias) throw new Error("工程副本路径无效: " + outputPath);
+            var previousLength = prior.exists ? prior.length : -1;
+            var sourceFile;
             if (app.project.file) {
-                app.project.save();
-                // 检查 copy 返回值——磁盘满/目标只读/被占用时复制失败
-                // 仅靠事后 exists 探测时，失败仍返回 success + 空 aepPath（导出失败被吞）
+                _saveAssetOrigin(originalPath);
+                sourceFile = new File(app.project.file.fsName);
+                if (_assetProjectPathKey(sourceFile.fsName) === _assetProjectPathKey(outputPath)) throw new Error("导出目标不能是原工程");
+                if (!sourceFile.exists || !(sourceFile.length > 0)) throw new Error("无法确认原工程已保存，已取消导出");
                 if (!app.project.file.copy(outputPath)) throw new Error("工程副本复制到目标失败: " + outputPath);
             } else {
-                // 从未保存过的工程无原路径可回——save(new File(outputPath)) 是
-                // Save As 语义，当前工程路径被静默改为导出文件，后续 Ctrl+S 污染导出快照。
-                // 改为保存到临时副本再 copy 到目标：导出快照与当前工程解耦（保持「非破坏」；
-                // 临时副本用后即删，时间戳后缀防碰撞）
-                // 临时副本不能放导出目标目录——Save As 会把当前（未保存）工程的
-                // 路径关联改绑到临时副本，删除后用户后续 Ctrl+S 会在导出目录复活
-                // _export_tmp_*.aep 幽灵文件，故移出用户可见的导出目录。
-                // 临时副本存**数据目录 temp**（不用系统临时目录 Folder.temp）——
-                // 缓存/临时产物一律写数据目录；该目录由面板侧
-                // AEFS 预建（AE 侧 Folder.create 在未授权 file 域时被沙箱守卫拦）
-                // （AEFS 删除审计）：临时副本位于**数据目录内**，删除不得用裸 File.remove
-                // 与同函数 catch 分支同款做法：路径经 tempSavePath 回传，面板 AEFS.deleteFile 清理
+                // Save-As 会将当前工程绑定到该副本，目标复制成功后仍保留。
                 var tmpDir = dataRoot.replace(/[\\\/]+$/, "") + "/temp";
                 tempSavePath = tmpDir + "/_export_tmp_" + (new Date().getTime()) + ".aep";
                 var tmpSaveFile = new File(tempSavePath);
+                if (tmpSaveFile.exists || tmpSaveFile.alias) throw new Error("临时文件已存在: " + tempSavePath);
                 app.beginSuppressDialogs();
                 suppressStarted = true;
                 app.project.save(tmpSaveFile);
                 app.endSuppressDialogs(false);
                 suppressStarted = false;
-                if (!tmpSaveFile.exists) throw new Error("保存临时副本失败: " + tempSavePath);
+                tmpSaveFile = new File(tempSavePath);
+                if (!tmpSaveFile.exists || tmpSaveFile.alias || !(tmpSaveFile.length > 0)) throw new Error("保存临时副本失败: " + tempSavePath);
+                sourceFile = tmpSaveFile;
                 if (!tmpSaveFile.copy(outputPath)) throw new Error("导出副本复制到目标失败: " + outputPath);
             }
-            var aepPath0 = "";
-            if (new File(outputPath).exists) aepPath0 = outputPath;
+            if (!_assetCopyMatches(sourceFile, new File(outputPath), previousLength)) throw new Error("工程副本复制到目标失败: " + outputPath);
+            var aepPath0 = outputPath;
             return JSON.stringify({ status: "success", targetFolder: targetStr, aepPath: aepPath0, unredirected: [], tempSavePath: tempSavePath });
         }
 
@@ -331,17 +606,25 @@ function exportWholeProject(args) {
         $_exporting = true;
         setExporting = true;
         _emitProgress("正在保存临时副本…");
-        if (app.project.file) app.project.save();
+        _saveAssetOrigin(originalPath);
         var tempDir = args.tempDir || "";
         if (!tempDir || !_ensureUnderRoot(tempDir, dataRoot)) {
             throw new Error("临时目录未指定或不在数据目录下，拒绝执行");
         }
         var tempFolder = new Folder(tempDir);
         if (!tempFolder.exists) tempFolder.create();  // 防御性兜底（panel 侧 AEFS.mkdir 已建）
-        tempPath = tempDir + "/_export_whole_" + (new Date().getTime()) + ".aep";
+        var wholeName = args.tempName || ("_export_whole_" + (new Date().getTime()) + ".aep");
+        if (!/^_export_whole_\d+(_[a-z0-9]+)?\.aep$/.test(wholeName)) throw new Error("临时文件名无效");
+        tempPath = tempDir + "/" + wholeName;
         tempFile = new File(tempPath);
-        app.project.save(tempFile);
-        if (!tempFile.exists) throw new Error("保存临时副本失败: " + tempPath);
+        if (tempFile.exists || tempFile.alias) throw new Error("临时文件已存在: " + tempPath);
+        try { app.project.save(tempFile); }
+        finally {
+            tempSaved = !!app.project.file && _assetProjectPathKey(app.project.file.fsName) === _assetProjectPathKey(tempPath);
+        }
+        tempFile = new File(tempPath);
+        if (!tempFile.exists || tempFile.alias || tempFile.length <= 0) throw new Error("保存临时副本失败: " + tempPath);
+        tempSaved = true;
 
         _emitProgress("正在打开副本工程（大工程可能较慢）…");
         app.beginSuppressDialogs();
@@ -350,164 +633,7 @@ function exportWholeProject(args) {
         if (!tempProj) throw new Error("打开临时副本失败");
 
         _emitProgress("正在收集素材…");
-        var footageDir = new Folder(targetStr + "/footage");
-        if (!footageDir.exists) footageDir.create();
-        var fileRefCount = {};
-        for (var i = 1; i <= app.project.numItems; i++) {
-            try {
-                var _it = app.project.item(i);
-                if (!(_it instanceof FootageItem)) continue;
-                var _ms = _it.mainSource;
-                if (!_ms || !_ms.file || !_ms.file.exists) continue;
-                var _key = String(_ms.file.fsName);
-                fileRefCount[_key] = (fileRefCount[_key] || 0) + 1;
-            } catch (_) {}
-        }
-        // 预统计需转 PNG 的 FootageItem 数量（每个分图层 footage 单独转一次），供进度条显示 N/T
-        var psdTotal = 0;
-        if (collectPsD) {
-            for (var i = 1; i <= app.project.numItems; i++) {
-                try {
-                    var _pit = app.project.item(i);
-                    if (!(_pit instanceof FootageItem)) continue;
-                    var _pms = _pit.mainSource;
-                    if (!_pms || !_pms.file || !_pms.file.exists) continue;
-                    // 后缀双重条件（与 isLayered 判定同口径，进度计数不错位）
-                    var _psdKey = String(_pms.file.fsName);
-                    var _psdDot = _psdKey.lastIndexOf(".");
-                    var _psdExt = _psdDot >= 0 ? _psdKey.substring(_psdDot).toLowerCase() : "";
-                    if ((fileRefCount[_psdKey] || 0) > 1 && (_psdExt === ".psd" || _psdExt === ".ai")) psdTotal++;
-                } catch (_) {}
-            }
-        }
-        var psdDone = 0;  // 当前正在处理第几个（1-indexed，转换前递增）
-        var collected = 0, skipped = 0;
-        var unredirected = [];
-        // 分图层 PSD/AI 兜底副本（collectPsD=false 分支复制到 footageDir 供
-        // 手动重链）复制失败的源文件名。ExtendScript File.copy 失败返回 false 不抛异常，
-        // 旧代码忽略返回值 → footageDir 静默缺副本而回执不体现；失败经本字段如实上报
-        var copyFailed = [];
-        // 同名去重映射「消毒名 → 源 fsName」——两个不同源文件同名
-        //（不同目录的 bg.png，或名字仅在被替换字符上不同而消毒后相同）时，第二个源
-        // 若沿用「目标存在即跳过复制」会直接指向第一个源的副本，导出工程素材静默
-        // 张冠李戴且无任何警告；碰撞时追加 _2/_3 序号（对齐 _psdFootageToPng 去重形态）
-        // 跳过复制的判定收窄为「同轮同源已拷过且目标在场」——其余情况（首轮
-        // 遇磁盘同名残留 / 源原地更新后重导出）无条件重拷，见普通素材分支注释
-        // PSD 分图层 PNG 产物名也登记进本映射（值 "$psdpng$" 合成标记，与普通
-        // 素材互相查重，防两套命名体系撞名错接），见 _psdFootageToPng
-        // 映射键统一 toLowerCase 折叠——JS 对象键大小写敏感而 Windows 文件
-        // 系统不敏感，见普通素材分支注释
-        var copiedByName = {};
-        for (var i = 1; i <= app.project.numItems; i++) {
-            try {
-                var it = app.project.item(i);
-                if (!(it instanceof FootageItem)) continue;
-                var ms = it.mainSource;
-                if (!ms || !ms.file || !ms.file.exists) { skipped++; continue; }
-                var src = ms.file;
-                var srcKey = String(src.fsName);
-                // 后缀双重条件——refCount>1 也在「同一文件被导入两次」时成立
-                //（用户两次导入同一 logo.png / 脚本批量导入重复路径），无后缀校验时
-                // 普通素材被误判为 PSD/AI 分图层：collectPsD=false 不重定向引用
-                //（导出工程非自包含），true 时被 _psdFootageToPng 栅格化成 PNG
-                //（普通素材静默降级）
-                var _srcDot = srcKey.lastIndexOf(".");
-                var _srcExt = _srcDot >= 0 ? srcKey.substring(_srcDot).toLowerCase() : "";
-                var isLayered = (fileRefCount[srcKey] || 0) > 1 && (_srcExt === ".psd" || _srcExt === ".ai");
-                if (isLayered) {
-                    if (collectPsD) {
-                        // 转 PNG，footage 改指向 footageDir 下的 PNG（不需要 PSD 副本）
-                        psdDone++;
-                        _emitProgressObj({
-                            message: "PSD 转 PNG: " + it.name,
-                            progress: psdTotal > 0 ? Math.round(psdDone / psdTotal * 100) : 100,
-                            progressLabel: psdDone + "/" + psdTotal
-                        });
-                        if (_psdFootageToPng(it, footageDir, copiedByName)) collected++;
-                        else { if (!_arrContains(unredirected, src.name)) unredirected.push(src.name); skipped++; }
-                    } else {
-                        // 不转 PNG：复制 PSD 到 footageDir 供手动重链，footage 保留原引用
-                        // 素材名过 _sanitizeFileName——含 %/' 等字符的落盘文件会让后续 AEFS 操作全被拒
-                        // copy 失败返 false 不抛异常，忽略返回值会静默丢兜底副本——
-                        // 与普通素材分支同口径「返回值 + exists 双验证」，失败记入 copyFailed 回执
-                        // 1b：exists 复核必须重新取对象——psdDstFile 是 copy 之前创建的，
-                        // 其 exists 在 ExtendScript 中可能陈旧（同 _waitPngStable 一带的每轮 new File
-                        // 读法），成功拷贝会被误判为失败（假告警）。psdCopyOk 的双验证语义不变
-                        var psdDst = footageDir.fsName + "/" + _sanitizeFileName(src.name);
-                        var psdDstFile = new File(psdDst);
-                        if (!psdDstFile.exists) {
-                            var psdCopyOk = false;
-                            try { psdCopyOk = src.copy(psdDst); } catch (_) { psdCopyOk = false; }
-                            if (!psdCopyOk || !new File(psdDst).exists) {
-                                if (!_arrContains(copyFailed, src.name)) copyFailed.push(src.name);
-                            }
-                        }
-                        if (!_arrContains(unredirected, src.name)) unredirected.push(src.name);
-                        skipped++;
-                    }
-                    continue;
-                }
-                // 普通素材：复制 + 改引用
-                // 素材名过 _sanitizeFileName——含 %/' 等字符的落盘文件会让后续 AEFS 操作全被拒
-                // 同名碰撞走序号后缀（见 copiedByName 声明处注释）
-                // 映射键统一 toLowerCase——JS 对象键比较大小写敏感而 Windows
-                // 文件系统不敏感，Logo.png/logo.png 两源时：rename 循环不触发（第二个
-                // 键未登记）、dstFile.exists 大小写不敏感命中源1已落盘副本 →
-                // sameSourceCopied=false → 强制重拷分支 remove+copy 改写源1物理文件
-                //（源1 footage 已重定向到该路径，两 footage 同指源2字节，静默张冠
-                // 李戴）。键折叠后第二个源走序号后缀；落盘文件名保持原大小写
-                //（对齐 _ensureUnderRoot 的 toLowerCase 先例）
-                var sName = _sanitizeFileName(src.name);
-                if (copiedByName[sName.toLowerCase()] && copiedByName[sName.toLowerCase()] !== srcKey) {
-                    var dotAt = sName.lastIndexOf(".");
-                    var stem = dotAt > 0 ? sName.substring(0, dotAt) : sName;
-                    var ext = dotAt > 0 ? sName.substring(dotAt) : "";
-                    var n = 2;
-                    while (copiedByName[(stem + "_" + n + ext).toLowerCase()] && copiedByName[(stem + "_" + n + ext).toLowerCase()] !== srcKey) n++;
-                    sName = stem + "_" + n + ext;
-                }
-                // 登记前捕获「当前轮是否已拷过同源」——登记后 copiedByName 键值恒等于
-                // srcKey，跳过判定必须用捕获值（键折叠，与查重/登记同一键空间）
-                var sKey = sName.toLowerCase();
-                var sameSourceCopied = copiedByName[sKey] === srcKey;
-                copiedByName[sKey] = srcKey;
-                var dstPath = footageDir.fsName + "/" + sName;
-                var dstFile = new File(dstPath);
-                // 仅「同轮同源已拷过且目标在场」才跳过复制（去重优化保留）；
-                // 其余情况（首轮遇磁盘同名残留 / 源原地更新后的重导出）无条件重拷——
-                // 旧「目标存在即跳过」在面板确认覆盖再导出时不清理旧 footage：源原地
-                // 更新后陈旧副本被复用，跨轮同名源互换时素材张冠李戴（消灭的
-                // 错接在跨轮复活）。remove 失败不阻断（旧文件删不掉时 copy 行为由引擎
-                // 决定，事后双验证兜底）；copy 返回值与 exists 双验证（ExtendScript copy
-                // 失败返 false），失败保持既有 skipped 跳过语义
-                if (!dstFile.exists || !sameSourceCopied) {
-                    // （AEFS 删除审计）：ES 侧没有 AEFS，这条「清旧再拷」的删除用 _ensureUnderRoot
-                    // 复刻 AEFS 的 _checkPath + 容器判定（拒 %/控制字符/引号/DOS 设备名/.. 段，且必须是
-                    // footageDir 的子路径）——越界只记日志不删：后续 copy 照旧走返回值 + exists 双验证，
-                    // 失败保持 skipped 语义，不存在静默覆盖。
-                    if (dstFile.exists) {
-                        if (_ensureUnderRoot(dstPath, footageDir.fsName)) { try { dstFile.remove(); } catch (_) {} }
-                        else $.writeln("[AS_ExtP] 拒删 footage 目录外的同名残留: " + dstPath);
-                    }
-                    var copyOk = false;
-                    try { copyOk = src.copy(dstPath); } catch (_) { copyOk = false; }
-                    if (!copyOk || !dstFile.exists) { skipped++; continue; }
-                }
-                // 普通素材：ms.file= 优先，replace 回退
-                try {
-                    ms.file = dstFile;
-                    collected++;
-                } catch (_) {
-                    try {
-                        it.replace(dstFile);
-                        collected++;
-                    } catch (_) { skipped++; }
-                }
-            } catch (_) { skipped++; }
-        }
-        // PSD 阶段结束：清除进度条，切回纯文本阶段
-        if (psdTotal > 0) _emitProgressObj({ message: "素材收集完成: " + collected + " / " + (collected + skipped), progress: null });
-        else _emitProgress("素材收集完成: " + collected + " / " + (collected + skipped));
+        var media = _collectAssetFiles(new Folder(targetStr + "/footage"), collectPsD, _assetLayeredSources());
 
         _emitProgress("正在保存…");
         // save 前记录旧文件状态（是否存在/大小/mtime）——save 在
@@ -531,17 +657,20 @@ function exportWholeProject(args) {
         var _postAep = new File(outputPath);
         var ok = _verifySavedAep(_preExists, _preLen, _preMod, _postAep);
         return JSON.stringify({
-            status: ok ? "success" : "error",
+            status: !ok ? "error" : media.incomplete ? "partial" : "success",
             targetFolder: targetStr,
             aepPath: ok ? outputPath : "",
+            originalPath: originalPath,
+            tempSaved: tempSaved,
             tempPath: tempPath,
-            unredirected: unredirected,
-            copyFailed: copyFailed,   // 分图层 PSD/AI 兜底副本复制失败的源文件名
+            unredirected: media.unredirected,
+            copyFailed: media.copyFailed,
+            relinkFailed: media.relinkFailed,
             message: ok ? "" : "保存 .aep 失败"
         });
     } catch (e) {
         if (suppressStarted) { try { app.endSuppressDialogs(false); } catch (_) {} }
-        return JSON.stringify({ status: "error", message: e.toString(), tempPath: tempPath, tempSavePath: tempSavePath });
+        return JSON.stringify({ status: "error", message: e.toString(), tempPath: tempPath, tempSavePath: tempSavePath, originalPath: originalPath, tempSaved: tempSaved });
     } finally {
         if (setExporting) $_exporting = false;
     }
@@ -555,6 +684,7 @@ function exportWholeProject(args) {
 function exportCompOrLayer(args) {
     var suppressStarted = false;
     var tempFile;
+    var originalPath = "", tempSaved = false;
     if ($_exporting) {
         return JSON.stringify({ status: "error", message: "导出仍在进行中，请等待当前导出完成" });
     }
@@ -571,23 +701,33 @@ function exportCompOrLayer(args) {
 
         // 路径白名单兜底：targetFolder/tempDir 必须在 dataRoot 下
         var dataRoot = args.dataRoot || "";
-        if (!dataRoot || !_ensureUnderRoot(targetFolder, dataRoot)) {
+        if (!dataRoot || !_ensureUnderRoot(targetFolder, dataRoot, true)) {
             throw new Error("目标目录不在数据目录下，拒绝执行: " + targetFolder);
         }
 
+        var aepName = _sanitizeFileName(args.outName || compName) + ".aep";
+        var outputPath = targetFolder + "/" + aepName;
+        originalPath = _assetExportOrigin(args, outputPath);
         // 1. 先保存原工程回原路径，再 save 副本到数据目录 temp（panel 传 tempDir）
         _emitProgress("正在保存临时副本…");
-        if (app.project.file) app.project.save();
+        _saveAssetOrigin(originalPath);
         var tempDir = args.tempDir || "";
         if (!tempDir || !_ensureUnderRoot(tempDir, dataRoot)) {
             throw new Error("临时目录未指定或不在数据目录下，拒绝执行");
         }
         var tempFolder = new Folder(tempDir);
         if (!tempFolder.exists) tempFolder.create();  // 防御性兜底（panel 侧 AEFS.mkdir 已建）
+        if (!/^_export_\d+(_[a-z0-9]+)?\.aep$/.test(tempName)) throw new Error("临时文件名无效");
         var tempPath = tempDir + "/" + tempName;
         tempFile = new File(tempPath);
-        app.project.save(tempFile);
-        if (!tempFile.exists) throw new Error("保存临时副本失败: " + tempPath);
+        if (tempFile.exists || tempFile.alias) throw new Error("临时文件已存在: " + tempPath);
+        try { app.project.save(tempFile); }
+        finally {
+            tempSaved = !!app.project.file && _assetProjectPathKey(app.project.file.fsName) === _assetProjectPathKey(tempPath);
+        }
+        tempFile = new File(tempPath);
+        if (!tempFile.exists || tempFile.alias || tempFile.length <= 0) throw new Error("保存临时副本失败: " + tempPath);
+        tempSaved = true;
 
         // 2. 切到副本工程
         _emitProgress("正在打开副本工程（大工程可能较慢）…");
@@ -705,6 +845,7 @@ function exportCompOrLayer(args) {
 
         // 5. reduceProject：保留目标合成，删未使用素材
         _emitProgress("正在精简工程素材…");
+        var layered = collectAssets ? _assetLayeredSources() : {};
         var removed = app.project.reduceProject([targetComp]);
 
         // 5b.：图层导出件里的合成名改成素材条目名——内部名 _export_layers_<ts> 会随 .aep
@@ -717,11 +858,7 @@ function exportCompOrLayer(args) {
 
         // 6. 手工收集素材（可选）+ save 到目标目录
         //    AE 23.5 移除了 collectFiles，自己遍历 FootageItem 复制源文件并替换引用
-        var collected = 0, skipped = 0;
-        var unredirected = [];  // 分图层素材：保留原引用未重定向（避免合并），供面板提示
-        // 分图层 PSD/AI 兜底副本复制失败的源文件名（同 exportWholeProject，
-        // ExtendScript File.copy 失败返 false 不抛异常，失败经本字段如实上报）
-        var copyFailed = [];
+        var media = { unredirected: [], copyFailed: [], relinkFailed: [], incomplete: false };
         if (collectAssets) {
             _emitProgress("正在收集素材…");
             var target = new Folder(targetFolder);
@@ -729,161 +866,14 @@ function exportCompOrLayer(args) {
                 var parentOk = target.create();
                 if (!parentOk) throw new Error("无法创建目标目录: " + targetFolder);
             }
-            var footageDir = new Folder(targetFolder + "/footage");
-            if (!footageDir.exists) footageDir.create();
-
-            // 预统计：同一源文件被多少 FootageItem 引用。refCount > 1 = PSD/AI 分图层导入
-            // （每层一个 FootageItem，mainSource.file 都指向同一源文件）。
-            // 分图层 footage 的 FileSource.file 是 readOnly（实测 AE 23.5 抛"readOnly"属性错误），
-            // replace(file) 会用默认设置重新解析 → 合并图层。两条路都无法保留图层改路径，
-            // AE 也没提供其他 API（ImportOptions 无图层选择，collectFiles 23.5 已移除）。
-            // 这类 footage 只复制源文件、不重定向引用，保留分图层。
-            // 代价：.aep 里该素材仍指向原路径，非自包含（文件已复制到 footageDir，可手动重链）。
-            var fileRefCount = {};
-            for (var i = 1; i <= app.project.numItems; i++) {
-                try {
-                    var _it = app.project.item(i);
-                    if (!(_it instanceof FootageItem)) continue;
-                    var _ms = _it.mainSource;
-                    if (!_ms || !_ms.file || !_ms.file.exists) continue;
-                    var _key = String(_ms.file.fsName);
-                    fileRefCount[_key] = (fileRefCount[_key] || 0) + 1;
-                } catch (_) {}
-            }
-            // 预统计需转 PNG 的 FootageItem 数量（每个分图层 footage 单独转一次），供进度条显示 N/T
-            var psdTotal = 0;
-            if (collectPsD) {
-                for (var i = 1; i <= app.project.numItems; i++) {
-                    try {
-                        var _pit = app.project.item(i);
-                        if (!(_pit instanceof FootageItem)) continue;
-                        var _pms = _pit.mainSource;
-                        if (!_pms || !_pms.file || !_pms.file.exists) continue;
-                        // 后缀双重条件（与 isLayered 判定同口径，进度计数不错位）
-                        var _psdKey = String(_pms.file.fsName);
-                        var _psdDot = _psdKey.lastIndexOf(".");
-                        var _psdExt = _psdDot >= 0 ? _psdKey.substring(_psdDot).toLowerCase() : "";
-                        if ((fileRefCount[_psdKey] || 0) > 1 && (_psdExt === ".psd" || _psdExt === ".ai")) psdTotal++;
-                    } catch (_) {}
-                }
-            }
-            var psdDone = 0;  // 当前正在处理第几个（1-indexed，转换前递增）
-            // 同名去重映射（同 exportWholeProject，见其声明处注释）
-            // 映射键统一 toLowerCase 折叠（同 exportWholeProject，见其普通素材分支注释）
-            var copiedByName = {};
-
-            for (var i = 1; i <= app.project.numItems; i++) {
-                try {
-                    var it = app.project.item(i);
-                    if (!(it instanceof FootageItem)) continue;
-                    var ms = it.mainSource;
-                    if (!ms || !ms.file || !ms.file.exists) { skipped++; continue; }
-                    var src = ms.file;
-                    var srcKey = String(src.fsName);
-                    // 后缀双重条件——refCount>1 也在「同一文件被导入两次」时成立
-                    //（同 exportWholeProject，见其注释）
-                    var _srcDot = srcKey.lastIndexOf(".");
-                    var _srcExt = _srcDot >= 0 ? srcKey.substring(_srcDot).toLowerCase() : "";
-                    var isLayered = (fileRefCount[srcKey] || 0) > 1 && (_srcExt === ".psd" || _srcExt === ".ai");  // 分图层导入
-                    if (isLayered) {
-                        if (collectPsD) {
-                            // 转 PNG，footage 改指向 footageDir 下的 PNG（不需要 PSD 副本）
-                            psdDone++;
-                            _emitProgressObj({
-                                message: "PSD 转 PNG: " + it.name,
-                                progress: psdTotal > 0 ? Math.round(psdDone / psdTotal * 100) : 100,
-                                progressLabel: psdDone + "/" + psdTotal
-                            });
-                            if (_psdFootageToPng(it, footageDir, copiedByName)) collected++;
-                            else { if (!_arrContains(unredirected, src.name)) unredirected.push(src.name); skipped++; }
-                        } else {
-                            // 不转 PNG：复制 PSD 到 footageDir 供手动重链，footage 保留原引用
-                            // 素材名过 _sanitizeFileName——含 %/' 等字符的落盘文件会让后续 AEFS 操作全被拒
-                            // 同 exportWholeProject——copy 返回值 + exists 双验证，
-                            // 失败（含 catch）记入 copyFailed 回执，不再静默丢失兜底副本
-                            // 1b：同 exportWholeProject——exists 复核重新取对象（陈旧 File
-                            // 对象会把成功拷贝误判为失败），psdCopyOk 双验证语义不变
-                            var psdDst = footageDir.fsName + "/" + _sanitizeFileName(src.name);
-                            var psdDstFile = new File(psdDst);
-                            if (!psdDstFile.exists) {
-                                var psdCopyOk = false;
-                                try { psdCopyOk = src.copy(psdDst); } catch (_) { psdCopyOk = false; }
-                                if (!psdCopyOk || !new File(psdDst).exists) {
-                                    if (!_arrContains(copyFailed, src.name)) copyFailed.push(src.name);
-                                }
-                            }
-                            if (!_arrContains(unredirected, src.name)) unredirected.push(src.name);
-                            skipped++;
-                        }
-                        continue;
-                    }
-                    // 普通素材：复制 + 改引用
-                    // 素材名过 _sanitizeFileName——含 %/' 等字符的落盘文件会让后续 AEFS 操作全被拒
-                    // 同名碰撞走序号后缀（同 exportWholeProject）
-                    // 映射键统一 toLowerCase（同 exportWholeProject，见其普通素材分支注释）
-                    var sName = _sanitizeFileName(src.name);
-                    if (copiedByName[sName.toLowerCase()] && copiedByName[sName.toLowerCase()] !== srcKey) {
-                        var dotAt = sName.lastIndexOf(".");
-                        var stem = dotAt > 0 ? sName.substring(0, dotAt) : sName;
-                        var ext = dotAt > 0 ? sName.substring(dotAt) : "";
-                        var n = 2;
-                        while (copiedByName[(stem + "_" + n + ext).toLowerCase()] && copiedByName[(stem + "_" + n + ext).toLowerCase()] !== srcKey) n++;
-                        sName = stem + "_" + n + ext;
-                    }
-                    // 登记前捕获「当前轮是否已拷过同源」——登记后 copiedByName 键值恒等于
-                    // srcKey，跳过判定必须用捕获值（键折叠，与查重/登记同一键空间）
-                    var sKey = sName.toLowerCase();
-                    var sameSourceCopied = copiedByName[sKey] === srcKey;
-                    copiedByName[sKey] = srcKey;
-                    var dstPath = footageDir.fsName + "/" + sName;
-                    var dstFile = new File(dstPath);
-                    // 仅「同轮同源已拷过且目标在场」才跳过复制（去重优化保留）；
-                    // 其余情况（首轮遇磁盘同名残留 / 源原地更新后的重导出）无条件重拷——
-                    // 旧「目标存在即跳过」在面板确认覆盖再导出时不清理旧 footage：源原地
-                    // 更新后陈旧副本被复用，跨轮同名源互换时素材张冠李戴（消灭的
-                    // 错接在跨轮复活）。remove 失败不阻断（旧文件删不掉时 copy 行为由引擎
-                    // 决定，事后双验证兜底）；copy 返回值与 exists 双验证（ExtendScript copy
-                    // 失败返 false），失败保持既有 skipped 跳过语义
-                    if (!dstFile.exists || !sameSourceCopied) {
-                        // （AEFS 删除审计）：ES 侧没有 AEFS，这条「清旧再拷」的删除用 _ensureUnderRoot
-                        // 复刻 AEFS 的 _checkPath + 容器判定（拒 %/控制字符/引号/DOS 设备名/.. 段，且必须是
-                        // footageDir 的子路径）——越界只记日志不删：后续 copy 照旧走返回值 + exists 双验证，
-                        // 失败保持 skipped 语义，不存在静默覆盖。
-                        if (dstFile.exists) {
-                            if (_ensureUnderRoot(dstPath, footageDir.fsName)) { try { dstFile.remove(); } catch (_) {} }
-                            else $.writeln("[AS_ExtP] 拒删 footage 目录外的同名残留: " + dstPath);
-                        }
-                        var copyOk = false;
-                        try { copyOk = src.copy(dstPath); } catch (_) { copyOk = false; }
-                        if (!copyOk || !dstFile.exists) { skipped++; continue; }
-                    }
-                    // 普通素材：ms.file= 优先，replace 回退
-                    try {
-                        ms.file = dstFile;
-                        collected++;
-                    } catch (_) {
-                        try {
-                            it.replace(dstFile);
-                            collected++;
-                        } catch (_) { skipped++; }
-                    }
-                } catch (_) { skipped++; }
-            }
-            // PSD 阶段结束：清除进度条，切回纯文本阶段
-            if (psdTotal > 0) _emitProgressObj({ message: "素材收集完成: " + collected + " / " + (collected + skipped), progress: null });
-            else _emitProgress("素材收集完成: " + collected + " / " + (collected + skipped));
+            media = _collectAssetFiles(new Folder(targetFolder + "/footage"), collectPsD, layered);
         } else {
             _emitProgress("跳过素材收集…");
         }
 
         // 7. save .aep
         _emitProgress("正在保存…");
-        // 消毒仅用于拼输出文件名；上方"按原名查找合成"仍用原始 compName，查找行为不变。
-        // outName：panel 已消毒的最终条目名（_autoName 会取基名/替换 % 等）——优先用它拼文件名，
-        // 保证 .aep 文件名与索引条目名一致（否则每次 load 都触发标准化幽灵改名；
-        // 且 compName 含 % 时此处若不消毒，落盘文件名会让 AEFS _checkPath 拒绝后续操作）
-        var aepName = _sanitizeFileName(args.outName || compName) + ".aep";
-        var outputPath = targetFolder + "/" + aepName;
+        // 输出文件名使用面板传入的条目名，定位合成使用原始名。
         // save 前记录旧文件状态（同 exportWholeProject，判据见 _verifySavedAep）——
         // 重复导出时 save 静默失败会让旧残留 .aep 被报 success
         var _aepTarget = new File(outputPath);
@@ -901,15 +891,18 @@ function exportCompOrLayer(args) {
         var _postAep = new File(outputPath);
         var ok = _verifySavedAep(_preExists, _preLen, _preMod, _postAep);
         return JSON.stringify({
-            status: ok ? "success" : "error",
+            status: !ok ? "error" : media.incomplete ? "partial" : "success",
             targetFolder: targetFolder,
             compName: targetComp.name,   // 导出件里的实际合成名（图层路径 = 条目名）
             aepPath: ok ? outputPath : "",
+            originalPath: originalPath,
+            tempSaved: tempSaved,
             tempPath: tempPath,
             removedItems: removed,
             aepSize: ok ? _postAep.length : 0,
-            unredirected: unredirected,  // 分图层素材保留原引用的文件名列表
-            copyFailed: copyFailed,      // 分图层 PSD/AI 兜底副本复制失败的源文件名
+            unredirected: media.unredirected,
+            copyFailed: media.copyFailed,
+            relinkFailed: media.relinkFailed,
             message: ok ? "" : "保存 .aep 失败"
         });
     } catch (e) {
@@ -920,9 +913,8 @@ function exportCompOrLayer(args) {
         if (suppressStarted) {
             try { app.endSuppressDialogs(false); } catch (_) {}
         }
-        // 临时副本的删除交给面板侧 AEFS（tempPath 一并返回；面板 catch 经 _call 的 err.detail 取出后走 AEFS.deleteFile），
-        // 不在 jsx 里裸 File.remove——遵循"数据目录/临时文件 IO 走 AEFS"。
-        return JSON.stringify({ status: "error", message: e.toString(), tempPath: typeof tempPath !== "undefined" ? tempPath : "" });
+        // 失败保留副本与路径，供恢复工程使用。
+        return JSON.stringify({ status: "error", message: e.toString(), tempPath: typeof tempPath !== "undefined" ? tempPath : "", originalPath: originalPath, tempSaved: tempSaved });
     } finally {
         $_exporting = false;
     }
@@ -943,15 +935,27 @@ function restoreProject(args) {
         if (!origStr) throw new Error("originalPath 必填");
         var origFile = new File(origStr);
         if (!origFile.exists) throw new Error("原工程不存在: " + origStr);
+        if (args.expectedExportPath !== undefined) {
+            var current = app.project.file ? app.project.file.fsName : "";
+            if (!current || _assetProjectPathKey(current) !== _assetProjectPathKey(args.expectedExportPath) ||
+                _assetProjectPathKey(current) === _assetProjectPathKey(origStr) || app.project.dirty !== false) {
+                throw new Error("当前工程已变化或存在未保存的修改，无法回切");
+            }
+        }
         app.beginSuppressDialogs();
         suppressStarted = true;
         var restored = app.open(origFile);
         app.endSuppressDialogs(false);
         suppressStarted = false;
-        return JSON.stringify({ status: restored ? "success" : "error", originalPath: origStr, message: restored ? "" : "回切失败" });
+        if (!restored || !app.project.file || _assetProjectPathKey(app.project.file.fsName) !== _assetProjectPathKey(origStr)) {
+            throw new Error("回切失败");
+        }
+        return JSON.stringify({ status: "success", originalPath: origStr, message: "" });
     } catch (e) {
         if (suppressStarted) { try { app.endSuppressDialogs(false); } catch (_) {} }
-        return JSON.stringify({ status: "error", message: e.toString() });
+        var active = "", dirty = null;
+        try { active = app.project.file ? String(app.project.file.fsName) : ""; dirty = app.project.dirty; } catch (_) {}
+        return JSON.stringify({ status: "error", message: e.toString(), originalPath: origStr || "", currentPath: active, dirty: dirty });
     }
 }
 

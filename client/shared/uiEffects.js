@@ -17,406 +17,378 @@
     global.AEShared = global.AEShared || {};
     global.AEShared.createUiEffects = createUiEffects;
 
-    // 共享 AudioContext，避免每次调用创建新实例导致资源耗尽
-    var _sharedAudioCtx = null;
-    function _getAudioCtx() {
-        if (!_sharedAudioCtx) {
-            _sharedAudioCtx = new (window.AudioContext || window.webkitAudioContext)();
-        }
-        return _sharedAudioCtx;
-    }
+    // 光带中心跟随指针在四边的投影，独立的裁剪层保留宿主外沿的拖动区域。
+    global.AEShared.bindEdgeGlow = function (host, isActive) {
+        var layer = document.createElement('div');
+        layer.className = 'ae-edge-glow';
+        layer.setAttribute('aria-hidden', 'true');
+        var edges = ['top', 'bottom', 'left', 'right'].map(function (side) {
+            var strip = document.createElement('span');
+            strip.className = 'ae-edge-glow-' + side;
+            layer.appendChild(strip);
+            return strip;
+        });
+        host.appendChild(layer);
+        var frame = null;
+        var clientX, clientY;
+        var visible = false;
 
-    // 主限幅器：所有音效经此节点再输出，防止多音效叠加或 bug 导致爆音。
-    // threshold=-6dB 以下原样通过，超过即硬压（ratio=20, knee=0），相当于 brickwall limiter。
-    var _masterLimiter = null;
-    function _getMaster() {
-        if (!_masterLimiter) {
-            var ctx = _getAudioCtx();
-            _masterLimiter = ctx.createDynamicsCompressor();
-            _masterLimiter.threshold.value = -6;
-            _masterLimiter.knee.value = 0;
-            _masterLimiter.ratio.value = 20;
-            _masterLimiter.attack.value = 0.001;
-            _masterLimiter.release.value = 0.1;
-            _masterLimiter.connect(ctx.destination);
+        function hide() {
+            if (frame !== null) global.cancelAnimationFrame(frame);
+            frame = null;
+            if (!visible) return;
+            edges.forEach(function (strip) { strip.style.opacity = '0'; });
+            visible = false;
         }
-        return _masterLimiter;
-    }
-
-    // 共享混响：短房间卷积，为启用 reverb 的音效增加空间感。惰性创建，全套复用。
-    var _reverb = null;
-    function _getReverb() {
-        if (!_reverb) {
-            var ctx = _getAudioCtx();
-            var conv = ctx.createConvolver();
-            var rate = ctx.sampleRate;
-            var len = Math.floor(rate * 1.6);
-            var imp = ctx.createBuffer(2, len, rate);
-            for (var ch = 0; ch < 2; ch++) {
-                var data = imp.getChannelData(ch);
-                for (var i = 0; i < len; i++) {
-                    data[i] = (Math.random() * 2 - 1) * Math.pow(1 - i / len, 1.6);
-                }
+        function drawEdge(strip, distance, offset, horizontal) {
+            var intensity = Math.max(0, 1 - Math.max(0, distance) / 200);
+            strip.style.opacity = String(intensity);
+            if (!intensity) return;
+            var size = Math.round(60 + 160 * intensity);
+            strip.style[horizontal ? 'width' : 'height'] = size + 'px';
+            strip.style[horizontal ? 'left' : 'top'] = (offset - size / 2) + 'px';
+        }
+        function draw() {
+            frame = null;
+            if (global.AE_ExtP_LowPerfMode || (isActive && !isActive())) return hide();
+            var r = host.getBoundingClientRect();
+            if (!r.width || !r.height) return hide();
+            var x = clientX - r.left;
+            var y = clientY - r.top;
+            drawEdge(edges[0], y, x, true);
+            drawEdge(edges[1], r.height - y, x, true);
+            drawEdge(edges[2], x, y, false);
+            drawEdge(edges[3], r.width - x, y, false);
+            visible = true;
+        }
+        function move(e) {
+            if (global.AE_ExtP_LowPerfMode || (isActive && !isActive())) return hide();
+            clientX = e.clientX;
+            clientY = e.clientY;
+            if (frame === null) frame = global.requestAnimationFrame(draw);
+        }
+        host.addEventListener('mousemove', move);
+        host.addEventListener('mouseleave', hide);
+        return {
+            hide: hide,
+            destroy: function () {
+                hide();
+                host.removeEventListener('mousemove', move);
+                host.removeEventListener('mouseleave', hide);
+                if (layer.parentNode) layer.parentNode.removeChild(layer);
             }
-            conv.buffer = imp;
-            var wet = ctx.createGain();
-            wet.gain.value = 0.25;
-            conv.connect(wet);
-            wet.connect(_getMaster());
-            _reverb = { input: conv, wet: wet };
-        }
-        return _reverb;
-    }
-
-    // 共享延迟回声：带反馈的延时，为启用 delay 的音效增加空灵回响。惰性创建，全套复用。
-    var _delayFx = null;
-    function _getDelay() {
-        if (!_delayFx) {
-            var ctx = _getAudioCtx();
-            var d = ctx.createDelay(1.0);
-            d.delayTime.value = 0.18;
-            var wet = ctx.createGain();
-            wet.gain.value = 0.4;
-            var fb = ctx.createGain();
-            fb.gain.value = 0.25;
-            d.connect(wet);
-            wet.connect(_getMaster());
-            wet.connect(fb);
-            fb.connect(d);
-            _delayFx = { input: d, wet: wet };
-        }
-        return _delayFx;
-    }
-
-    // 音效定义表：每种类型指定波形、频率序列、音量、时长、间隔。
-    // slide=true 时用单个振荡器做频率滑动（开合/发送），否则逐频率连响（提示/成功/错误）。
-    var _soundDef = {
-        warn:    { wave: 'sine',   freqs: [800, 800],   vol: 0.35, dur: 0.12, gap: 0.05 },
-        soft:    { wave: 'sine',   freqs: [520],         vol: 0.18, dur: 0.10, gap: 0 },
-        // 中性信息提示：单音柔和"叮"，介于 soft 与 toggle 之间的轻量反馈
-        info:    { wave: 'sine',   freqs: [660],         vol: 0.12, dur: 0.09, gap: 0 },
-        success: { wave: 'sine',   freqs: [523, 784],    vol: 0.20, dur: 0.09, gap: 0.04 },
-        error:   { wave: 'triangle', freqs: [440, 311],  vol: 0.18, dur: 0.12, gap: 0.04 },
-        toggle:  { wave: 'sine',   freqs: [600],         vol: 0.10, dur: 0.04, gap: 0 },
-        open:    { wave: 'sine',   freqs: [440, 660],    vol: 0.12, dur: 0.10, gap: 0, slide: true },
-        close:   { wave: 'sine',   freqs: [660, 440],    vol: 0.12, dur: 0.10, gap: 0, slide: true },
-        send:    { wave: 'sine',   freqs: [400, 880],    vol: 0.12, dur: 0.08, gap: 0, slide: true },
-        receive: { wave: 'sine',   freqs: [659, 880],    vol: 0.15, dur: 0.08, gap: 0.04 },
-        // LLM 工作完成提醒：C 大调明亮上行三音 C5-E5-G5，配混响+延迟营造空间感
-        done:    { wave: 'sine',   freqs: [523, 659, 784], vol: 0.18, dur: 0.12, gap: 0.05, reverb: true, delay: true },
-        // Konami Code 彩蛋：8-bit 方波上行 C 大调琶音，致敬红白机音色
-        konami:  { wave: 'square', freqs: [523, 659, 784, 1047, 1319], vol: 0.14, dur: 0.11, gap: 0.03 },
-        // NERV 彩蛋 — 高频双音警报（增四度 tritone，恶魔音程）
-        nerv:    { wave: 'sawtooth', freqs: [880, 622, 880, 622], vol: 0.14, dur: 0.16, gap: 0.06 },
-        // 危险操作弹窗：低频双声"噔噔"报错音（比 error 更重更低更闷），警示确认前先给听觉反馈
-        danger:  { wave: 'triangle', freqs: [330, 294], vol: 0.4, dur: 0.18, gap: 0.08 },
-        // NERV 彩蛋 — 低频下滑贝斯 drone，与 nerv 叠加营造压迫感
-        nervBass:{ wave: 'sawtooth', freqs: [110, 55], vol: 0.18, dur: 0.7, gap: 0, slide: true }
+        };
     };
 
-    // 读取全局音量设置（0~1），未设置时默认为 1
-    function _getVol() {
+    // 每层依次为起始频率 Hz、时长 ms、峰值、起音偏移 ms、落点频率 Hz、波形。
+    // 共用同一音频时钟，短滑音表示方向，分离的两次起音用于通知。
+    var sounds = {
+        tick:    [[1120, 29, 0.055, 0, 680]],
+        select:  [[740, 52, 0.077, 0, 880], [1470, 28, 0.016]],
+        tab:     [[440, 56, 0.074, 0, 600], [880, 53, 0.047, 24]],
+        toggle:  [[580, 51, 0.079, 0, 790]],
+        on:      [[515, 65, 0.084, 0, 820], [1100, 40, 0.026, 22]],
+        off:     [[680, 65, 0.082, 0, 380], [380, 48, 0.035, 24]],
+        open:    [[356, 105, 0.085, 0, 570], [764, 66, 0.03, 30, 855]],
+        close:   [[530, 90, 0.084, 0, 326], [710, 52, 0.021, 0, 490]],
+        enter:   [[390, 116, 0.09, 0, 585], [780, 105, 0.056, 49]],
+        back:    [[588, 89, 0.078, 0, 440], [294, 109, 0.066, 37]],
+        attach:  [[495, 55, 0.065], [743, 72, 0.085, 39, 790]],
+        send:    [[400, 114, 0.11, 0, 940], [1050, 59, 0.035, 34, 1300]],
+        stop:    [[428, 95, 0.107, 0, 247, 'triangle'], [246, 74, 0.048, 32]],
+        soft:    [[555, 115, 0.108], [1110, 80, 0.023]],
+        info:    [[665, 112, 0.095], [1330, 57, 0.018]],
+        receive: [[830, 127, 0.115], [622, 189, 0.123, 94], [1244, 105, 0.023, 94]],
+        success: [[523, 114, 0.108], [784, 156, 0.117, 77], [1568, 75, 0.018, 77]],
+        done:    [[523, 189, 0.119], [659, 197, 0.108, 87], [784, 315, 0.133, 182],
+                  [1568, 151, 0.022, 182], [785, 252, 0.031, 265]],
+        warn:    [[740, 122, 0.13, 0, 703], [740, 151, 0.143, 132, 703]],
+        error:   [[462, 124, 0.14, 0, 428, 'triangle'], [318, 178, 0.156, 106, 289, 'triangle']],
+        danger:  [[330, 179, 0.16, 0, 312, 'triangle'], [233, 239, 0.17, 153, 208, 'triangle'],
+                  [116, 215, 0.084, 153, 104]],
+        slot:    [[800, 23, 0.059], [860, 23, 0.053, 27], [885, 24, 0.052, 61],
+                  [910, 26, 0.059, 106], [760, 57, 0.091, 166]],
+        cube:    [[1200, 25, 0.074], [300, 191, 0.108, 17, 900]],
+        lock:    [[560, 130, 0.098, 0, 1080], [880, 97, 0.055, 72]],
+        konami:  [523, 659, 784, 1047, 1319].map(function (hz, i) { return [hz, 110, 0.073, i * 140, hz, 'square']; }),
+        nerv:    [880, 622, 880, 622].map(function (hz, i) { return [hz, 160, 0.102, i * 220, hz, 'sawtooth']; }),
+        nervBass: [[110, 700, 0.14, 0, 55, 'sawtooth']]
+    };
+
+    var ctx = null;
+    var limiter = null;
+    var volume = null;
+    var spin = null;
+    var noiseBuffer = null;
+    var charge = null;
+    var pending = null;
+    var timer = null;
+    var lastPlayed = Object.create(null);
+
+    function getVolume() {
         var v = global.__aeSoundVolume;
-        return (typeof v === 'number' && v >= 0 && v <= 1) ? v : 1;
+        return Number.isFinite(v) ? Math.min(1, Math.max(0, v)) : 1;
     }
 
-    // 统一音效入口：type 为 _soundDef 的键名，未知类型回退到 'soft'，静默失败。
-    function aeBeep(type) {
+    // 所有短音、导航风声和蓄力音都经过同一音量节点。静音后新声音使用独立的输出，
+    // 已排程的尾音留在原来的静音节点上。
+    function setSoundVolume(value) {
+        global.__aeSoundVolume = Number.isFinite(value) ? Math.max(0, Math.min(1, value)) : 1;
+        var level = getVolume();
+        if (!level) {
+            clearTimeout(timer);
+            timer = pending = null;
+            lastPlayed = Object.create(null);
+            aeChargeStop();
+            aeCubeSpinStop();
+        }
+        if (!volume) return;
         try {
-            var volMul = _getVol();
-            if (volMul === 0) return;
-            // 取消待播放的按钮 tick：具体音效优先，避免叠加
-            if (_btnTickTimer) { clearTimeout(_btnTickTimer); _btnTickTimer = null; }
-            var def = _soundDef[type || 'soft'] || _soundDef.soft;
-            var ctx = _getAudioCtx();
-            var vol = def.vol * volMul;
+            volume.gain.setTargetAtTime(level, ctx.currentTime, 0.004);
+        } catch (_) {}
+        if (!level) limiter = volume = null;
+    }
+    global.AEShared.setSoundVolume = setSoundVolume;
 
-            if (def.slide) {
-                // 单振荡器频率滑动（开合弹窗 / 发送消息）
-                var t = ctx.currentTime;
-                var osc = ctx.createOscillator();
-                var gain = ctx.createGain();
-                osc.type = def.wave;
-                osc.frequency.setValueAtTime(def.freqs[0], t);
-                osc.frequency.linearRampToValueAtTime(def.freqs[def.freqs.length - 1], t + def.dur);
-                gain.gain.setValueAtTime(vol, t);
-                gain.gain.exponentialRampToValueAtTime(0.001, t + def.dur);
-                osc.connect(gain);
-                gain.connect(_getMaster());
-                osc.start(t);
-                osc.stop(t + def.dur);
-            } else {
-                // 逐频率连响（提示 / 成功 / 错误 / 开关）
-                for (var i = 0; i < def.freqs.length; i++) {
-                    var ti = ctx.currentTime + i * (def.dur + def.gap);
-                    var osc2 = ctx.createOscillator();
-                    var gain2 = ctx.createGain();
-                    osc2.type = def.wave;
-                    osc2.frequency.value = def.freqs[i];
-                    gain2.gain.setValueAtTime(vol, ti);
-                    gain2.gain.exponentialRampToValueAtTime(0.001, ti + def.dur);
-                    osc2.connect(gain2);
-                    gain2.connect(_getMaster());
-                    // 效果：启用混响/延迟的音效（如 done）同步送入对应效果节点，其余音效不受影响
-                    if (def.reverb) gain2.connect(_getReverb().input);
-                    if (def.delay) gain2.connect(_getDelay().input);
-                    osc2.start(ti);
-                    osc2.stop(ti + def.dur);
+    function getContext() {
+        if (!ctx || ctx.state === 'closed') {
+            ctx = new (global.AudioContext || global.webkitAudioContext)();
+            limiter = volume = spin = charge = noiseBuffer = null;
+            lastPlayed = Object.create(null);
+            ctx.onstatechange = function () {
+                if (this === ctx && ctx.state === 'running' && pending && !timer) {
+                    if (Date.now() - pending.at < 250) flush();
+                    else pending = null;
                 }
-            }
+            };
+        }
+        if (ctx.state === 'suspended') {
+            var resume = ctx.resume();
+            if (resume) resume.catch(function () {});
+        }
+        return ctx;
+    }
+
+    function master() {
+        if (limiter) return limiter;
+        // 静态软限幅：正常幅度保持单位增益，叠加超过 0.4 的部分平滑压缩。
+        var curve = new Float32Array(1025);
+        for (var i = 0; i < curve.length; i++) {
+            var x = 2 * i / (curve.length - 1) - 1;
+            curve[i] = Math.abs(x) <= 0.4 ? x : Math.sign(x) * (0.4 + 0.3 * Math.tanh((Math.abs(x) - 0.4) / 0.3));
+        }
+        var shaper = ctx.createWaveShaper();
+        shaper.curve = curve;
+        volume = ctx.createGain();
+        volume.gain.value = getVolume();
+        shaper.connect(volume);
+        volume.connect(ctx.destination);
+        limiter = shaper;
+        return limiter;
+    }
+
+    function playTone(base, tone) {
+        var [hz, ms, peak, offset = 0, endHz = hz, wave = 'sine'] = tone;
+        var start = base + offset / 1000;
+        var dur = ms / 1000;
+        var osc = ctx.createOscillator();
+        var gain = ctx.createGain();
+        osc.type = wave;
+        osc.frequency.setValueAtTime(hz, start);
+        if (endHz !== hz) osc.frequency.exponentialRampToValueAtTime(endHz, start + dur * 0.63);
+        gain.gain.setValueAtTime(0, start);
+        gain.gain.linearRampToValueAtTime(peak, start + Math.min(0.006, dur * 0.07));
+        gain.gain.exponentialRampToValueAtTime(peak * 0.012, start + dur * 0.89);
+        gain.gain.linearRampToValueAtTime(0, start + dur);
+        osc.connect(gain);
+        gain.connect(master());
+        osc.start(start);
+        osc.stop(start + dur);
+    }
+
+    // 捕获阶段的控件反馈和业务层的结果共用一个短窗口。高优先级提示可覆盖低优先级反馈。
+    var priorities = {
+        tick: 0, tab: 1, select: 1, toggle: 1, on: 1, off: 1,
+        slot: 3, enter: 3, back: 3, send: 3, stop: 3, cube: 3, lock: 3,
+        success: 4, done: 5, receive: 6, warn: 7, error: 8, danger: 9, nerv: 10, konami: 10
+    };
+    function flush() {
+        timer = null;
+        if (!pending || ctx.state === 'suspended') return;
+        var type = pending.type;
+        var gap = pending.priority >= 4 ? 260 : (type === 'info' ? 180 : 48);
+        pending = null;
+        if (!getVolume() || ctx.state === 'closed' || Date.now() - lastPlayed[type] < gap) return;
+        try {
+            var start = ctx.currentTime;
+            sounds[type].forEach(function (tone) { playTone(start, tone); });
+            lastPlayed[type] = Date.now();
         } catch (_) {}
     }
+
+    function aeBeep(type, reason) {
+        try {
+            if (!getVolume()) return;
+            if (!Object.prototype.hasOwnProperty.call(sounds, type)) type = 'soft';
+            // 手动停止和紧随其后的空闲回执合并，其他任务的完成提示独立保留。
+            if (type === 'done' && reason === 'stop' &&
+                    ((pending && pending.type === 'stop') || Date.now() - lastPlayed.stop < 500)) return;
+            var audio = getContext();
+            // 警报低音与高音是同一效果的两层。
+            if (type === 'nervBass') {
+                if (audio.state === 'running') playTone(audio.currentTime, sounds.nervBass[0]);
+                return;
+            }
+            var priority = priorities[type] ?? 2;
+            if (pending && pending.priority > priority && (timer || Date.now() - pending.at < 250)) return;
+            pending = { type: type, priority: priority, at: Date.now() };
+            if (!timer) timer = setTimeout(flush, 18);
+        } catch (_) {}
+    }
+
     global.aeBeep = aeBeep;
+    global.aeSlotSpin = function () { aeBeep('slot'); };
+    global.aeCubeOpen = function () { aeBeep('cube'); };
+    global.aeCubeEnter = function () { aeBeep('lock'); };
 
-    // 老虎机滚动音效：快速短促的 blip 序列，逐渐减速，最后一响稍重表示落定。
-    // 用于思考等级 / 权限等级的点击循环切换。
-    function aeSlotSpin() {
-        try {
-            var volMul = _getVol();
-            if (volMul === 0) return;
-            if (_btnTickTimer) { clearTimeout(_btnTickTimer); _btnTickTimer = null; }
-            var ctx = _getAudioCtx();
-            var vol = 0.10 * volMul;
-            var dur = 0.015;
-            var gaps = [0.025, 0.03, 0.04, 0.05, 0.07];
-            var t = ctx.currentTime;
-            for (var i = 0; i <= gaps.length; i++) {
-                var ti = t;
-                var osc = ctx.createOscillator();
-                var gain = ctx.createGain();
-                osc.type = 'sine';
-                osc.frequency.value = 900;
-                gain.gain.setValueAtTime(i === gaps.length ? vol * 1.5 : vol, ti);
-                gain.gain.exponentialRampToValueAtTime(0.001, ti + dur);
-                osc.connect(gain);
-                gain.connect(_getMaster());
-                osc.start(ti);
-                osc.stop(ti + dur);
-                if (i < gaps.length) t += gaps[i] + dur;
-            }
-        } catch (_) {}
-    }
-    global.aeSlotSpin = aeSlotSpin;
-
-    // Cube 导航开启音效：短促激活 click + 上升扫频，营造科技 portal 开启感。
-    function aeCubeOpen() {
-        try {
-            var volMul = _getVol();
-            if (volMul === 0) return;
-            if (_btnTickTimer) { clearTimeout(_btnTickTimer); _btnTickTimer = null; }
-            var ctx = _getAudioCtx();
-            var t = ctx.currentTime;
-            // 激活 click
-            var osc1 = ctx.createOscillator();
-            var gain1 = ctx.createGain();
-            osc1.type = 'sine';
-            osc1.frequency.value = 1200;
-            gain1.gain.setValueAtTime(0.10 * volMul, t);
-            gain1.gain.exponentialRampToValueAtTime(0.001, t + 0.02);
-            osc1.connect(gain1);
-            gain1.connect(_getMaster());
-            osc1.start(t);
-            osc1.stop(t + 0.02);
-            // 上升扫频
-            var osc2 = ctx.createOscillator();
-            var gain2 = ctx.createGain();
-            osc2.type = 'sine';
-            osc2.frequency.setValueAtTime(300, t + 0.02);
-            osc2.frequency.exponentialRampToValueAtTime(900, t + 0.20);
-            gain2.gain.setValueAtTime(0.15 * volMul, t + 0.02);
-            gain2.gain.exponentialRampToValueAtTime(0.001, t + 0.20);
-            osc2.connect(gain2);
-            gain2.connect(_getMaster());
-            osc2.start(t + 0.02);
-            osc2.stop(t + 0.20);
-        } catch (_) {}
-    }
-    global.aeCubeOpen = aeCubeOpen;
-
-    // Cube 旋转风声：白噪声 -> 带通滤波器 -> 增益，速度越快风声越大越高。
-    var _spinNoise = null, _spinFilter = null, _spinGain = null;
-    var _noiseBuffer = null;
-    var SPIN_SPEED_MAX = 200;
-
-    function _getNoiseBuffer() {
-        if (_noiseBuffer) return _noiseBuffer;
-        var ctx = _getAudioCtx();
-        var len = ctx.sampleRate * 2;
-        _noiseBuffer = ctx.createBuffer(1, len, ctx.sampleRate);
-        var data = _noiseBuffer.getChannelData(0);
-        for (var i = 0; i < len; i++) data[i] = Math.random() * 2 - 1;
-        return _noiseBuffer;
+    // 持续音源按音频时钟淡出并停止，不依赖后台面板的计时器。
+    function stopLoop(loop) {
+        if (!loop) return;
+        try { loop.gain.gain.setTargetAtTime(0, ctx.currentTime, 0.018); } catch (_) {}
+        try { loop.source.stop(ctx.currentTime + 0.1); } catch (_) {}
     }
 
     function aeCubeSpinStart() {
         try {
-            if (_spinNoise) return;
-            var volMul = _getVol();
-            if (volMul === 0) return;
-            var ctx = _getAudioCtx();
-            _spinNoise = ctx.createBufferSource();
-            _spinNoise.buffer = _getNoiseBuffer();
-            _spinNoise.loop = true;
-            _spinFilter = ctx.createBiquadFilter();
-            _spinFilter.type = 'lowpass';
-            _spinFilter.frequency.value = 200;
-            _spinFilter.Q.value = 1.0;
-            _spinGain = ctx.createGain();
-            _spinGain.gain.value = 0;
-            _spinNoise.connect(_spinFilter);
-            _spinFilter.connect(_spinGain);
-            _spinGain.connect(_getMaster());
-            _spinNoise.start();
+            if (!getVolume()) return;
+            getContext();
+            if (spin) return;
+            if (!noiseBuffer) {
+                noiseBuffer = ctx.createBuffer(1, ctx.sampleRate * 2, ctx.sampleRate);
+                var data = noiseBuffer.getChannelData(0);
+                for (var i = 0; i < data.length; i++) data[i] = Math.random() * 2 - 1;
+            }
+            var source = ctx.createBufferSource();
+            source.buffer = noiseBuffer;
+            source.loop = true;
+            var filter = ctx.createBiquadFilter();
+            filter.type = 'lowpass';
+            filter.frequency.value = 200;
+            var gain = ctx.createGain();
+            gain.gain.value = 0;
+            source.connect(filter);
+            filter.connect(gain);
+            gain.connect(master());
+            source.start();
+            spin = { source: source, filter: filter, gain: gain };
         } catch (_) {}
     }
 
     function aeCubeSpinUpdate(speed) {
+        if (!spin) return;
         try {
-            if (!_spinNoise || !_spinGain || !_spinFilter) return;
-            var volMul = _getVol();
-            if (volMul === 0) return;
-            var ratio = Math.min(speed / SPIN_SPEED_MAX, 1);
-            var ctx = _getAudioCtx();
+            var ratio = Math.max(0, Math.min(speed / 200, 1));
             var t = ctx.currentTime;
-            // 风声：低通截止频率随速度上移（200->600Hz），Q 略降使高速更开阔
-            _spinGain.gain.setTargetAtTime(ratio * 0.12 * volMul, t, 0.06);
-            _spinFilter.frequency.setTargetAtTime(200 + ratio * 400, t, 0.06);
-            _spinFilter.Q.setTargetAtTime(1.0 - ratio * 0.4, t, 0.06);
+            spin.gain.gain.setTargetAtTime(ratio * 0.12, t, 0.06);
+            spin.filter.frequency.setTargetAtTime(200 + ratio * 400, t, 0.06);
+            spin.filter.Q.setTargetAtTime(1 - ratio * 0.4, t, 0.06);
         } catch (_) {}
     }
 
     function aeCubeSpinStop() {
-        try {
-            if (!_spinNoise) return;
-            var ctx = _getAudioCtx();
-            _spinGain.gain.setTargetAtTime(0, ctx.currentTime, 0.04);
-            var src = _spinNoise;
-            setTimeout(function () {
-                try { src.stop(); } catch (_) {}
-            }, 120);
-            _spinNoise = null;
-            _spinFilter = null;
-            _spinGain = null;
-        } catch (_) {}
+        stopLoop(spin);
+        spin = null;
     }
-
-    // Cube 点击面进入模块音效：上升扫频 + 短促定音，"锁定目标"感。
-    function aeCubeEnter() {
-        try {
-            var volMul = _getVol();
-            if (volMul === 0) return;
-            if (_btnTickTimer) { clearTimeout(_btnTickTimer); _btnTickTimer = null; }
-            var ctx = _getAudioCtx();
-            var t = ctx.currentTime;
-            // 上升扫频
-            var osc1 = ctx.createOscillator();
-            var gain1 = ctx.createGain();
-            osc1.type = 'sine';
-            osc1.frequency.setValueAtTime(600, t);
-            osc1.frequency.exponentialRampToValueAtTime(1200, t + 0.12);
-            gain1.gain.setValueAtTime(0.12 * volMul, t);
-            gain1.gain.exponentialRampToValueAtTime(0.001, t + 0.15);
-            osc1.connect(gain1);
-            gain1.connect(_getMaster());
-            osc1.start(t);
-            osc1.stop(t + 0.15);
-        } catch (_) {}
-    }
-    global.aeCubeEnter = aeCubeEnter;
     global.aeCubeSpinStart = aeCubeSpinStart;
     global.aeCubeSpinUpdate = aeCubeSpinUpdate;
     global.aeCubeSpinStop = aeCubeSpinStop;
 
-    // 音量蓄力音效：长按音量标识时的持续上升音。
-    // 音量随蓄力进度 c(0~1) 越来越大、音高越来越高，形成"越蓄越强"的蓄力感。
-    var _charge = null;
     function aeChargeStart() {
         try {
-            if (_charge) return;
-            var volMul = _getVol();
-            if (volMul === 0) return;
-            var ctx = _getAudioCtx();
-            var osc = ctx.createOscillator();
-            osc.type = 'sine';
-            osc.frequency.value = 260;
+            if (!getVolume()) return;
+            getContext();
+            if (charge) return;
+            var source = ctx.createOscillator();
+            source.frequency.value = 260;
             var gain = ctx.createGain();
-            gain.gain.value = 0.0001;
-            osc.connect(gain);
-            gain.connect(_getMaster());
-            osc.start();
-            _charge = { osc: osc, gain: gain, ctx: ctx };
+            gain.gain.value = 0;
+            source.connect(gain);
+            gain.connect(master());
+            source.start();
+            charge = { source: source, gain: gain };
         } catch (_) {}
     }
 
     function aeChargeUpdate(c) {
+        if (!charge) return;
         try {
-            if (!_charge) return;
-            var volMul = _getVol();
-            var t = _charge.ctx.currentTime;
-            // 音量随蓄力平方增长（越到后面越响），音高同步上升
-            _charge.gain.gain.setTargetAtTime(0.0001 + c * c * 0.20 * volMul, t, 0.04);
-            _charge.osc.frequency.setTargetAtTime(260 + c * 320, t, 0.06);
+            var t = ctx.currentTime;
+            charge.gain.gain.setTargetAtTime(c * c * 0.109, t, 0.04);
+            charge.source.frequency.setTargetAtTime(260 + c * 320, t, 0.06);
         } catch (_) {}
     }
 
     function aeChargeStop() {
-        try {
-            if (!_charge) return;
-            var t = _charge.ctx.currentTime;
-            _charge.gain.gain.setTargetAtTime(0.0001, t, 0.03);
-            var o = _charge.osc;
-            setTimeout(function () { try { o.stop(); } catch (_) {} }, 120);
-            _charge = null;
-        } catch (_) {}
+        stopLoop(charge);
+        charge = null;
     }
     global.aeChargeStart = aeChargeStart;
     global.aeChargeUpdate = aeChargeUpdate;
     global.aeChargeStop = aeChargeStop;
 
-    // 全局面板按钮点击音效：超短轻触，静默失败
-    // 延迟 15ms 播放：若期间 aeBeep() 被调用（按钮触发了更具体的音效），
-    // 则取消 tick，避免两个音效叠加。
-    var _btnTickTimer = null;
-    function _btnTick() {
-        if (_btnTickTimer) return;
-        _btnTickTimer = setTimeout(function () {
-            _btnTickTimer = null;
-            try {
-                var volMul = _getVol();
-                if (volMul === 0) return;
-                var ctx = _getAudioCtx();
-                var osc = ctx.createOscillator();
-                var gain = ctx.createGain();
-                osc.type = 'sine';
-                osc.frequency.value = 1200;
-                gain.gain.setValueAtTime(0.08 * volMul, ctx.currentTime);
-                gain.gain.exponentialRampToValueAtTime(0.001, ctx.currentTime + 0.03);
-                osc.connect(gain);
-                gain.connect(_getMaster());
-                osc.start(ctx.currentTime);
-                osc.stop(ctx.currentTime + 0.03);
-            } catch (_) {}
-        }, 15);
+    var tabs = '[role="tab"], [data-tab], [data-subtab], .ae-tab-btn, .preview-tab, .st-mp-chip';
+    var rows = [
+        '[role="option"]', '.session-menu-item', '.qb-item', '.qb-folder-row', '.ng-canvas-row',
+        '.tree-recent-row', '.tree-file-row', '.tree-folder-row', '.assets-tree-row', '.shader-library-item',
+        '.team-board-row', '.team-file-row', '.memory-link-tag', '.custom-theme-scheme-card'
+    ].join(',');
+    var clickable = [
+        tabs, rows, 'button', 'a', 'input[type="button"]', 'input[type="submit"]', 'summary',
+        '.btn', '[role="button"]', '[role="menuitem"]', '[role="switch"]', '[aria-expanded]', '[aria-pressed]',
+        '.context-menu-item', '.ng-menu-item', '.qb-ctx-item', '.assets-context-item', '.provider-context-item',
+        '.dspet-context-menu-item', '.provider-row-card', '.editor-section-title.collapsible', '.mgmt-status-clickable',
+        '.memory-row-header', '.ae-agent-file-chip-close', '.ae-agent-path', '.ext-log-row', '.ae-api-cat-header',
+        '.ng-result-prev', '.ng-result-next', '.assets-row-act', '.assets-path-copy', 'th.sortable',
+        '.tree-block-icon.clean-icon', '.hud-all-clear'
+    ].join(',');
+    function disabled(el) {
+        return el.disabled || el.closest(':disabled, [aria-disabled="true"], .disabled, .is-disabled, .ng-menu-disabled');
     }
 
     document.addEventListener('click', function (e) {
-        var el = e.target;
-        if (!el || !el.tagName || typeof el.closest !== 'function') return;
-        // 用 closest 向上查找：点击卡片的子元素（标题/描述等）也能命中
-        var clickable = el.closest(
-            'button, a, input[type="button"], input[type="submit"], ' +
-            '.btn, .context-menu-item, .module-card, [role="button"], ' +
-            '.ng-menu-item, .session-menu-item, .qb-item, .qb-folder-row'
-        );
-        if (clickable) _btnTick();
+        var target = e.target;
+        if (e.isTrusted === false || !target || !target.closest) return;
+        // 下拉、抽屉和模块导航在实际生效的入口发声，拖动分隔条产生的 click 不参与。
+        if (target.closest('textarea, select, [contenteditable="true"], .cs-btn, .drawer-toggle, .module-card, .cube-nav-arrow, #backToHomeBtn, #globalSoundVolumeIndicator')) return;
+        var el = target.closest(clickable);
+        if (!el || disabled(el) || (target.tagName === 'INPUT' && target !== el)) return;
+        if (el.closest(tabs) === el) {
+            if (el.closest('.active, .is-active, .qb-tab-active, [aria-selected="true"]') !== el) aeBeep('tab');
+        } else if (el.tagName === 'SUMMARY') {
+            aeBeep(el.parentNode && el.parentNode.open ? 'close' : 'open');
+        } else if (el.classList.contains('ae-toast-close') || el.classList.contains('notice-close')) {
+            aeBeep('close');
+        } else if (el.getAttribute('aria-expanded') !== null) {
+            aeBeep(el.getAttribute('aria-expanded') === 'true' ? 'close' : 'open');
+        } else if (el.getAttribute('aria-pressed') !== null || el.getAttribute('aria-checked') !== null) {
+            aeBeep(el.getAttribute('aria-pressed') === 'true' || el.getAttribute('aria-checked') === 'true' ? 'off' : 'on');
+        } else if (el.classList.contains('ae-agent-file-chip-close')) {
+            aeBeep('off');
+        } else if (el.closest(rows) === el) {
+            aeBeep('select');
+        } else if (el.classList.contains('provider-row-card')) {
+            aeBeep('open');
+        } else {
+            aeBeep('tick');
+        }
     }, true);
 
-    // 全局开关切换音效：监听 .switch-input 复选框的 change 事件，静默失败
     document.addEventListener('change', function (e) {
         var el = e.target;
-        if (!el || el.tagName.toLowerCase() !== 'input' || el.type !== 'checkbox') return;
-        if (el.classList && el.classList.contains('switch-input')) {
-            aeBeep('toggle');
-        }
+        if (e.isTrusted === false || !el || !el.closest || disabled(el) || el.id === 'globalSoundVolume') return;
+        if (el.tagName === 'SELECT') aeBeep('select');
+        if (el.tagName !== 'INPUT') return;
+        if (el.type === 'checkbox') aeBeep(el.checked ? 'on' : 'off');
+        if ((el.type === 'radio' && el.checked) || el.type === 'range' || el.type === 'color') aeBeep('select');
     }, true);
 })(window);

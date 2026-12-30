@@ -20,6 +20,8 @@
     // v1 文件（只有 additions/version:1）按空表迁移，不丢增补。
     var _newTypes = null;
     var _overrides = null;
+    var _loadedPath = '';
+    var _loadVersion = 0;
     var _loadPromise = null;    // 加载 Promise（in-flight 复用——见 _load 竞态注记）
     // 三态读的「读失败态」——readFileResult/存在性复核判定为通道故障（拿不到，
     // 而非文件不存在）时置位；此后 _persist 拒绝一切覆盖写，防「读不出的盘上增补被空表
@@ -46,7 +48,7 @@
     // CHANNEL_FAILURE/REJECTED/通道异常/无法判定 → 读失败态（拒覆盖写）。
     // readFile 把「文件不存在」与「通道故障」都折叠成 null，JSON.parse(null)
     // 不抛 → 空表 + _loadPromise 固化 → 下次落表整包覆写盘上既有增补（无备份）。
-    function _readFileTriState(p) {
+    async function _readFileTriState(p) {
         if (global.AEFS && typeof global.AEFS.readFileResult === 'function') {
             return global.AEFS.readFileResult(p).then(function (r) {
                 if (r && r.ok === true) return { status: 'ok', content: r.data };
@@ -79,75 +81,15 @@
         }, function (e) { return { status: 'failed', message: (e && e.message) || String(e) }; });
     }
 
-    // 解析失败：先把损坏原件改名备份（.corrupt-<时间戳>）再当空表——保留原文件证据，
-    // 后续写盘不再裸覆盖原件（对齐 petSettings._backupCorruptFile）
-    function _backupCorruptFile(p) {
-        if (!global.AEFS || typeof global.AEFS.renameFile !== 'function') return Promise.resolve(false);
-        var bakPath = p + '.corrupt-' + Date.now();
-        return global.AEFS.renameFile(p, bakPath).then(function (ok) {
-            if (ok) {
-                try { console.warn('[userTable] 增补表 JSON 损坏，原件已备份到: ' + bakPath); } catch (_) {}
-            }
-            return !!ok;
-        }, function () { return false; });
+    async function _backupCorruptFile(p, raw) {
+        var path = p + '.corrupt-' + Date.now() + '-' + Math.random().toString(36).slice(2);
+        try { return await global.AEFS.writeFile(path, raw, { exclusive: true }) === true; }
+        catch (_) { return false; }
     }
 
-    // 原子写：先写 <file>.tmp 再 rename 到正式名（定稿形态，同源对齐
-    // sessionStore._atomicWriteJson / petSettings._atomicWriteFile）——写盘瞬间崩溃不再
-    // 留下半截 JSON；renameFile 不可用（旧 mock/降级 AEFS）回退直写，无原子写保护
-    function _atomicWriteFile(filePath, content) {
-        if (typeof global.AEFS.renameFile !== 'function') {
-            return Promise.resolve(global.AEFS.writeFile(filePath, content)).then(function (ok) {
-                return ok !== false;
-            }, function () { return false; });
-        }
-        var tmpPath = filePath + '.tmp';
-        var _inRetry = false;
-        var _recoverySeq = 0;
-        function _nextRecoveryPath() {
-            _recoverySeq = (_recoverySeq + 1) % 1000000000;
-            return filePath + '.recovery-' + Date.now() + '-' + _recoverySeq;
-        }
-        function _cleanupTmp() {
-            try { if (global.AEFS.deleteFile) global.AEFS.deleteFile(tmpPath).catch(function () {}); } catch (_) {}
-        }
-        // rename 失败兜底：tmp 是新内容唯一副本，绝不清理——改名 .recovery- 留存；
-        // 挪到旁路的旧正式文件尽力放回原位（放回失败则旧内容留在旁路名下）
-        function _preserveBothCopies(asidePath, movedOk) {
-            var keepPath = _nextRecoveryPath();
-            var park = global.AEFS.renameFile(tmpPath, keepPath).catch(function () {});
-            var restore = movedOk ? global.AEFS.renameFile(asidePath, filePath).catch(function () {}) : null;
-            return Promise.all([park, restore || Promise.resolve()]).then(function () { return false; });
-        }
-        return global.AEFS.writeFile(tmpPath, content).then(function (writeOk) {
-            if (!writeOk) { _cleanupTmp(); return false; }
-            return global.AEFS.renameFile(tmpPath, filePath).then(function (renameOk) {
-                if (renameOk) return true;
-                var recheck = (typeof global.AEFS.exists === 'function')
-                    ? global.AEFS.exists(tmpPath) : Promise.resolve(true);
-                return recheck.then(function (tmpAlive) {
-                    if (!tmpAlive) return false;
-                    var asidePath = _nextRecoveryPath();
-                    _inRetry = true;
-                    var moveAside = global.AEFS.renameFile(filePath, asidePath).then(function (ok) { return ok; },
-                        function () { return false; });
-                    return moveAside.then(function (movedOk) {
-                        return global.AEFS.renameFile(tmpPath, filePath).then(function (retryOk) {
-                            if (!retryOk) return _preserveBothCopies(asidePath, movedOk);
-                            if (movedOk && global.AEFS.deleteFile) {
-                                try { global.AEFS.deleteFile(asidePath).catch(function () {}); } catch (_) {}
-                            }
-                            return true;
-                        }, function () {
-                            return _preserveBothCopies(asidePath, movedOk);
-                        });
-                    });
-                });
-            });
-        }).catch(function () {
-            if (!_inRetry) _cleanupTmp();
-            return false;
-        });
+    async function _atomicWriteFile(filePath, content) {
+        try { return await global.AEFS.writeFile(filePath, content, { atomic: true }) === true; }
+        catch (_) { return false; }
     }
 
     // 懒加载 + 冷启动合并（模块 init 发起；加载窗口内 seed-only = 更严，安全方向）。
@@ -179,48 +121,64 @@
     }
 
     function _load() {
-        if (_loadPromise) return _loadPromise;
-        _emptyAll();
         var p = _tablePath();
+        if (_loadPromise && p === _loadedPath) return _loadPromise;
+        if (_loadPromise) {
+            _loadPromise = null;
+            _emptyAll();
+            _applyLive();
+        }
+        _loadedPath = p;
+        var version = ++_loadVersion;
+        _emptyAll();
         if (!p || !global.AEFS || (typeof global.AEFS.readFile !== 'function' &&
                 typeof global.AEFS.readFileResult !== 'function')) {
             return Promise.resolve(_additions);
         }
-        _loadPromise = new Promise(function (resolve) {
-            _readFileTriState(p).then(function (res) {
-                if (res.status === 'failed') {
-                    // 通道故障：不 applyLive（盘上增补未知，保持 seed-only 更严方向）、
-                    // 不固化 Promise（清除后下次调用可重试）、置读失败态拒写
-                    _readFailed = true;
-                    _readFailMsg = res.message;
-                    try {
-                        console.warn('[userTable] 增补表读取失败（' + res.message
-                            + '），进入保护态：拒绝覆盖写盘，原文件保留: ' + p);
-                    } catch (_) {}
-                    _loadPromise = null;
-                    resolve(_additions);
-                    return;
+        function isCurrent() {
+            if (_loadVersion !== version) return false;
+            if (_tablePath() === p) return true;
+            _loadPromise = null;
+            return false;
+        }
+        function failRead(message) {
+            if (!isCurrent()) return _additions;
+            _readFailed = true;
+            _readFailMsg = message;
+            _loadPromise = null;
+            try {
+                console.warn('[userTable] 增补表读取失败（' + message
+                    + '），进入保护态：拒绝覆盖写盘，原文件保留: ' + p);
+            } catch (_) {}
+            return _additions;
+        }
+        _loadPromise = _readFileTriState(p).then(async function (res) {
+            if (!isCurrent()) return _additions;
+            if (res.status === 'failed') return failRead(res.message);
+            _emptyAll();
+            if (res.status === 'ok' && res.content) {
+                var data;
+                try {
+                    data = JSON.parse(res.content);
+                } catch (_) {
+                    // 备份也会改变目录内容，完成前不允许清空或覆盖原件。
+                    var backedUp = await _backupCorruptFile(p, res.content);
+                    if (!isCurrent()) return _additions;
+                    if (!backedUp) return failRead('增补表损坏且无法备份');
                 }
-                _readFailed = false;
-                _readFailMsg = '';
-                _emptyAll();
-                if (res.status === 'ok' && res.content) {
-                    try {
-                        var data = JSON.parse(res.content);
-                        if (data && typeof data === 'object') {
-                            // v1（仅 additions）向前兼容：缺 newTypes/overrides 按空表
-                            _copyBucket(data.additions, _additions);
-                            _copyBucket(data.newTypes, _newTypes);
-                            _copyBucket(data.overrides, _overrides);
-                        }
-                    } catch (_) {
-                        // 损坏：备份原件后按空表继续（写盘不受阻——证据已在备份中）
-                        _backupCorruptFile(p);
-                    }
+                if (data && typeof data === 'object') {
+                    // v1（仅 additions）向前兼容：缺 newTypes/overrides 按空表
+                    _copyBucket(data.additions, _additions);
+                    _copyBucket(data.newTypes, _newTypes);
+                    _copyBucket(data.overrides, _overrides);
                 }
-                _applyLive();
-                resolve(_additions);
-            });
+            }
+            _readFailed = false;
+            _readFailMsg = '';
+            _applyLive();
+            return _additions;
+        }).catch(function (e) {
+            return failRead((e && e.message) || String(e));
         });
         return _loadPromise;
     }
@@ -258,11 +216,14 @@
     }
 
     // _persist 唯一出口——读失败态/路径未就绪一律拒写（返回 false）；成功路径
-    // 走 .tmp → rename 原子写，写盘瞬间崩溃不留半截 JSON（避免下次启动解析损坏再丢表）
+    function _tableChanged() {
+        return { ok: false, code: 'WRITE_FAILED', message: '数据目录已变化，请重新加载增补表后重试' };
+    }
+
     function _persist() {
         return new Promise(function (resolve) {
             var p = _tablePath();
-            if (!p || !global.AEFS || typeof global.AEFS.writeFile !== 'function') {
+            if (!p || p !== _loadedPath || !_loadPromise || !global.AEFS || typeof global.AEFS.writeFile !== 'function') {
                 resolve(false); return;
             }
             if (_readFailed) {
@@ -439,17 +400,20 @@
     // 读失败态拒落表（不得基于空占位表改内存态）；写盘失败回滚内存增补并
     // 不 applyLive——内存态不得领先磁盘（否则门即时放行而重启后条目消失＝假成功）
     function add(proposal, reviewMeta) {
-        var pc = precheck(proposal);
-        if (!pc.ok) return Promise.resolve(pc);
         var p = proposal;
-        return _load().then(function () {
+        var load = _load();
+        var version = _loadVersion;
+        return load.then(function () {
+            if (_loadVersion !== version || _loadedPath !== _tablePath()) return _tableChanged();
             if (_readFailed) {
                 return { ok: false, code: 'READ_FAILED', message: '增补表读取失败（' + _readFailMsg
                     + '），已拒绝写盘以免覆盖盘上既有增补；请稍后重试' };
             }
+            var pc = precheck(p);
+            if (!pc.ok) return pc;
             var tn = String(p.typeName), mn = String(p.memberName);
             var kind = pc.kind || 'addition';
-            // 加载后复查（precheck 可能跑在 _load 之前，见竞态注记——盘上已有条目不得重写）
+            // 盘上已存在但未合并的条目同样不得覆盖。
             if (kind === 'override') {
                 if (_overrides[tn] && Object.prototype.hasOwnProperty.call(_overrides[tn], mn)) {
                     return { ok: false, code: 'ALREADY_IN_TABLE', message: '「' + tn + '.' + mn + '」已有用户改写' };
@@ -485,6 +449,7 @@
                 _additions[tn][mn] = meta;
             }
             return _persist().then(function (ok) {
+                if (_loadVersion !== version || _loadedPath !== _tablePath()) return _tableChanged();
                 if (!ok) {
                     // 回滚（三类一起还原——磁盘未变，内存态不得领先）
                     _restore(snap);
@@ -500,7 +465,10 @@
     // 删除单条：增补条目优先；同时存在用户改写时一并删除（否则删除只删一半，
     // 管理面会显示「删了但行为没变」）
     function remove(typeName, memberName) {
-        return _load().then(function () {
+        var load = _load();
+        var version = _loadVersion;
+        return load.then(function () {
+            if (_loadVersion !== version || _loadedPath !== _tablePath()) return _tableChanged();
             if (_readFailed) {
                 return { ok: false, code: 'READ_FAILED', message: '增补表读取失败（' + _readFailMsg
                     + '），已拒绝写盘；请稍后重试' };
@@ -515,6 +483,7 @@
                 if (_keys(_overrides[typeName]).length === 0) delete _overrides[typeName];
             }
             return _persist().then(function (ok) {
+                if (_loadVersion !== version || _loadedPath !== _tablePath()) return _tableChanged();
                 if (!ok) {
                     // 回滚：磁盘未变，内存态不得显示已删除
                     _restore(snap);
@@ -529,7 +498,10 @@
 
     // 删除整个新增类型（连带其成员增补/改写——类型没了，成员条目无宿主）
     function removeType(typeName) {
-        return _load().then(function () {
+        var load = _load();
+        var version = _loadVersion;
+        return load.then(function () {
+            if (_loadVersion !== version || _loadedPath !== _tablePath()) return _tableChanged();
             if (_readFailed) {
                 return { ok: false, code: 'READ_FAILED', message: '增补表读取失败（' + _readFailMsg + '），已拒绝写盘；请稍后重试' };
             }
@@ -538,6 +510,7 @@
             delete _additions[typeName];
             delete _overrides[typeName];
             return _persist().then(function (ok) {
+                if (_loadVersion !== version || _loadedPath !== _tablePath()) return _tableChanged();
                 if (!ok) {
                     _restore(snap);
                     _applyLive();
@@ -551,7 +524,10 @@
     function _keys(o) { var r = []; for (var k in o) { if (Object.prototype.hasOwnProperty.call(o, k)) r.push(k); } return r; }
 
     function clearAll() {
-        return _load().then(function () {
+        var load = _load();
+        var version = _loadVersion;
+        return load.then(function () {
+            if (_loadVersion !== version || _loadedPath !== _tablePath()) return _tableChanged();
             if (_readFailed) {
                 return { ok: false, code: 'READ_FAILED', message: '增补表读取失败（' + _readFailMsg
                     + '），已拒绝写盘；请稍后重试' };
@@ -559,6 +535,7 @@
             var snap = _snapshot();
             _emptyAll();
             return _persist().then(function (ok) {
+                if (_loadVersion !== version || _loadedPath !== _tablePath()) return _tableChanged();
                 if (!ok) {
                     _restore(snap);   // 回滚：清空未落盘
                     _applyLive();
@@ -604,9 +581,47 @@
         });
     }
 
+    // 读表和回滚按写入顺序执行，防止还原过期快照。
+    var _writeQueue = Promise.resolve();
+    var _writeRevision = 0;
+    var _failedWrites = 0;
+    function _queuedWrite(fn) {
+        return function () {
+            var p = _tablePath();
+            var args = arguments;
+            _writeRevision++;
+            var result = _writeQueue.then(function () {
+                if (p !== _tablePath()) return fn === _persist ? false : _tableChanged();
+                if (fn === _persist) return _loadPromise ? _loadPromise.then(_persist) : false;
+                return fn.apply(null, args);
+            });
+            _writeQueue = result.then(function (r) {
+                if (r === false || r.code === 'READ_FAILED' || r.code === 'WRITE_FAILED') _failedWrites++;
+            }, function () { _failedWrites++; });
+            return result;
+        };
+    }
+
+    async function flushForMigration() {
+        var p = _tablePath();
+        var revision = _writeRevision;
+        var failures = _failedWrites;
+        if (!p) return false;
+        var loading = _load();
+        var version = _loadVersion;
+        try { await Promise.all([loading, _writeQueue]); } catch (_) { return false; }
+        function unchanged() {
+            return p === _tablePath() && p === _loadedPath && version === _loadVersion &&
+                revision === _writeRevision && !!_loadPromise && !_readFailed;
+        }
+        return failures === _failedWrites && unchanged() ? unchanged : false;
+    }
+
     global.AEGate = global.AEGate || {};
     global.AEGate.userTable = {
-        precheck: precheck, add: add, remove: remove, removeType: removeType, clearAll: clearAll,
+        precheck: precheck, add: _queuedWrite(add), remove: _queuedWrite(remove),
+        removeType: _queuedWrite(removeType), clearAll: _queuedWrite(clearAll),
+        flushForMigration: flushForMigration,
         getAdditions: getAdditions, getState: getState, _load: _load,
         // 启动链重放入口：本模块随 scripts.manifest 早于 initDataDir 装载，模块 init 的
         // fire-and-forget _load() 在数据目录未就绪时只能落空（设计：不固化、等下次调用重读）。
@@ -614,7 +629,7 @@
         //（真机实测：Layer.Effects 已收录，重启后仍报「未收录」）。
         load: _load,
         // 测试钩子：_persist 拒写断言（读失败态返回 false）
-        _persist: _persist,
+        _persist: _queuedWrite(_persist),
         _isReadFailed: function () { return _readFailed; }
     };
     _load(); // 冷启动合并（fire-and-forget）

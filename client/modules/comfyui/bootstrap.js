@@ -268,67 +268,22 @@
     async function _pollForResults(service, promptId, timeoutMs) {
         var startTime = Date.now();
         while (Date.now() - startTime < timeoutMs) {
-            try {
-                var history = await service.getHistory(promptId);
-                // history 不存在（prompt 还在队列/执行中）-> 继续轮询
-                if (!history || !history.status) {
-                    await new Promise(function (r) { setTimeout(r, 2000); });
-                    continue;
-                }
-                // 执行失败 -> 提取错误信息并抛出
-                if (history.status.status_str === 'error' || history.status.completed === false) {
-                    var errMsg = 'ComfyUI 执行失败';
-                    var msgs = history.status.messages || [];
-                    for (var mi = 0; mi < msgs.length; mi++) {
-                        if (msgs[mi] && msgs[mi][0] === 'execution_error' && msgs[mi][1]) {
-                            errMsg += ': ' + (msgs[mi][1].exception_message || msgs[mi][1].exception_type || '未知错误');
-                            if (msgs[mi][1].node_type) errMsg += ' (节点: ' + msgs[mi][1].node_type + ')';
-                            break;
-                        }
-                    }
-                    throw new Error(errMsg);
-                }
-                // 成功且有输出 -> 返回 outputs
-                if (history.outputs && Object.keys(history.outputs).length > 0) {
-                    return history.outputs;
-                }
-                // 成功但无输出（罕见，如纯预览节点）-> 返回空对象
-                if (history.status.completed === true) {
-                    return history.outputs || {};
-                }
-            } catch (e) {
-                // 轮询中的执行错误（非网络错误）直接抛出
-                if (e && e.message && e.message.indexOf('ComfyUI 执行失败') >= 0) throw e;
-                // 网络错误继续轮询
+            var state;
+            try { state = _historyOutcome(await service.getHistory(promptId)); }
+            catch (_) { state = null; }
+            if (state && state.status === 'error') {
+                var failure = new Error(state.error);
+                failure.executionFailed = true;
+                throw failure;
             }
+            if (state && state.status === 'done') return state.outputs;
             await new Promise(function (r) { setTimeout(r, 2000); });
         }
-        throw new Error('生成超时（' + Math.round(timeoutMs / 1000) + '秒内未完成）');
+        throw new Error('查询超时（' + Math.round(timeoutMs / 1000) + '秒），任务状态未知');
     }
 
-    /**
-     * 单次状态查询（comfyui_check_status 用）：只查一次 history，立即返回，不阻塞等待。
-     * 返回 { status: 'generating' | 'error' | 'done', outputs, error }。
-     * 单次 fetch 带超时（默认 10s），防止 ComfyUI 历史接口挂起导致工具永久卡住；
-     * 查询失败/超时一律视为仍在生成，由 LLM 稍后再次调用。
-     */
-    async function _queryStatusOnce(service, promptId, timeoutMs) {
-        var history;
-        try {
-            var fetchPromise = service.getHistory(promptId);
-            var timeoutPromise = new Promise(function (_, reject) {
-                setTimeout(function () { reject(new Error('QUERY_TIMEOUT')); }, timeoutMs || 10000);
-            });
-            history = await Promise.race([fetchPromise, timeoutPromise]);
-        } catch (e) {
-            // 查询失败/超时：视为仍在生成，不阻塞
-            return { status: 'generating', outputs: null, error: null };
-        }
-        // history 不存在（prompt 还在队列/执行中）-> 仍在生成
-        if (!history || !history.status) {
-            return { status: 'generating', outputs: null, error: null };
-        }
-        // 执行失败 -> 提取错误信息
+    function _historyOutcome(history) {
+        if (!history || !history.status) return null;
         if (history.status.status_str === 'error' || history.status.completed === false) {
             var errMsg = 'ComfyUI 执行失败';
             var msgs = history.status.messages || [];
@@ -339,17 +294,47 @@
                     break;
                 }
             }
-            return { status: 'error', outputs: null, error: errMsg };
+            return { status: 'error', error: errMsg };
         }
-        // 成功且有输出 -> done
-        if (history.outputs && Object.keys(history.outputs).length > 0) {
-            return { status: 'done', outputs: history.outputs, error: null };
+        if (history.status.completed === true || (history.outputs && Object.keys(history.outputs).length)) {
+            return { status: 'done', outputs: history.outputs || {} };
         }
-        // 成功但无输出（罕见，如纯预览节点）-> done（空输出）
-        if (history.status.completed === true) {
-            return { status: 'done', outputs: history.outputs || {}, error: null };
+        return null;
+    }
+
+    // 历史缺项可能处于排队、执行中或已被清理。只有队列能确认前两种状态。
+    async function _queryStatusOnce(service, promptId, timeoutMs) {
+        var timer;
+        async function lookup() {
+            var state = _historyOutcome(await service.getHistory(promptId));
+            if (state) return state;
+            var queue = await service.getQueue();
+            if (!queue || !Array.isArray(queue.queue_running) || !Array.isArray(queue.queue_pending)) {
+                throw new Error('队列响应无效');
+            }
+            function matches(row) { return Array.isArray(row) && row[1] === promptId; }
+            if (queue.queue_running.some(matches)) return { status: 'generating' };
+            if (queue.queue_pending.some(matches)) return { status: 'queued' };
+            return { status: 'unknown' };
         }
-        return { status: 'generating', outputs: null, error: null };
+        try {
+            return await Promise.race([lookup(), new Promise(function (_, reject) {
+                timer = setTimeout(function () { reject(new Error('查询超时')); }, timeoutMs || 10000);
+            })]);
+        } finally {
+            clearTimeout(timer);
+        }
+    }
+
+    function _statusQueryFailed(promptId, message) {
+        return {
+            success: false,
+            isError: true,
+            content: [{ type: 'text', text: JSON.stringify({
+                success: false, status: 'query_failed', prompt_id: promptId,
+                message: message + '。请用原 prompt_id 稍后重新查询，勿重复提交生成任务。'
+            }) }]
+        };
     }
 
     // ─────────────────────────────────────────────────────────────────────────
@@ -1080,37 +1065,52 @@
         return outputType === 'video' ? base * 3 : base;
     }
 
-    // 同一 promptId 的结果落盘去重——_backgroundPoll（后台轮询）与
-    // comfyui_check_status（LLM 主动查询）双路径可能先后发现同一任务完成并各
-    // 下载落盘一份（双份文件、_pruneResultDir(50) 容量无谓消耗）。首个到达路径
-    // 下载落盘并缓存 promise，另一路径等待/复用同一结果；下载或落盘失败时清除
-    // 标记（不缓存失败），后到路径与后续调用可重试。
-    var _savedPromptOutputs = {};  // promptId → 下载落盘 promise（resolve 已保存路径数组）
+    // 后台轮询与主动查询共享在途下载。已落盘的路径在再次使用前核验。
+    var _savedPromptOutputs = new Map();
+    var _pendingOutputTasks = 0;
+    var _outputRevision = 0;
+
+    // Agent 的一轮对话可以早于后台轮询结束。复制前后同时核对轮询和主动查询触发的下载。
+    function getOutputMigrationGuard() {
+        var revision = _outputRevision;
+        function unchanged() { return !_pendingOutputTasks && revision === _outputRevision; }
+        return unchanged() && unchanged;
+    }
 
     function _pruneSavedPromptOutputs() {
-        var keys = Object.keys(_savedPromptOutputs);
-        if (keys.length <= 200) return;
-        for (var i = 0; i < keys.length - 100; i++) delete _savedPromptOutputs[keys[i]];
+        if (_savedPromptOutputs.size <= 200) return;
+        _savedPromptOutputs.forEach(function (entry, key) {
+            if (!entry.pending && _savedPromptOutputs.size > 100) _savedPromptOutputs.delete(key);
+        });
     }
 
     async function _savePromptOutputs(outputs, service, promptId) {
-        if (promptId && _savedPromptOutputs[promptId]) {
-            return _savedPromptOutputs[promptId];
-        }
-        var promise = (async function () {
-            var downloaded = await _downloadOutputs(outputs, service);
-            var savedPaths = [];
-            for (var si = 0; si < downloaded.length; si++) {
-                savedPaths.push(await _saveResultFile(downloaded[si].blob, downloaded[si].filename, si));
-            }
-            return savedPaths;
-        })();
-        if (promptId) {
-            _savedPromptOutputs[promptId] = promise;
-            promise.catch(function () { delete _savedPromptOutputs[promptId]; });
+        var files = [];
+        Object.keys(outputs).forEach(function (id) {
+            var node = outputs[id] || {};
+            Object.keys(node).forEach(function (key) {
+                if (!Array.isArray(node[key])) return;
+                node[key].forEach(function (item) {
+                    if (item && item.filename) files.push([item.filename, item.subfolder, item.type]);
+                });
+            });
+        });
+        if (!files.length) return [];
+        var endpoint = [service.getHost && service.getHost(), service.getPort && service.getPort()];
+        var key = promptId && JSON.stringify([endpoint, promptId, files]);
+        var entry = (key && _savedPromptOutputs.get(key)) || { paths: [], pending: null };
+        if (entry.pending) return entry.pending;
+        if (key) _savedPromptOutputs.set(key, entry);
+        _pendingOutputTasks++;
+        _outputRevision++;
+        try {
+            entry.pending = _downloadOutputs(files, service, entry.paths);
+            return await entry.pending;
+        } finally {
+            _pendingOutputTasks--;
+            entry.pending = null;
             _pruneSavedPromptOutputs();
         }
-        return promise;
     }
 
     /**
@@ -1125,6 +1125,8 @@
      * 结果注入按它写回**发起的那条 lane**；空串 ⇒ 注入回落当前 lane。
      */
     function _backgroundPoll(service, promptId, modelId, outputType, sessionId, fromExternal, laneId) {
+        _pendingOutputTasks++;
+        _outputRevision++;
         (async function () {
             try {
                 var outputs = await _pollForResults(service, promptId, _bgPollTimeoutMs(outputType));
@@ -1171,41 +1173,68 @@
             } catch (e) {
                 console.error('[ComfyuiBootstrap] background poll error:', e);
                 if (fromExternal) return;   // 外接来源不注入（失败同样不写面板会话）
-                var errText = 'ComfyUI 后台生成失败: ' + (e.message || String(e));
+                var failed = !!(e && e.executionFailed);
+                var errText = (e.message || String(e)) + '（prompt_id=' + promptId + '）'
+                    + (failed ? '' : '。请用原 prompt_id 重新查询结果，勿重复提交。');
                 if (global.AEEngine && global.AEEngine.bridge && typeof global.AEEngine.bridge.injectSystemResult === 'function') {
-                    global.AEEngine.bridge.injectSystemResult('ComfyUI 生成失败', { text: errText }, null, 'user', sessionId, laneId);
+                    global.AEEngine.bridge.injectSystemResult(failed ? 'ComfyUI 生成失败' : 'ComfyUI 结果待核对',
+                        { text: errText }, null, 'user', sessionId, laneId);
                 }
+            } finally {
+                _pendingOutputTasks--;
             }
         })();
     }
 
-    /**
-     * 从 outputs 中提取并下载所有结果文件。
-     */
-    async function _downloadOutputs(outputs, service) {
-        var results = [];
-        var nodeIds = Object.keys(outputs);
-        for (var ni = 0; ni < nodeIds.length; ni++) {
-            var nodeOutput = outputs[nodeIds[ni]];
-            if (!nodeOutput) continue;
-            var keys = Object.keys(nodeOutput);
-            for (var ki = 0; ki < keys.length; ki++) {
-                var arr = nodeOutput[keys[ki]];
-                if (!Array.isArray(arr)) continue;
-                for (var ii = 0; ii < arr.length; ii++) {
-                    if (!arr[ii] || !arr[ii].filename) continue;
-                    var blob = await service.downloadOutput(
-                        arr[ii].filename, arr[ii].subfolder, arr[ii].type
-                    );
-                    results.push({
-                        blob: blob,
-                        filename: arr[ii].filename,
-                        outputType: keys[ki]
-                    });
-                }
+    async function _downloadOutputs(files, service, paths) {
+        var present;
+        if (paths.length) {
+            var shared = global.AEShared;
+            var root = shared.getDataDir().dir;
+            var absolute = paths.map(function (p) {
+                return shared.fromDataRelPath ? shared.fromDataRelPath(root, p) : p;
+            });
+            // 先登记本次读取，再等已经开始的同名删除结束，最后核验真实文件。
+            var names = absolute.map(function (p) { return p.split(/[\\/]/).pop(); });
+            var now = Date.now();
+            names.forEach(function (name) { _recentResultReads.set(name, now); });
+            if (_deletingResult && names.indexOf(_deletingResult.name) >= 0) await _deletingResult.done;
+            present = await global.AEFS.existsBatch(absolute, { preserveUnknown: true });
+            for (var i = 0; i < paths.length; i++) {
+                if (!present || typeof present[i] !== 'boolean') throw new Error('暂时无法核验已保存的生成文件');
             }
         }
-        return results;
+        var written = false;
+        try {
+            for (var j = 0; j < files.length; j++) {
+                if (present && present[j]) continue;
+                var file = files[j];
+                var blob = await service.downloadOutput(file[0], file[1], file[2]);
+                paths[j] = await _saveResultFile(blob, file[0], j);
+                blob = null;
+                written = true;
+            }
+            return paths.slice();
+        } finally {
+            if (written) _scheduleResultPrune();
+        }
+    }
+
+    // 同时只允许一次目录扫描，扫描期间写入的新批次合并到下一次扫描。
+    var _pruningResults = false;
+    var _pruneAgain = false;
+    async function _scheduleResultPrune() {
+        if (_pruningResults) { _pruneAgain = true; return; }
+        _pruningResults = true;
+        try {
+            do {
+                _pruneAgain = false;
+                try { await _pruneResultDir(50); }
+                catch (e) { console.warn('[ComfyUI] 结果目录清理失败', e); }
+            } while (_pruneAgain);
+        } finally {
+            _pruningResults = false;
+        }
     }
 
     /**
@@ -1245,8 +1274,6 @@
         if (filePath && global.AEFS && typeof global.AEFS.writeBlob === 'function') {
             var ok = await global.AEFS.writeBlob(filePath, blob);
             if (ok) {
-                // 落盘成功后触发结果目录裁剪（只保留最近 50 个），fire-and-forget
-                _pruneResultDir(50).catch(function (_) {});
                 // 返回值用「数据根相对路径」——它会进 Agent 会话（常显缩略图/
                 // 细节 JSON/LLM 上下文）并随 sessions/*.json 落盘；相对路径在换数据目录后
                 // 仍指向新根（绝对路径会断链、迁移后还会读旧根副本）。读侧（view/videoPreview）
@@ -1266,7 +1293,13 @@
     // 滚动；48h 内的堆积上限为两天生成量（temp 目录可接受）。无条件 50 个滚动
     // 删除会把当天生成的产物挤掉，历史会话缩略图当天即断链。
     var PRUNE_PROTECT_MS = 48 * 60 * 60 * 1000;
+    var _recentResultReads = new Map();
+    var _deletingResult = null;
     async function _pruneResultDir(maxFiles) {
+        var cutoff = Date.now() - PRUNE_PROTECT_MS;
+        _recentResultReads.forEach(function (time, name) {
+            if (time <= cutoff) _recentResultReads.delete(name);
+        });
         maxFiles = maxFiles == null ? 50 : maxFiles;
         var dataDir = '';
         try {
@@ -1275,36 +1308,39 @@
         } catch (_) {}
         if (!dataDir) return;
         var dir = dataDir + '\\temp\\comfyui-output';
-        if (!global.AEFS || typeof global.AEFS.listFiles !== 'function') return;
-        var names = [];
-        try { names = await global.AEFS.listFiles(dir); } catch (_) { return; }
-        if (!Array.isArray(names)) return;
-        // 只统计 ComfyUI_ 前缀产物
-        var files = [];
-        for (var i = 0; i < names.length; i++) {
-            if (/^ComfyUI_/i.test(names[i])) files.push({ name: names[i], mtime: -Infinity });
-        }
+        var io = global.AEFS;
+        var outputMatch = global.AETempSweep && global.AETempSweep.COMFY_OUTPUT_MATCH;
+        if (!outputMatch || !io || typeof io.listFilesWithSize !== 'function' || typeof io.deleteFile !== 'function') return;
+        // 清单和删除使用同一通道的修改时间，保留小数毫秒。
+        var entries;
+        try { entries = await io.listFilesWithSize(dir, { fileVersion: true }); } catch (_) { return; }
+        if (!Array.isArray(entries)) return;
+        var files = entries.filter(function (item) {
+            return item && typeof item.name === 'string' && outputMatch.test(item.name) &&
+                Number.isFinite(item.mtimeMs) && item.mtimeMs > 0 && Number.isFinite(item.size) && item.size >= 0;
+        });
         if (files.length <= maxFiles) return;
-        // 按 mtime 升序（旧在前），只删最旧的超出部分
-        var withMtime = [];
-        for (var j = 0; j < files.length; j++) {
-            var st = null;
-            try { st = await global.AEFS.stat(dir + '\\' + files[j].name); } catch (_) {}
-            // stat 失败（st null，ES 忙时超时折叠）跳过不参与当前轮删除排序——
-            // 若记 mtime=0 则升序排最前 + nowMs-0 恒超 48h 豁免窗 → stat 故障的文件
-            // 最先被删（语义应为未知 → 保护跳过），部分 stat 失败时最新产物被误删
-            if (!st || !st.mtimeMs) continue;
-            files[j].mtime = st.mtimeMs;
-            withMtime.push(files[j]);
-        }
-        withMtime.sort(function (a, b) { return a.mtime - b.mtime; });
-        var toDelete = withMtime.length - maxFiles;
-        var nowMs = Date.now();
-        for (var k = 0; k < withMtime.length && toDelete > 0; k++) {
-            // 升序遍历，首个 48h 内的文件之后的全部更新——直接停（豁免窗保护）
-            if (nowMs - withMtime[k].mtime < PRUNE_PROTECT_MS) break;
-            try { if (global.AEFS.deleteFile) await global.AEFS.deleteFile(dir + '\\' + withMtime[k].name); } catch (_) {}
-            toDelete--;
+        files.sort(function (a, b) { return a.mtimeMs - b.mtimeMs; });
+        var toDelete = files.length - maxFiles;
+        for (var k = 0; k < files.length && toDelete > 0; k++) {
+            var item = files[k];
+            if (item.mtimeMs > cutoff) break;
+            var name = item.name;
+            if (_recentResultReads.has(name) || typeof item.fileVersion !== 'string' || !item.fileVersion) continue;
+            try {
+                var file = dir + '\\' + name;
+                if (io !== global.AEFS || global.AEShared.getDataDir().dir !== dataDir) return;
+                var removal = Promise.resolve(io.deleteFile(file, {
+                    strict: true, olderThan: cutoff, expectedMtime: item.mtimeMs,
+                    expectedSize: item.size, expectedVersion: item.fileVersion
+                })).catch(function () { return false; });
+                _deletingResult = { name: name, done: removal };
+                if (await removal === true) toDelete--;
+            } catch (_) {
+                // 文件占用或通道不可用时保留，等待下次扫描。
+            } finally {
+                _deletingResult = null;
+            }
         }
     }
 
@@ -1789,7 +1825,7 @@
         toolRegistry.register({
             name: 'comfyui_check_status',
             shortDescription: '按 prompt_id 查询 ComfyUI 生成结果（立即返回，不等待）',
-            description: '查询 ComfyUI 生成结果，立即返回，不等待。comfyui_generate / comfyui_run_official_template / comfyui_run_workflow 提交任务后都会返回 prompt_id，使用此工具传入 prompt_id 查询当前状态：若已完成返回 status=done 及输出文件路径；若仍在生成返回 status=generating，请稍候再次调用此工具查询。model_id 可省略（省略时按任务登记信息与产物扩展名自动判定输出类型）。',
+            description: '按 prompt_id 查询 ComfyUI 结果，不等待生成完成。done 返回本地输出路径，queued 为排队，generating 为执行中。unknown 表示队列和历史均无记录，query_failed 表示查询或取回结果失败。未确认结果时请用原编号稍后重查，勿重复提交。model_id 可省略。',
             input_schema: {
                 type: 'object',
                 properties: {
@@ -1810,18 +1846,11 @@
                     var service = ctrl.getService();
                     var settings = await ctrl.getSettings();
 
-                    // 检查连通性
-                    var _connected = await _checkConnectivity(settings);
-                    if (!_connected) {
-                        var _addr = (settings.host || '127.0.0.1') + ':' + (settings.port || 8188);
-                        return {
-                            success: false,
-                            isError: true,
-                            content: [{ type: 'text', text: 'ComfyUI 服务未连接（' + _addr + '）。请确认 ComfyUI 已启动且地址正确。' }]
-                        };
-                    }
-
                     var promptId = args.prompt_id;
+                    if (!await _checkConnectivity(settings)) {
+                        var _addr = (settings.host || '127.0.0.1') + ':' + (settings.port || 8188);
+                        return _statusQueryFailed(promptId, 'ComfyUI 服务未连接（' + _addr + '）');
+                    }
                     var modelId = args.model_id || '';
                     var meta = _getPromptMeta(promptId);
 
@@ -1838,16 +1867,17 @@
                     // 单次状态查询，立即返回，不阻塞等待
                     var once = await _queryStatusOnce(service, promptId);
 
-                    // 仍在生成中：返回 generating，让 LLM 稍后再次调用
-                    if (once.status === 'generating') {
+                    if (once.status === 'generating' || once.status === 'queued' || once.status === 'unknown') {
                         return {
                             success: true,
                             content: [{ type: 'text', text: JSON.stringify({
                                 success: true,
-                                status: 'generating',
+                                status: once.status,
                                 prompt_id: promptId,
                                 model_id: modelId,
-                                message: '任务仍在生成中，请稍后再次调用 comfyui_check_status 查询。'
+                                message: (once.status === 'unknown' ? '队列和历史均未找到任务，状态未知。'
+                                    : once.status === 'queued' ? '任务正在排队。' : '任务正在执行。')
+                                    + '请用原 prompt_id 稍后重查，勿重复提交。'
                             }) }]
                         };
                     }
@@ -1861,8 +1891,7 @@
                         };
                     }
 
-                    // 生成完成：下载并保存结果（经 _savePromptOutputs 按
-                    // promptId 去重——_backgroundPoll 已落盘时直接复用，不再双份下载）
+                    // 与后台轮询共享在途下载，已保存的输出按文件核验。
                     var outputs = once.outputs;
                     var savedPaths = await _savePromptOutputs(outputs, service, promptId);
 
@@ -1894,11 +1923,7 @@
                     if (/unauthorized|login first/i.test(_errText)) {
                         _errText += '\n\n请在 ComfyUI 模块设置中填入 Comfy API Key，或确认 ComfyUI 桌面端已登录。';
                     }
-                    return {
-                        success: false,
-                        isError: true,
-                        content: [{ type: 'text', text: _errText }]
-                    };
+                    return _statusQueryFailed(args && args.prompt_id, _errText);
                 }
             },
             scope: { type: 'module', moduleIds: ['agent', 'external-mcp'] },
@@ -3241,7 +3266,7 @@
             description: [
                 '本项目资产库 = 当前 AE 工程文件同目录的 _comfyui_assets 文件夹，随工程走。',
                 '生成产物默认落数据目录 temp/comfyui-output，会被定期清理；要长期保留、后续还要交给 AE 使用或复用的，用 save 转存进来（复制，不移动生成产物）。',
-                '旧资产用 restore 移回 temp（= 移出资产库），之后按 temp 的回收策略处理，不再是长期资产。',
+                '用 restore 将资产移回 temp。移回的文件不自动回收。',
                 '工程未保存时不可用（资产库建在工程文件旁）。本工具不导入 AE、不改工程内容。',
                 '',
                 'action=list：列出资产库内文件（递归，深度 ≤3，按修改时间新→旧；folder 只看某子目录；limit 默认 200、最大 500）。',
@@ -3377,7 +3402,7 @@
                             + (movedRes.failed.length ? '，失败 ' + movedRes.failed.length + ' 个' : ''),
                         hint: partialCount
                             ? 'failed 里 partial=true 的条目已复制到 temp、但资产库源文件未删除：先确认源是否还在，不要原样重试（会再复制一份）。'
-                            : '移回 temp 的产物按 temp 回收策略清理，不再作为长期资产；需要再用可重新 save。'
+                            : '移回 temp 的文件不自动回收。可用 save 重新转存到项目资产库。'
                     });
                 } catch (e) {
                     console.error('[ComfyuiBootstrap] comfyui_project_asset error:', e);
@@ -3396,5 +3421,6 @@
     }
 
     global.AEComfyUI = global.AEComfyUI || {};
+    global.AEComfyUI.getOutputMigrationGuard = getOutputMigrationGuard;
     global.AEComfyUI.initComfyuiTools = initComfyuiTools;
 })(window);

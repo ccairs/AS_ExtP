@@ -8,11 +8,12 @@ vec4 mainImage(vec2 fragCoord, float time)
 - time：合成时间（秒）；返回值 vec4 像素颜色（RGBA）
 
 返回值按**输入 alpha**（蒙版与上游效果之后）缩放（预乘口径）：只能减少覆盖，不能增加；
-全透明图层上生成请改挂不透明层。
+全透明图层上生成请改挂不透明层。写 `// @maskSource` 的 shader 例外：宿主跳过这条收口（见「蒙版数据」节）。
 
 ## 内置变量（宿主已声明，直接使用，禁止重新声明；唯一例外见下方 iChannel1/2/3 那行与硬性规则 2） <!-- topic:builtins -->
 - uniform sampler2D iChannel0  —— 输入图层当前帧（用 texture(iChannel0, uv) 采样，uv 为 0~1 坐标）
 - uniform sampler2D iChannel1/2/3 —— 可选：映射图层（合成里另选一个图层当输入），**唯一要你自己声明才启用的内置** → 见「映射图层」节
+- uniform sampler2D iMask       —— 可选：当前图层蒙版合成后的覆盖度（`.r`）；无蒙版/预览恒 1 → 见「蒙版数据」节
 - uniform float uTime          —— 合成时间（秒），等价 mainImage 的 time 参数
 - uniform vec2  uResolution    —— 效果像素尺寸（宽,高）
 - uniform float uAspect        —— 宽高比（宽/高）
@@ -405,6 +406,47 @@ vec4 mainImage(vec2 fragCoord, float time) {
   顺序播放时每帧一次调用、逐帧正确；要"补算段也每帧精确"的驱动量，换成**打了关键帧/
   表达式的 uniform 槽位**（相机/灯光/输入类都是每次调用一份，同样满足不了这一条）
 
+## 蒙版数据（可选）：蒙版几何与覆盖度采样器 <!-- topic:mask -->
+
+宿主可以把**当前图层自己的**蒙版交给 Shader：`iMask` 是合成后的蒙版覆盖度，`uMask*` 是几何和参数。
+不读这些名字的 shader 零开销；不改现有 `iChannel0.a` 的裁剪语义。
+
+```glsl
+// @maskSource                  ← 想让效果超出蒙版时写这一行（见下）
+vec4 mainImage(vec2 uv, float time) {
+    vec4 src = texture(iChannel0, uv);
+    float m = texture(iMask, uv).r;          // 0~1：只含蒙版
+    vec3 glow = vec3(1.0, 0.5, 0.1) * (1.0 - m) * 0.5;   // 蒙版外发光
+    return vec4(src.rgb + glow, 1.0);        // @maskSource：alpha 由你负责
+}
+```
+
+- `iMask`：`texture(iMask, uv).r` 是蒙版合成后的覆盖度（0~1，含羽化/不透明度/反相/模式；**不含 expansion**，
+  该值只在 `uMaskExpansion` 里给出）。
+  它**不含源素材 alpha、不含上游效果 alpha**；与 `iChannel0` 同 UV、同画幅。无蒙版或面板预览时恒为 1。
+- 几何/参数（当前合成时刻求值；最多 4 个启用蒙版、每蒙版 32 个顶点，超限置 `uMaskTruncated=1`）：
+  `uMaskCount`、`uMaskMode[4]`（AE 原生 PF_MaskMode：0 None/1 Add/2 Subtract/3 Intersect/4 Lighten/5 Darken/6 Difference/7 Accum）、
+  `uMaskInverted[4]`、`uMaskOpacity[4]`（0~1）、`uMaskFeather[4]`（vec2 像素）、`uMaskExpansion[4]`（像素）、
+  `uMaskClosed[4]`、`uMaskVertexCount[4]`、`uMaskVertices[128]`、`uMaskInTangent[128]`、`uMaskOutTangent[128]`。
+  第 m 个蒙版占顶点数组的 `m*32 .. m*32+31`；顶点为图层像素坐标（左上原点、y 向下，同 `uLayerSize`），
+  切线为相对该顶点的偏移（AE PF_PathVertex 口径）。`uMaskCount` 只数启用蒙版，`uMaskTruncated` 同时覆盖超蒙版数和超顶点数。
+  `iMask` 按 AE 模式语义合成：首条 Subtract 从 1 扣、首条 Intersect/Darken 按 Add、Accum 饱和相加。
+  数组用动态下标循环（`int n=int(uMaskCount+0.5)`、`if (i>=n) break;`）。
+- **要画到蒙版外必须写 `// @maskSource`**。不写时主趟在 `mainImage` 后仍乘 `iChannel0.a`（输入 alpha 收口），
+  效果只能减少覆盖；写了它宿主跳过这层收口（也不做不读输入时的 CPU 侧收口），输出 alpha 由 Shader 决定。
+  当 1:1 采样且 AE 本次请求覆盖整层时，宿主还把 SmartFX 的输出范围扩到整层画面，可以把效果画到蒙版外
+  或整个图层。AE 交付的输入仍只覆盖输入 alpha（含蒙版、上游效果）的外接框，框外 `iChannel0` 采样为
+  透明黑（`iMask` 仍是全画幅）。AE 只请求局部 ROI/分块、使用非 1:1 降采样，或输入检出为空时，
+  宿主不扩输出范围，仍按原请求范围输出。
+  预览不执行这层收口，所以画面上看不出差别，要到 AE 验证。
+- 只读当前图层蒙版；不含可变宽度羽化点、蒙版运动模糊；`iMask` 尚未计入 `uMaskExpansion`。
+  开放蒙版不影响遮罩输出、不参与 `iMask`（仍给几何，`uMaskClosed=0`）；截断时 `iMask` 也只按纳入的前 4 个蒙版合成。
+  单个蒙版超过 32 顶点时几何数组截到前 32 个顶点，`iMask` 仍按 AE 的完整轮廓光栅化。
+  蒙版流读取失败时 `iMask` 回退为白 1（不输出残缺覆盖度）。
+  无蒙版时 `uMaskCount=0`、数组全零、`iMask` 恒 1（面板预览同样如此）。
+  `iMask` 经 8 位蒙版光栅化与合成：硬边、反相、不透明度、多蒙版模式下与输入 alpha 实测最多差 1/255；
+  羽化边另有轻微差（8×4 羽化实测最大 3/255），不是逐位等于最终输入 alpha。
+
 ## 自定义参数（uniform 白名单）
 - 只允许 uniform float / vec2 / vec3 / vec4，注册为 AE 效果参数（滑块；vec2/vec3 颜色语义为取色器，vec4 恒为取色器）；颜色语义 = 整词 color/colour 或短词 col/tint/rgb/bg（短词后至多一个字母/数字后缀，可隔 _，如 uColA）
 - 最多 32 个；声明多少个就显示多少个滑块
@@ -431,7 +473,7 @@ vec4 mainImage(vec2 fragCoord, float time) {
 
 ## 硬性规则
 1. 必须实现 mainImage(vec2, float)，不要定义 main() 或其他入口（**唯一例外**：可选的迭代趟入口 iterateImage，见「迭代趟」节）；也不要定义 noise1/noise2/noise3/noise4（同名定义会因重载返回类型不一致而编译失败）
-2. 不要重新声明内置变量（iChannel0/uTime/uResolution/uAspect/uLayerSize/uHasCam/uCamFov/uCamPos/uCamMatrix/uWorldMatrix/uHasLights/uLightCount/uLightType/uLightPos/uLightDir/uLightColor/uLightParams/iPrev/uIter/uIterCount/uStep/uFrame/uDt/iHistory0/iHistory1/iHistory2/iHistory3）——重声明会被自动移除、不报错；**唯一例外**：可选的映射图层 iChannel1/2/3 必须由你自己声明（拼装前会移除你这行声明、用骨架里的声明，不算重复声明，见「映射图层」节）
+2. 不要重新声明内置变量（iChannel0/uTime/uResolution/uAspect/uLayerSize/uHasCam/uCamFov/uCamPos/uCamMatrix/uWorldMatrix/uHasLights/uLightCount/uLightType/uLightPos/uLightDir/uLightColor/uLightParams/iPrev/uIter/uIterCount/uStep/uFrame/uDt/iHistory0/iHistory1/iHistory2/iHistory3/iMask/uMaskCount/uMaskTruncated/uMaskMode/uMaskInverted/uMaskOpacity/uMaskFeather/uMaskExpansion/uMaskClosed/uMaskVertexCount/uMaskVertices/uMaskInTangent/uMaskOutTangent）——重声明会被自动移除、不报错；**唯一例外**：可选的映射图层 iChannel1/2/3 必须由你自己声明（拼装前会移除你这行声明、用骨架里的声明，不算重复声明，见「映射图层」节）
 3. 效果必须是纯函数式：每像素独立计算，禁止全局可变状态
 4. 代码内可写 // 注释；输出纯代码（不要解释文字；Markdown 围栏会被自动剥离，不算错误）
 5. 提交后用 getShaderPreview 查看预览图，确认真实渲染结果

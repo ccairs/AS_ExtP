@@ -109,6 +109,7 @@
     var _placeholderTexMode = null; // 当前占位纹理对应的输入图模式（见 setInputTextureMode）
     var _inputTexMode = 'default';  // 'default' = 彩色棋盘渐变；'alpha' = 带 alpha 分区的检查图
     var _mapStubTex = null; // 映射图层兜底（iChannel1/2/3）：1×1 全透明黑，与宿主 <none> 同构
+    var _maskStubTex = null; // 蒙版覆盖度兜底（iMask）：1×1 不透明白（预览无 AE 蒙版 → 恒 1）
     var _maxTexUnits = 16;  // 片段纹理单元上限（WebGL1 只保证 8；见 _ensureContext 的查询）
     var _stubSamplerNames = [];  // 源码里自造的 sampler 名（非内置）：预览绑透明黑兜底，别静默采输入图
     var _lastSrc = null;    // 幂等缓存：最近一次成功编译的（剥离初始化器后）源码
@@ -163,7 +164,7 @@
       // 资源引用全部置空：句柄已随上下文失效，恢复后由 _installCompileResult / 各惰性
       // 建纹理路径按下标引用重建（不置空会让重建分支误以为资源仍在）
       _program = null; _programIter = null; _buffer = null;
-      _placeholderTex = null; _mapStubTex = null; _zeroTex = null; _zeroW = 0; _zeroH = 0;
+      _placeholderTex = null; _mapStubTex = null; _maskStubTex = null; _zeroTex = null; _zeroW = 0; _zeroH = 0;
       _fbo = null; _ppTex = [null, null]; _ppW = 0; _ppH = 0; _iterCount = 0;
       _solveLastTex = null; _ppNext = 0;
       _uniformLocs = {}; _uniformLocsIter = {}; _stubSamplerNames = [];
@@ -448,6 +449,22 @@
       gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_WRAP_T, gl.CLAMP_TO_EDGE);
     }
 
+    // 蒙版覆盖度兜底（iMask）：面板没有 AE 蒙版数据 → 恒 1（无蒙版覆盖），与宿主
+    // 「无蒙版」兜底一致。纹理对象可绑到任意空闲单元（高配用宿主同款单元 9）。
+    function _ensureMaskStubTexture(unit) {
+      if (_maskStubTex || !_gl || !(unit >= 0 && unit < _maxTexUnits)) return;
+      var gl = _gl;
+      gl.activeTexture(gl.TEXTURE0 + unit);
+      _maskStubTex = gl.createTexture();
+      gl.bindTexture(gl.TEXTURE_2D, _maskStubTex);
+      gl.texImage2D(gl.TEXTURE_2D, 0, gl.RGBA, 1, 1, 0, gl.RGBA, gl.UNSIGNED_BYTE,
+        new Uint8Array([255, 255, 255, 255]));
+      gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_MIN_FILTER, gl.NEAREST);
+      gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_MAG_FILTER, gl.NEAREST);
+      gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_WRAP_S, gl.CLAMP_TO_EDGE);
+      gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_WRAP_T, gl.CLAMP_TO_EDGE);
+    }
+
     // —— 预览相机：取景 / 矩阵生成 / 补帧 ——
     function _clamp(v, lo, hi) { return v < lo ? lo : (v > hi ? hi : v); }
 
@@ -694,6 +711,33 @@
         gl.bindTexture(gl.TEXTURE_2D, _placeholderTex);
         gl.uniform1i(hloc, 5 + hi);
       }
+      // 蒙版覆盖度（iMask → 优先纹理单元 9，与宿主一致）：预览无 AE 蒙版，恒绑不透明白。
+      // WebGL1 等只有 8 个单元时退到任一未被已知 sampler 占用的单元；都占用则不伪绑到输入。
+      if (L.iMask) {
+        var mUnit = 9;
+        if (mUnit >= _maxTexUnits) {
+          var usedUnits = {};
+          if (L.iChannel0) usedUnits[0] = true;
+          for (var mi2 = 0; mi2 < 3; mi2++) {
+            if (L['iChannel' + (mi2 + 1)] && 1 + mi2 < _maxTexUnits) usedUnits[1 + mi2] = true;
+          }
+          if (L.iPrev && 4 < _maxTexUnits) usedUnits[4] = true;
+          for (var hi2 = 0; hi2 < 4; hi2++) {
+            if (L['iHistory' + hi2] && 5 + hi2 < _maxTexUnits) usedUnits[5 + hi2] = true;
+          }
+          if (_stubSamplerNames.length && 1 < _maxTexUnits) usedUnits[1] = true;
+          mUnit = -1;
+          for (var freeUnit = _maxTexUnits - 1; freeUnit >= 0; freeUnit--) {
+            if (!usedUnits[freeUnit]) { mUnit = freeUnit; break; }
+          }
+        }
+        if (mUnit >= 0 && mUnit < _maxTexUnits) {
+          if (!_maskStubTex) _ensureMaskStubTexture(mUnit);
+          gl.activeTexture(gl.TEXTURE0 + mUnit);
+          gl.bindTexture(gl.TEXTURE_2D, _maskStubTex);
+          gl.uniform1i(L.iMask, mUnit);
+        }
+      }
       // 自造 sampler 名的兜底：绑到**映射兜底那张** 1×1 透明黑
       // （因此也就共用单元 1——同一张纹理故语义相同，无冲突；采样结果恒透明黑，
       // 而不是静默采到单元 0 的输入占位图）。
@@ -737,6 +781,8 @@
       // 未上传的数组元素保持 0，语义与宿主全零注入一致。
       if (L.uHasLights) gl.uniform1f(L.uHasLights, 0);
       if (L.uLightCount) gl.uniform1f(L.uLightCount, 0);
+      if (L.uMaskCount) gl.uniform1f(L.uMaskCount, 0);
+      if (L.uMaskTruncated) gl.uniform1f(L.uMaskTruncated, 0);
       for (var n in _uniformValues) {
         var loc = gl.getUniformLocation(prog, n);
         if (!loc) continue;
@@ -1076,6 +1122,12 @@
        // 数组用裸名在部分驱动上拿不到位置（宿主 renderer.cpp 同样查 [0]）。
        'uHasLights','uLightCount',
        'uLightType[0]','uLightPos[0]','uLightDir[0]','uLightColor[0]','uLightParams[0]',
+       // 蒙版数据内置：预览无 AE 蒙版 → uMaskCount/uMaskTruncated 注 0，几何数组保持 0，
+       // iMask 绑 1×1 不透明白（见 _applyCommonUniforms）。
+       'iMask','uMaskCount','uMaskTruncated',
+       'uMaskMode[0]','uMaskInverted[0]','uMaskOpacity[0]','uMaskFeather[0]',
+       'uMaskExpansion[0]','uMaskClosed[0]','uMaskVertexCount[0]',
+       'uMaskVertices[0]','uMaskInTangent[0]','uMaskOutTangent[0]',
        // 迭代趟内置
        'iPrev','uIter','uIterCount',
        // 结算器内置：**位置表漏了这两个名字** = 下面四处
@@ -1123,7 +1175,7 @@
           var nm = raw.replace(/\[[^\]]*\]/g, '').trim();
           if (!/^[A-Za-z_]\w*$/.test(nm)) return;
           if (nm === 'iChannel0' || nm === 'iPrev') return;                 // 已绑定的内置
-          if (/^iChannel[123]$/.test(nm) || /^iHistory[0-3]$/.test(nm)) return;   // 各有专用单元
+          if (nm === 'iMask' || /^iChannel[123]$/.test(nm) || /^iHistory[0-3]$/.test(nm)) return;   // 各有专用单元
           if (dim) {
             // sampler 数组：**每个元素各自持有一个纹理单元**，裸名在 GL 里只等价于 [0]。
             // 只兜底裸名（形态）会让 [1..N-1] 从不注入 uniform1i → 停在驱动默认单元 0
@@ -1588,6 +1640,7 @@
         if (_gl && _placeholderTex) { _gl.deleteTexture(_placeholderTex); _placeholderTex = null; _placeholderTexMode = null; }
         // 映射图层兜底纹理同款回收
         if (_gl && _mapStubTex) { _gl.deleteTexture(_mapStubTex); _mapStubTex = null; }
+        if (_gl && _maskStubTex) { _gl.deleteTexture(_maskStubTex); _maskStubTex = null; }
         // 播种零状态纹理同款回收
         if (_gl && _zeroTex) { _gl.deleteTexture(_zeroTex); _zeroTex = null; _zeroW = 0; _zeroH = 0; }
         // 迭代趟 ping-pong 资源：FBO + 两张纹理，不回收会随

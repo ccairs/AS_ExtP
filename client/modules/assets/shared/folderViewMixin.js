@@ -581,7 +581,8 @@
                     if (ls && ls.deleted) sweepInfo = AEI18n.t(' · 上次清理 {n} 条', { n: ls.deleted });
                 } catch (_) {}
                 elCount.textContent = all + AEI18n.t(' 条');
-                elSub.textContent = AEI18n.t('7 天后自动清理') + sweepInfo + (_query ? AEI18n.t(' · 筛选「') + _query + AEI18n.punct('」', '"', '」', '“', '”', ' »', '»') : '');
+                var retention = _store.prepareArchivePurge ? AEI18n.t('7 天后自动清理，无法核对版本的文件会保留') : AEI18n.t('7 天后自动清理');
+                elSub.textContent = retention + sweepInfo + (_query ? AEI18n.t(' · 筛选「') + _query + AEI18n.punct('」', '"', '」', '“', '”', ' »', '»') : '');
             }
             function renderUnreg() {
                 if (typeof _store.listUnregisteredArchive !== 'function') { unregEl.innerHTML = ''; return; }
@@ -655,37 +656,51 @@
                     afterMutate(AEI18n.t('已恢复 {n} 条', { n: res.restored.length }) + failNote(fails), fails.length > 0);
                 }, function (err) { if (global.AEToast) AEToast.error(AEI18n.t('恢复失败: ') + (err && err.message ? err.message : err)); });
             }
-            function doPurge(ids, folder, label) {
-                // 归档件本身是链接时先显式提示（清理=物理删除，作用于真实目标；
-                // 逐条探测归档清单里的物理路径、一次汇总）。ids 为 null（清理整组/全部）时
-                // 探测清单内全部条目；探测不可用 → 放行既有流程（fail-open）。
-                var purgeEntries = [];
+            var purging = false;
+            async function doPurge(ids, folder, label) {
+                if (purging || typeof global.showConfirm !== 'function') return;
+                var selected = ids && new Set(ids);
+                function targets() {
+                    return _store.listArchive().filter(function (item) { return !selected || selected.has(item.id); });
+                }
+                function unverified() {
+                    if (global.AEToast) AEToast.warn(AEI18n.t('未能核对归档记录或文件版本，已跳过清理。'));
+                }
+                purging = true;
                 try {
-                    var archAll = (typeof _store.listArchive === 'function') ? (_store.listArchive() || []) : [];
-                    var _idSet = null;
-                    if (ids) { _idSet = {}; for (var pi = 0; pi < ids.length; pi++) _idSet[ids[pi]] = true; }
-                    for (var ai = 0; ai < archAll.length; ai++) {
-                        var ait = archAll[ai];
-                        if (!ait || (_idSet && !_idSet[ait.id])) continue;
-                        var ap = ait.ffxPath || ait.aepPath;
-                        if (ap) purgeEntries.push({ path: ap, label: ait.name || ait.id });
+                    var entries = targets();
+                    if (!entries.length) return;
+                    var original = JSON.stringify(entries);
+                    var io = global.AEFS;
+                    var request = ids ? { ids: ids.slice() } : { folder: folder };
+                    if (_store.prepareArchivePurge) {
+                        request.prepared = await _store.prepareArchivePurge(entries.map(function (it) { return it.id; }));
+                        if (!request.prepared) return unverified();
                     }
-                } catch (_) { purgeEntries = []; }
-                _withLinkGuard(purgeEntries, function () {
-                global.showConfirm(AEI18n.t('立即清理'), AEI18n.t('将永久删除') + (label ? label : ' ' + ids.length + AEI18n.t(' 条归档件'))
-                    + AEI18n.t('（不可恢复），确定？'), 'danger').then(function (ok) {
-                    if (!ok) return;
-                    Promise.resolve(_store.purgeArchive(ids ? { ids: ids } : { folder: folder })).then(function (res) {
+                    var links = entries.filter(function (it) { return it.ffxPath || it.aepPath; }).map(function (it) {
+                        return { path: it.ffxPath || it.aepPath, label: it.name || it.id };
+                    });
+                    await _withLinkGuard(links, async function () {
+                        if (_archivePanelEl !== overlay || !overlay.parentNode) return;
+                        var extra = request.prepared && request.prepared.unverified;
+                        var note = extra ? AEI18n.t('有 {n} 条归档的内容可能已变化。继续会删除其中当前的所有文件，请先核对。', { n: extra }) + '\n\n' : '';
+                        var ok = await global.showConfirm(AEI18n.t('立即清理'), note + AEI18n.t('将永久删除') +
+                            (label || ' ' + entries.length + AEI18n.t(' 条归档件')) + AEI18n.t('（不可恢复），确定？'), 'danger');
+                        if (ok !== true) return;
+                        if (request.prepared && !await request.prepared.current()) return unverified();
+                        if (_archivePanelEl !== overlay || !overlay.parentNode || io !== global.AEFS ||
+                            JSON.stringify(targets()) !== original) return unverified();
+                        var res = await _store.purgeArchive(request);
                         if (resultMissing(res, 'failed') || typeof res.deleted !== 'number') {
                             if (global.AEToast) AEToast.error(AEI18n.t('清理未返回结果，请刷新面板确认归档区实际状态'));
                             return;
                         }
                         if (ids) for (var i = 0; i < ids.length; i++) delete _sel[ids[i]];
-                        // 永久删除更要如实报失败：failed 里的条目仍在归档区（路径越界被拒 / 文件删不掉）
                         afterMutate(AEI18n.t('已清理 {n} 条', { n: res.deleted }) + failNote(res.failed), (res.failed || []).length > 0);
-                    }, function (err) { if (global.AEToast) AEToast.error(AEI18n.t('清理失败: ') + (err && err.message ? err.message : err)); });
-                });
-                });
+                    });
+                } catch (err) {
+                    if (global.AEToast) AEToast.error(AEI18n.t('清理失败: ') + (err && err.message ? err.message : err));
+                } finally { purging = false; }
             }
 
             search.addEventListener('input', function (e) {

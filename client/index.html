@@ -103,7 +103,9 @@
                 </div>
                 <div class="btn-row">
                     <span class="sharp-tag" id="sysTag" title="Bridge 状态：检测中"><span class="diamond-dot" id="sysTagDot"></span><span id="sysTagText">SYS --</span></span>
-                    <button class="btn" id="openGlobalSettingsBtn">⚙ 全局设置</button>
+                    <button type="button" class="btn" id="openGlobalSettingsBtn" aria-label="全局设置" title="全局设置">
+                        <span aria-hidden="true">⚙</span><span class="home-settings-label">全局设置</span>
+                    </button>
                 </div>
             </div>
             <div class="home-content ae-scrollbar">
@@ -114,23 +116,37 @@
         <div id="moduleView" class="view hidden">
             <div class="topbar">
                 <div class="left-group">
-                    <button class="btn secondary" id="backToHomeBtn">返回主面板</button>
-                    <div class="cube-icon" id="moduleCubeIcon"></div>
+                    <button class="btn secondary" id="backToHomeBtn" aria-label="返回主面板">
+                        <svg class="module-nav-icon" viewBox="0 0 24 24" aria-hidden="true"><path d="M20 12H4m7-7-7 7 7 7"/></svg>
+                        <span>返回主面板</span>
+                    </button>
+                    <button type="button" class="btn" id="moduleCubeIcon" aria-label="模块导航" aria-haspopup="dialog" aria-controls="cubeModal">
+                        <svg class="module-nav-icon" viewBox="0 0 24 24" aria-hidden="true">
+                            <path d="M10.8 2.4a2.5 2.5 0 0 1 2.4 0L20.3 6.2a.5.5 0 0 1 0 .9l-7.1 3.8a2.5 2.5 0 0 1-2.4 0l-7.1-3.8a.5.5 0 0 1 0-.9Z"/>
+                            <path opacity=".72" d="m3.55 8.85 6.9 3.68a1.4 1.4 0 0 1 .75 1.24V21a.6.6 0 0 1-.87.53l-6.64-3.54a2.2 2.2 0 0 1-1.19-1.94V9.47a.7.7 0 0 1 1.05-.62Z"/>
+                            <path opacity=".44" d="m20.45 8.85-6.9 3.68a1.4 1.4 0 0 0-.75 1.24V21a.6.6 0 0 0 .87.53l6.64-3.54a2.2 2.2 0 0 0 1.19-1.94V9.47a.7.7 0 0 0-1.05-.62Z"/>
+                        </svg>
+                    </button>
                     <div class="title" id="moduleViewTitle">模块</div>
                 </div>
                 <div class="btn-row">
                     <span class="sharp-tag" id="sigTag" title="Bridge 状态：检测中"><span class="diamond-dot" id="sigTagDot" style="width:5px;height:5px;"></span><span id="sigTagText">SIG --</span></span>
-                    <button class="btn" id="openSettingsBtn">⚙ 模块设置</button>
-                    <button class="btn secondary" id="refreshModuleBtn">↻ 刷新</button>
+                    <button class="btn" id="openSettingsBtn" aria-label="模块设置">
+                        <svg class="module-nav-icon" viewBox="0 0 24 24" aria-hidden="true"><path d="M4 7h5m5 0h6M4 17h8m5 0h3"/><circle cx="11.5" cy="7" r="2.5"/><circle cx="14.5" cy="17" r="2.5"/></svg>
+                        <span>⚙ 模块设置</span>
+                    </button>
+                    <button class="btn secondary" id="refreshModuleBtn" aria-label="刷新">
+                        <svg class="module-nav-icon" viewBox="0 0 24 24" aria-hidden="true"><path d="M3.5 11a8.6 8.6 0 0 1 15.7-3.5L21 10m0-6v6h-6M20.5 13a8.6 8.6 0 0 1-15.7 3.5L3 14m0 6v-6h6"/></svg>
+                        <span>↻ 刷新</span>
+                    </button>
                 </div>
             </div>
 
             <div class="module-content">
                 <div id="agentPanel" class="llm-unified-layout" data-module-panel>
-                    <!-- token-stats 占位节点：JS 初始化时被移动到 .agent-current-model-bar 末尾 -->
-                    <div class="ae-agent-token-stats" id="aeAgentTokenStats" style="display:none;">↑-- ↓-- <span class="ae-agent-token-cache">缓存--</span></div>
                     <div class="panel llm-unified-panel">
                         <div class="panel-body llm-unified-body">
+                            <button type="button" class="ae-drawer-backdrop" id="aeDrawerBackdrop" title="收起" tabindex="-1" hidden></button>
                             <div class="drawer-shell left collapsed" id="scriptListDrawer">
                                 <div class="drawer-body">
                                     <div class="script-list-shell" id="scriptListShell">
@@ -221,190 +237,190 @@
                                             <span class="mode-current-label">脚本</span>
                                         </div>
                                     </div>
-                                    <div class="btn-row">
-                                        <button class="btn" id="saveBtn">保存脚本</button>
-                                        <button class="btn run" id="runBtn">运行脚本</button>
-                                        <button class="btn secondary" id="refreshScriptListBtn">刷新列表</button>
-                                        <button class="btn secondary" id="clearConversationBtn">清空对话</button>
+                                    <div class="btn-row ae-agent-actions">
+                                        <button type="button" class="ae-agent-action" id="saveBtn" aria-label="保存脚本"></button>
+                                        <button type="button" class="ae-agent-action" id="runBtn" aria-label="运行脚本"></button>
                                     </div>
                                 </div>
 
-                                <!-- 外接模式面板（EXT-MCP，六功能区布局：中列=GLSL 预览图+管理台） -->
-                                <div id="extModePanel" style="display:none;">
-                                    <div class="ext-glsl-stage" id="extGlslStage">
-                                        <!-- 外接模式下 #shaderPreviewStage（canvas 预览图）由 external/view.js 移入此处 -->
-                                    </div>
-                                    <!-- 外接模式中列行分隔条（GLSL 预览图/管理台调高） -->
-                                    <div class="ext-row-resizer" id="extMidResizer" title="拖拽调整预览图/管理台高度"></div>
-                                    <div class="ext-console" id="extConsole">
-                                        <div class="ext-status-card" id="extStatusCard"></div>
-                                        <div class="ext-tabs" id="extTabs">
-                                            <button type="button" class="ext-tab active" data-tab="log">调用日志</button>
-                                            <button type="button" class="ext-tab" data-tab="review">审阅队列</button>
-                                            <button type="button" class="ext-tab" data-tab="settings">设置</button>
+                                <div class="ae-agent-conversation" id="aeAgentConversation">
+                                    <div class="ae-agent-message-area">
+                                        <!-- 外接模式面板（EXT-MCP，六功能区布局：中列=GLSL 预览图+管理台） -->
+                                        <div id="extModePanel" style="display:none;">
+                                            <div class="ext-glsl-stage" id="extGlslStage">
+                                                <!-- 外接模式下 #shaderPreviewStage（canvas 预览图）由 external/view.js 移入此处 -->
+                                            </div>
+                                            <!-- 外接模式中列行分隔条（GLSL 预览图/管理台调高） -->
+                                            <div class="ext-row-resizer" id="extMidResizer" title="拖拽调整预览图/管理台高度"></div>
+                                            <div class="ext-console" id="extConsole">
+                                                <div class="ext-status-card" id="extStatusCard"></div>
+                                                <div class="ext-tabs" id="extTabs">
+                                                    <button type="button" class="ext-tab active" data-tab="log" aria-controls="extTabLog" aria-pressed="true">调用日志</button>
+                                                    <button type="button" class="ext-tab" data-tab="review" aria-controls="extTabReview" aria-pressed="false">审阅队列</button>
+                                                    <button type="button" class="ext-tab" data-tab="settings" aria-controls="extTabSettings" aria-pressed="false">设置</button>
+                                                    <label id="extToolFilter" class="ext-tool-filter" hidden>
+                                                        <svg viewBox="0 0 16 16" width="14" height="14" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" aria-hidden="true"><circle cx="6.8" cy="6.8" r="4.8"/><path d="m10.5 10.5 3.6 3.6"/></svg>
+                                                        <input type="search" id="extToolSearch" placeholder="搜索工具名 / 描述" aria-label="搜索工具名 / 描述" autocomplete="off" spellcheck="false">
+                                                    </label>
+                                                </div>
+                                                <div class="ext-tab-pane ext-log-pane" id="extTabLog"></div>
+                                                <div class="ext-tab-pane" id="extTabReview" hidden></div>
+                                                <div class="ext-tab-pane" id="extTabSettings" hidden></div>
+                                            </div>
                                         </div>
-                                        <div class="ext-tab-pane ext-log-pane" id="extTabLog"></div>
-                                        <div class="ext-tab-pane" id="extTabReview" hidden></div>
-                                        <div class="ext-tab-pane" id="extTabSettings" hidden></div>
+                                        <div class="ae-agent-topbar" id="aeAgentStatusPanel">
+                                            <div class="ae-agent-status-bubble" id="aeAgentStatusBubble" role="status" aria-live="polite" aria-hidden="true">
+                                                <div class="ae-agent-status-content">
+                                                    <div class="status-loader-wrapper" aria-hidden="true">
+                                                        <span class="loader-letter">A</span>
+                                                        <span class="loader-letter">G</span>
+                                                        <span class="loader-letter">E</span>
+                                                        <span class="loader-letter">N</span>
+                                                        <span class="loader-letter">T</span>
+                                                        <div class="loader"></div>
+                                                    </div>
+                                                    <div id="status" class="status-inline"></div>
+                                                    <div id="aeAgentInlineStatus" class="ae-agent-inline-status status-inline"></div>
+                                                </div>
+                                                <svg class="ae-agent-status-outline" aria-hidden="true"></svg>
+                                            </div>
+                                            <button type="button" class="ae-agent-status-toggle" id="aeAgentStatusToggle" title="收起/展开" aria-label="收起/展开" aria-controls="aeAgentStatusBubble" aria-expanded="false" disabled>
+                                                <svg viewBox="0 0 16 16" width="14" height="14" aria-hidden="true"><path d="m4 10 4-4 4 4" fill="none" stroke="currentColor" stroke-width="1.6" stroke-linecap="round" stroke-linejoin="round"/></svg>
+                                            </button>
+                                        </div>
+                                        <div class="ae-agent-message-wrap">
+                                            <div id="aeAgentMessageList" class="ae-agent-message-list"></div>
+                                            <button type="button" id="aeAgentScrollBottomBtn" class="ae-agent-scroll-bottom-btn" title="滚动到底部" aria-label="滚动到底部">
+                                                <svg viewBox="0 0 16 16" width="14" height="14" aria-hidden="true"><path d="M3.5 5.5L8 10l4.5-4.5" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"/></svg>
+                                            </button>
+                                            <div id="aeAgentInputLoading" class="ae-agent-input-loading" aria-hidden="true">
+                                                <span class="ae-agent-input-loading-spinner"></span>
+                                            </div>
+                                            <div id="aeAgentInjectChips" class="ae-agent-inject-chips" style="display:none;"></div>
+                                        </div>
+                                        <!-- teamUI 只显示当前成员的消息区。各成员独立记录用量，共用状态栏和输入框。 -->
+                                        <div class="ae-agent-lane" id="aeAgentLane_director" data-lane="director" hidden>
+                                            <div class="ae-agent-message-wrap">
+                                                <div id="aeAgentMessageList_director" class="ae-agent-message-list"></div>
+                                                <button type="button" id="aeAgentScrollBottomBtn_director" class="ae-agent-scroll-bottom-btn" title="滚动到底部" aria-label="滚动到底部">
+                                                    <svg viewBox="0 0 16 16" width="14" height="14" aria-hidden="true"><path d="M3.5 5.5L8 10l4.5-4.5" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"/></svg>
+                                                </button>
+                                                <div id="aeAgentInjectChips_director" class="ae-agent-inject-chips" style="display:none;"></div>
+                                            </div>
+                                            <div class="ae-agent-token-stats" id="aeAgentTokenStats_director" style="display:none;">↑-- ↓-- <span class="ae-agent-token-cache">缓存--</span></div>
+                                        </div>
+                                        <div class="ae-agent-lane" id="aeAgentLane_ae-exec" data-lane="ae-exec" hidden>
+                                            <div class="ae-agent-message-wrap">
+                                                <div id="aeAgentMessageList_ae-exec" class="ae-agent-message-list"></div>
+                                                <button type="button" id="aeAgentScrollBottomBtn_ae-exec" class="ae-agent-scroll-bottom-btn" title="滚动到底部" aria-label="滚动到底部">
+                                                    <svg viewBox="0 0 16 16" width="14" height="14" aria-hidden="true"><path d="M3.5 5.5L8 10l4.5-4.5" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"/></svg>
+                                                </button>
+                                                <div id="aeAgentInjectChips_ae-exec" class="ae-agent-inject-chips" style="display:none;"></div>
+                                            </div>
+                                            <div class="ae-agent-token-stats" id="aeAgentTokenStats_ae-exec" style="display:none;">↑-- ↓-- <span class="ae-agent-token-cache">缓存--</span></div>
+                                        </div>
+                                        <div class="ae-agent-lane" id="aeAgentLane_glsl" data-lane="glsl" hidden>
+                                            <div class="ae-agent-message-wrap">
+                                                <div id="aeAgentMessageList_glsl" class="ae-agent-message-list"></div>
+                                                <button type="button" id="aeAgentScrollBottomBtn_glsl" class="ae-agent-scroll-bottom-btn" title="滚动到底部" aria-label="滚动到底部">
+                                                    <svg viewBox="0 0 16 16" width="14" height="14" aria-hidden="true"><path d="M3.5 5.5L8 10l4.5-4.5" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"/></svg>
+                                                </button>
+                                                <div id="aeAgentInjectChips_glsl" class="ae-agent-inject-chips" style="display:none;"></div>
+                                            </div>
+                                            <div class="ae-agent-token-stats" id="aeAgentTokenStats_glsl" style="display:none;">↑-- ↓-- <span class="ae-agent-token-cache">缓存--</span></div>
+                                        </div>
+                                        <div class="ae-agent-lane" id="aeAgentLane_asset-gen" data-lane="asset-gen" hidden>
+                                            <div class="ae-agent-message-wrap">
+                                                <div id="aeAgentMessageList_asset-gen" class="ae-agent-message-list"></div>
+                                                <button type="button" id="aeAgentScrollBottomBtn_asset-gen" class="ae-agent-scroll-bottom-btn" title="滚动到底部" aria-label="滚动到底部">
+                                                    <svg viewBox="0 0 16 16" width="14" height="14" aria-hidden="true"><path d="M3.5 5.5L8 10l4.5-4.5" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"/></svg>
+                                                </button>
+                                                <div id="aeAgentInjectChips_asset-gen" class="ae-agent-inject-chips" style="display:none;"></div>
+                                            </div>
+                                            <div class="ae-agent-token-stats" id="aeAgentTokenStats_asset-gen" style="display:none;">↑-- ↓-- <span class="ae-agent-token-cache">缓存--</span></div>
+                                        </div>
+                                        <div class="ae-agent-ask-panel" id="aeAgentAskPanel" hidden data-multi="false" role="group" aria-label="需要你的回答">
+                                            <button type="button" class="ae-agent-ask-head" id="aeAgentAskToggle" aria-expanded="true" aria-controls="aeAgentAskBody aeAgentAskRow" title="收起问题">
+                                                <svg class="ae-agent-ask-icon" viewBox="0 0 20 20" fill="none" stroke="currentColor" stroke-width="1.6" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+                                                    <path d="M5 15.5H4A2.5 2.5 0 0 1 1.5 13V5A2.5 2.5 0 0 1 4 2.5h12A2.5 2.5 0 0 1 18.5 5v8a2.5 2.5 0 0 1-2.5 2.5H9L5 18Z"/>
+                                                    <path d="M8 7a2 2 0 1 1 3.2 1.6Q10 9.3 10 10M10 12.5h.01"/>
+                                                </svg>
+                                                <span class="ae-agent-ask-title" id="aeAgentAskTitle">需要你的回答</span>
+                                                <span class="ae-agent-ask-mode" id="aeAgentAskMode" hidden><span>可多选</span><span id="aeAgentAskCount" aria-live="polite"></span></span>
+                                                <span class="ae-agent-ask-hint" id="aeAgentAskHint"></span>
+                                                <svg class="ae-agent-ask-chevron" viewBox="0 0 16 16" width="16" height="16" aria-hidden="true"><path d="m4 6 4 4 4-4" fill="none" stroke="currentColor" stroke-width="1.6" stroke-linecap="round" stroke-linejoin="round"/></svg>
+                                            </button>
+                                            <div class="ae-agent-ask-body" id="aeAgentAskBody">
+                                                <div class="ae-agent-ask-question" id="aeAgentAskQuestion"></div>
+                                                <div class="ae-agent-ask-options" id="aeAgentAskOptions" role="group" aria-labelledby="aeAgentAskQuestion" aria-describedby="aeAgentAskHint" hidden></div>
+                                            </div>
+                                            <div class="ae-agent-ask-row" id="aeAgentAskRow">
+                                                <textarea id="aeAgentAskInput" class="ae-agent-ask-input" rows="1" aria-labelledby="aeAgentAskQuestion" placeholder="输入回答…"></textarea>
+                                                <div class="ae-agent-ask-actions">
+                                                    <button type="button" class="ae-agent-ask-cancel" id="aeAgentAskCancel" title="Esc 取消">取消</button>
+                                                    <button type="button" class="ae-agent-ask-submit" id="aeAgentAskSubmit" title="Ctrl+Enter 提交" disabled>回答</button>
+                                                </div>
+                                            </div>
+                                        </div>
                                     </div>
-                                </div>
-
-                                <div class="ae-agent-topbar" id="aeAgentStatusPanel">
-                                    <div class="status-loader-wrapper" aria-hidden="true">
-                                        <span class="loader-letter">A</span>
-                                        <span class="loader-letter">G</span>
-                                        <span class="loader-letter">E</span>
-                                        <span class="loader-letter">N</span>
-                                        <span class="loader-letter">T</span>
-                                        <div class="loader"></div>
-                                    </div>
-                                    <div id="status" class="status-inline"></div>
-                                    <div id="aeAgentInlineStatus" class="ae-agent-inline-status status-inline"></div>
-                                </div>
-                                <div class="ae-agent-message-wrap">
-                                    <div id="aeAgentMessageList" class="ae-agent-message-list"></div>
-                                    <button type="button" id="aeAgentScrollBottomBtn" class="ae-agent-scroll-bottom-btn" title="滚动到底部" aria-label="滚动到底部">
-                                        <svg viewBox="0 0 16 16" width="14" height="14" aria-hidden="true"><path d="M3.5 5.5L8 10l4.5-4.5" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"/></svg>
-                                    </button>
-                                    <div id="aeAgentInputLoading" class="ae-agent-input-loading" aria-hidden="true">
-                                        <span class="ae-agent-input-loading-spinner"></span>
-                                    </div>
-                                    <div id="aeAgentInjectChips" class="ae-agent-inject-chips" style="display:none;"></div>
-                                </div>
-                                <!-- 团队模式：四条 lane 各自的消息区。默认 hidden，团队开关打开后
-                                     由 teamUI 按当前 lane 显隐；单 Agent 路径完全不使用这些节点
-                                     （未开启团队时行为与改动前一致）。每条 lane 自带消息区/滚动按钮/
-                                     用量节点——共用单例会让「哪条 lane 在跑」显示错。
-                                     **状态栏不在这里**：各条 lane 的
-                                     状态文案统一写上面那条单例 #aeAgentStatusPanel，lane 内不再各带一条
-                                     一模一样的顶栏（那是「提示栏多出一条」的来源，也白占 44px 聊天高度）。
-                                     团队模式下的外接、脚本区运行等通道仍走上面单 Agent 区。 -->
-                                <div class="ae-agent-lane" id="aeAgentLane_director" data-lane="director" hidden>
-                                    <div class="ae-agent-message-wrap">
-                                        <div id="aeAgentMessageList_director" class="ae-agent-message-list"></div>
-                                        <button type="button" id="aeAgentScrollBottomBtn_director" class="ae-agent-scroll-bottom-btn" title="滚动到底部" aria-label="滚动到底部">
-                                            <svg viewBox="0 0 16 16" width="14" height="14" aria-hidden="true"><path d="M3.5 5.5L8 10l4.5-4.5" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"/></svg>
-                                        </button>
-                                        <div id="aeAgentInjectChips_director" class="ae-agent-inject-chips" style="display:none;"></div>
-                                    </div>
-                                    <div class="ae-agent-token-stats" id="aeAgentTokenStats_director" style="display:none;">↑-- ↓-- <span class="ae-agent-token-cache">缓存--</span></div>
-                                </div>
-                                <div class="ae-agent-lane" id="aeAgentLane_ae-exec" data-lane="ae-exec" hidden>
-                                    <div class="ae-agent-message-wrap">
-                                        <div id="aeAgentMessageList_ae-exec" class="ae-agent-message-list"></div>
-                                        <button type="button" id="aeAgentScrollBottomBtn_ae-exec" class="ae-agent-scroll-bottom-btn" title="滚动到底部" aria-label="滚动到底部">
-                                            <svg viewBox="0 0 16 16" width="14" height="14" aria-hidden="true"><path d="M3.5 5.5L8 10l4.5-4.5" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"/></svg>
-                                        </button>
-                                        <div id="aeAgentInjectChips_ae-exec" class="ae-agent-inject-chips" style="display:none;"></div>
-                                    </div>
-                                    <div class="ae-agent-token-stats" id="aeAgentTokenStats_ae-exec" style="display:none;">↑-- ↓-- <span class="ae-agent-token-cache">缓存--</span></div>
-                                </div>
-                                <div class="ae-agent-lane" id="aeAgentLane_glsl" data-lane="glsl" hidden>
-                                    <div class="ae-agent-message-wrap">
-                                        <div id="aeAgentMessageList_glsl" class="ae-agent-message-list"></div>
-                                        <button type="button" id="aeAgentScrollBottomBtn_glsl" class="ae-agent-scroll-bottom-btn" title="滚动到底部" aria-label="滚动到底部">
-                                            <svg viewBox="0 0 16 16" width="14" height="14" aria-hidden="true"><path d="M3.5 5.5L8 10l4.5-4.5" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"/></svg>
-                                        </button>
-                                        <div id="aeAgentInjectChips_glsl" class="ae-agent-inject-chips" style="display:none;"></div>
-                                    </div>
-                                    <div class="ae-agent-token-stats" id="aeAgentTokenStats_glsl" style="display:none;">↑-- ↓-- <span class="ae-agent-token-cache">缓存--</span></div>
-                                </div>
-                                <div class="ae-agent-lane" id="aeAgentLane_asset-gen" data-lane="asset-gen" hidden>
-                                    <div class="ae-agent-message-wrap">
-                                        <div id="aeAgentMessageList_asset-gen" class="ae-agent-message-list"></div>
-                                        <button type="button" id="aeAgentScrollBottomBtn_asset-gen" class="ae-agent-scroll-bottom-btn" title="滚动到底部" aria-label="滚动到底部">
-                                            <svg viewBox="0 0 16 16" width="14" height="14" aria-hidden="true"><path d="M3.5 5.5L8 10l4.5-4.5" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"/></svg>
-                                        </button>
-                                        <div id="aeAgentInjectChips_asset-gen" class="ae-agent-inject-chips" style="display:none;"></div>
-                                    </div>
-                                    <div class="ae-agent-token-stats" id="aeAgentTokenStats_asset-gen" style="display:none;">↑-- ↓-- <span class="ae-agent-token-cache">缓存--</span></div>
-                                </div>
-                                <div class="ae-agent-message-resizer" id="aeAgentMessageResizer" title="拖拽调整聊天框高度"></div>
-                                <div class="ae-agent-toolbar">
-                                    <button type="button" class="ae-agent-tool-btn" id="aeAgentSlashBtn" title="输入 / 命令" aria-label="输入斜杠命令">/</button>
-                                    <button type="button" class="ae-agent-tool-btn" id="aeAgentUploadBtn" title="添加文件到对话" aria-label="添加文件">
-                                        <svg viewBox="0 0 16 16" width="14" height="14" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
-                                            <path d="M8 11V4"/>
-                                            <path d="M4.5 7.5 8 4l3.5 3.5"/>
-                                            <path d="M2 12.5h12"/>
-                                        </svg>
-                                    </button>
                                     <div id="aeAgentFileChips" class="ae-agent-file-chips"></div>
-                                    <div class="ae-agent-ae-state" id="aeAgentAeState">
-                                        <span class="ae-agent-ae-state-label">当前选中</span>
-                                        <span class="ae-agent-ae-state-hover">点击引用</span>
-                                    </div>
-                                    <div class="ae-agent-perm-slider" id="aeAgentPermSlider" title="工具执行权限：自动（全部执行）/ 平衡（危险工具确认）/ 保守（仅只读自动）">
-                                        <span class="perm-slider-label">权限</span>
-                                        <div class="thinking-slot" id="permissionModeSlot">
-                                            <div class="thinking-strip" id="permissionModeStrip">
-                                                <span class="thinking-strip-item" data-val="auto">自动</span>
-                                                <span class="thinking-strip-item" data-val="balanced">平衡</span>
-                                                <span class="thinking-strip-item" data-val="conservative">保守</span>
+                                    <div class="ae-agent-input-wrap" id="aeAgentInputWrap">
+                                        <div class="ae-agent-message-resizer" id="aeAgentMessageResizer" title="拖拽调整聊天框高度"></div>
+                                        <div class="ae-agent-drop-hint" id="aeAgentDropHint">
+                                            <span class="ae-agent-drop-hint-icon">📥</span>
+                                            <span class="ae-agent-drop-hint-title">释放以添加文件</span>
+                                            <span class="ae-agent-drop-hint-sub">支持文件 · 文件夹 · 图片</span>
+                                        </div>
+                                        <div class="ae-agent-input-area" id="aeAgentInputArea">
+                                            <textarea id="aeAgentInput" placeholder="输入消息…" aria-label="输入消息…"></textarea>
+                                            <div id="aeAgentCodeChipOverlay" class="ae-agent-input-overlay" aria-hidden="true"></div>
+                                        </div>
+                                        <div class="ae-agent-toolbar">
+                                            <button type="button" class="ae-agent-tool-btn" id="aeAgentUploadBtn" title="添加文件到对话" aria-label="添加文件">
+                                                <svg viewBox="0 0 16 16" width="16" height="16" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" aria-hidden="true"><path d="M8 2.5v11M2.5 8h11"/></svg>
+                                            </button>
+                                            <div class="ae-agent-ae-state" id="aeAgentAeState">
+                                                <button type="button" class="ae-agent-selection" id="aeAgentTimelineSelection" aria-label="时间线">
+                                                    <svg viewBox="0 0 16 16" aria-hidden="true"><path d="M2 4h12M4 8h5m-3 4h8M5 2v12"/></svg>
+                                                    <span>时间线</span>
+                                                </button>
+                                                <button type="button" class="ae-agent-selection" id="aeAgentProjectSelection" aria-label="项目面板">
+                                                    <svg viewBox="0 0 16 16" aria-hidden="true"><path d="M1.5 5V4a1.5 1.5 0 0 1 1.5-1.5h3l2 2h5A1.5 1.5 0 0 1 14.5 6v6a1.5 1.5 0 0 1-1.5 1.5H3A1.5 1.5 0 0 1 1.5 12zM2 6.5h12"/></svg>
+                                                    <span>项目面板</span>
+                                                </button>
+                                            </div>
+                                            <div class="ae-agent-choice" id="aeAgentPermSlider" title="工具执行权限：平衡（危险工具需确认）/ 自动（自动执行）">
+                                                <select id="permissionModeSlot" aria-label="权限" data-placement="top"></select>
+                                            </div>
+                                            <div class="ae-agent-choice" id="aeAgentThinkingSlider" title="点击切换思考等级">
+                                                <select id="reasoningEffortSlot" aria-label="思考等级" data-placement="top"></select>
+                                            </div>
+                                            <button type="button" id="aeAgentModelBtn" class="ae-agent-model-btn" aria-haspopup="dialog" aria-expanded="false">
+                                                <svg class="ae-agent-model-icon" viewBox="0 0 20 20" width="17" height="17" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M10 2 18 6.5 10 11 2 6.5 10 2ZM2 10l8 4.5 8-4.5M2 13.5l8 4.5 8-4.5"/></svg>
+                                                <span id="aeAgentModelLabel">选择模型</span>
+                                                <svg viewBox="0 0 12 12" width="12" height="12" fill="none" stroke="currentColor" stroke-width="1.3" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="m2.5 4.5 3.5 3.5 3.5-3.5"/></svg>
+                                            </button>
+                                            <div class="ae-agent-send-stack" id="aeAgentSendStack">
+                                                <button type="button" id="aeAgentSendBtn" title="发送">发送</button>
+                                                <button type="button" class="ae-agent-send-stopall" id="aeAgentStopAllBtn" hidden
+                                                        title="停止全部四条 Agent（导演 / AE 执行 / Shader 执行 / 美术执行）"
+                                                        aria-label="停止全部四条 Agent（导演 / AE 执行 / Shader 执行 / 美术执行）">
+                                                    <svg viewBox="0 0 18 18" width="18" height="18" fill="currentColor" aria-hidden="true">
+                                                        <path d="M5.75 1.25h6.5l4.5 4.5v6.5l-4.5 4.5h-6.5l-4.5-4.5v-6.5Z" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linejoin="round"/>
+                                                        <rect x="5.5" y="5.5" width="7" height="7" rx="1.2"/>
+                                                    </svg>
+                                                </button>
                                             </div>
                                         </div>
                                     </div>
-                                    <div class="ae-agent-thinking-slider" id="aeAgentThinkingSlider" title="点击切换思考等级">
-                                        <span class="thinking-slider-label">思考</span>
-                                        <div class="thinking-slot" id="reasoningEffortSlot">
-                                            <div class="thinking-strip" id="reasoningEffortStrip">
-                                                <span class="thinking-strip-item" data-val="low">LOW</span>
-                                                <span class="thinking-strip-item" data-val="medium">MEDIUM</span>
-                                                <span class="thinking-strip-item" data-val="high">HIGH</span>
-                                                <span class="thinking-strip-item" data-val="xhigh">XHIGH</span>
-                                            </div>
-                                        </div>
-                                    </div>
-                                </div>
-                                <div class="ae-agent-input-wrap" id="aeAgentInputWrap">
-                                    <div class="ctx-bar-wrap" id="ctxRingWrap" title="上下文用量">
-                                        <div class="ctx-bar" id="ctxBar"></div>
-                                    </div>
-                                    <div id="chatInputParticleStage"><canvas id="particleCanvas" class="particle-canvas"></canvas></div>
-                                    <div class="ae-agent-drop-hint" id="aeAgentDropHint">
-                                        <span class="ae-agent-drop-hint-icon">📥</span>
-                                        <span class="ae-agent-drop-hint-title">释放以添加文件</span>
-                                        <span class="ae-agent-drop-hint-sub">支持文件 · 文件夹 · 图片</span>
-                                    </div>
-                                    <!-- 提问面板（askUser）：问答期间整块替换普通输入区（#aeAgentInputArea 隐藏），
-                                         结算后收起、输入区恢复。面板是静态共享元素，由 view.js 只做显隐与内容填充；
-                                         提问不再画进消息流（历史只留一行结果记录，见 renderMessages）。
-                                         三段式：状态条（图标/标题/多选徽标/操作提示）+ 问题与选项 + 输入行；
-                                         data-multi 由 view.js 按本次提问切换，CSS 据此把选项画成单选圆点/多选方框。 -->
-                                    <div class="ae-agent-ask-panel" id="aeAgentAskPanel" hidden data-multi="false" role="group" aria-label="需要你的回答">
-                                        <div class="ae-agent-ask-head">
-                                            <span class="ae-agent-ask-icon" aria-hidden="true">?</span>
-                                            <span class="ae-agent-ask-title">需要你的回答</span>
-                                            <span class="ae-agent-ask-mode" id="aeAgentAskMode" hidden>可多选</span>
-                                            <span class="ae-agent-ask-hint" id="aeAgentAskHint"></span>
-                                        </div>
-                                        <div class="ae-agent-ask-body">
-                                            <div class="ae-agent-ask-question" id="aeAgentAskQuestion"></div>
-                                            <div class="ae-agent-ask-options" id="aeAgentAskOptions" hidden></div>
-                                        </div>
-                                        <div class="ae-agent-ask-row">
-                                            <textarea id="aeAgentAskInput" rows="1" placeholder="也可直接输入回答（Ctrl+Enter 提交）…"></textarea>
-                                            <div class="ae-agent-ask-actions">
-                                                <button type="button" class="ae-agent-ask-submit" id="aeAgentAskSubmit" title="Ctrl+Enter 提交">回答</button>
-                                                <button type="button" class="ae-agent-ask-cancel" id="aeAgentAskCancel" title="Esc 取消">取消</button>
-                                            </div>
-                                        </div>
-                                    </div>
-                                    <div class="ae-agent-input-area" id="aeAgentInputArea">
-                                        <textarea id="aeAgentInput" placeholder="输入 AE 需求，例如：创建一个红色固态层并置顶（Enter发送，Ctrl+Enter/Shift+Enter换行）"></textarea>
-                                        <div id="aeAgentCodeChipOverlay" class="ae-agent-input-overlay" aria-hidden="true"></div>
-                                    </div>
-                                    <!-- 发送 / 全部停止（团队模式）：两颗**独立**按钮，中间留缝
-                                          （不要贴着、字分两行、换个颜色）。
-                                          上 = 发送（busy 时变「停止」，作用域=当前 lane），
-                                          下 = 全部停止（作用域=三条 lane，琥珀告警色，两行字）。
-                                          团队关闭时只显示上面那颗，外观与行为与改动前逐字一致。 -->
-                                    <div class="ae-agent-send-stack" id="aeAgentSendStack">
-                                        <button class="btn run" id="aeAgentSendBtn">发送</button>
-                                        <button type="button" class="ae-agent-send-stopall" id="aeAgentStopAllBtn" hidden
-                                                title="停止全部四条 Agent（导演 / AE 执行 / Shader 执行 / 美术执行）">
-                                            <span class="ae-agent-stopall-line">全部</span>
-                                            <span class="ae-agent-stopall-line">停止</span>
+                                    <div class="ae-agent-usage">
+                                        <div class="ae-agent-token-stats" id="aeAgentTokenStats"></div>
+                                        <button type="button" class="ctx-ring-wrap" id="ctxRingWrap" title="上下文用量">
+                                            <svg viewBox="0 0 16 16" width="15" height="15" aria-hidden="true">
+                                                <circle class="ctx-ring-track" cx="8" cy="8" r="6"/>
+                                                <circle class="ctx-ring" id="ctxRing" cx="8" cy="8" r="6" pathLength="100" stroke-dasharray="100" stroke-dashoffset="100"/>
+                                            </svg>
+                                            <span id="ctxRingPercent">0%</span>
                                         </button>
                                     </div>
                                 </div>
@@ -413,6 +429,15 @@
                             <div class="drawer-shell right collapsed" id="scriptPreviewDrawer">
                                 <button class="drawer-toggle right" id="scriptPreviewToggle" title="展开代码预览">◀</button>
                                 <div class="drawer-body">
+                                    <section id="aeAgentHistory" class="ae-history" hidden>
+                                        <div class="ae-history-head">
+                                            <span class="ae-history-icon" aria-hidden="true"></span>
+                                            <span>执行历史</span>
+                                            <span id="aeAgentHistoryCount"></span>
+                                            <button type="button" id="aeHistoryClose" class="ae-history-close" title="收起">×</button>
+                                        </div>
+                                        <div id="aeAgentHistoryList" class="ae-history-list ae-scrollbar"></div>
+                                    </section>
                                     <!-- 团队模式：右抽屉上半 = shader 实时预览，下半 = shader 代码栏。
                                          外接模式把 #shaderPreviewStage 移到中列 #extGlslStage，团队模式则移到
                                          这个容器里（shaderUI.showTeamLayout 移入 / hideTeamLayout 移回左列原位）
@@ -572,10 +597,7 @@
                 </div>
                 <!-- 长时间没有进度事件时的提示（桥可能无响应）；正常迁移时隐藏 -->
                 <div id="dataDirProgressHint" style="display:none;font-size:11px;line-height:1.5;color:var(--warning,#d29922);margin-top:10px;"></div>
-                <!-- 逃生口——桥「可连但不响应」时迁移可能永不返回，这个全屏遮罩
-                     挡着面板且无取消入口，只能杀面板。点「关闭」只收起弹窗（不取消迁移）。
-                     用 house 的 .btn-row（在 .modal-body 内）——与其它 confirm 弹窗的按钮条同款
-                     （上边框 + 深色底 + 右对齐 + 11px 小按钮），不另造类名。 -->
+                <!-- 准备阶段可取消，写入目标后禁用关闭。 -->
                 <div class="btn-row">
                     <button class="btn secondary" id="dataDirProgressCloseBtn" type="button">关闭</button>
                 </div>
@@ -584,87 +606,132 @@
     </div>
 
     <div class="modal-mask" id="globalSettingsModal">
-        <div class="modal">
+        <div class="modal" role="dialog" aria-modal="true" aria-labelledby="globalSettingsTitle" data-fit-selects>
             <div class="modal-head">
-                <span>全局设置</span>
-                <button class="icon-btn" id="closeGlobalSettingsBtn">关闭</button>
+                <span id="globalSettingsTitle">全局设置</span>
+                <button type="button" class="icon-btn" id="closeGlobalSettingsBtn" aria-label="关闭" title="关闭">
+                    <svg viewBox="0 0 24 24" aria-hidden="true"><path d="M6 6l12 12M18 6 6 18"/></svg>
+                </button>
             </div>
             <div class="modal-body ae-scrollbar">
-                <div class="row">
-                    <label for="globalThemePreset">主题预设</label>
-                    <div class="path-input-row">
-                        <select id="globalThemePreset">
-                            <option value="default">默认</option>
-                            <option value="eva01">初号机</option>
-                            <option value="eva02">二号机</option>
-                            <option value="custom">自定义</option>
-                        </select>
-                        <button class="btn secondary" id="customThemeBtn" type="button" hidden>编辑颜色</button>
+                <section class="global-settings-section">
+                    <h3>界面与声音</h3>
+                    <div class="row">
+                        <label for="globalThemePreset">主题预设</label>
+                        <div class="path-input-row">
+                            <select id="globalThemePreset">
+                                <option value="default">默认</option>
+                                <option value="eva01">石墨</option>
+                                <option value="eva02">暗房</option>
+                                <option value="eva03">蓝图</option>
+                                <option value="eva04">极光</option>
+                                <option value="custom">自定义</option>
+                            </select>
+                            <button class="btn secondary" id="customThemeBtn" type="button" hidden>编辑颜色</button>
+                        </div>
+                        <span class="theme-draft-hint" id="themeDraftHint" hidden>预览中 · 点「保存」后生效</span>
                     </div>
-                    <span class="theme-draft-hint" id="themeDraftHint" hidden>预览中 · 点「保存」后生效</span>
-                </div>
-                <div class="row">
-                    <label for="globalUiLocale">界面语言</label>
-                    <div class="path-input-row">
-                        <select id="globalUiLocale"></select>
-                        <span class="theme-draft-hint" id="uiLocaleHint">切换后重载面板生效</span>
-                    </div>
-                </div>
-                <div class="row">
-                    <label for="globalDataDir">扩展数据目录</label>
-                    <div class="path-input-row"><input type="text" id="globalDataDir" placeholder="留空使用默认 AppData 位置"><div class="path-btn-group"><button class="btn secondary path-browse-btn" id="browseGlobalDataDirBtn" type="button">浏览</button><button class="btn secondary path-browse-btn" id="openGlobalDataDirBtn" type="button">打开</button></div></div>
-                </div>
-                <div class="row">
-                    <label for="globalHotboxHotkey">热盒快捷键</label>
-                    <div class="path-input-row"><input type="text" id="globalHotboxHotkey" readonly placeholder="Alt+Q（默认）"><div class="path-btn-group"><button class="btn secondary path-browse-btn" id="recordHotboxHotkeyBtn" type="button">录制</button><button class="btn secondary path-browse-btn" id="resetHotboxHotkeyBtn" type="button">默认</button></div></div>
-                </div>
-                <div class="row checkbox-row">
-                    <label for="globalDebugToggleBtn">调试模式</label>
-                    <label class="toggle-wrap">
-                        <input type="checkbox" id="globalDebugToggleBtn" class="switch-input">
-                        <span class="switch-slider" aria-hidden="true"></span>
-                        <span>开启后展示更多状态信息</span>
-                    </label>
-                </div>
-                <div class="row checkbox-row">
-                    <label for="globalLowPerfToggleBtn">低性能模式</label>
-                    <label class="toggle-wrap">
-                        <input type="checkbox" id="globalLowPerfToggleBtn" class="switch-input">
-                        <span class="switch-slider" aria-hidden="true"></span>
-                        <span>降低各模块性能开销，适合配置较低的设备</span>
-                    </label>
-                </div>
-                <div class="row">
-                    <label for="globalSoundVolume">音效音量</label>
-                    <div style="display:flex;align-items:center;gap:8px;flex:1;position:relative;">
-                        <button type="button" id="globalSoundVolumeIndicator" class="vol-indicator" title="长按蓄力，松开发射（蓄力越久音量越高）">
-                            <span class="vol-indicator-icon">
-                                <svg viewBox="0 0 24 24" aria-hidden="true"><path d="M4 9v6h4l5 4V5L8 9H4z"/><path d="M16 8.5a4.5 4.5 0 0 1 0 7" fill="none" stroke="currentColor" stroke-width="1.6" stroke-linecap="round"/></svg>
-                            </span>
-                            <span class="vol-charge-ring" aria-hidden="true"></span>
-                        </button>
-                        <input type="range" id="globalSoundVolume" min="0" max="100" value="100" step="1" style="flex:1;">
-                        <span id="globalSoundVolumeLabel" style="min-width:36px;text-align:right;color:var(--text-muted);font-size:12px;">100%</span>
-                        <div class="vol-projectile" id="globalSoundVolumeProjectile" aria-hidden="true"></div>
-                    </div>
-                </div>
-                <div class="row">
-                    <label>背景叠加层</label>
-                    <div class="path-input-row" style="flex:1;">
-                        <input type="text" id="globalBgOverlayPath" placeholder="未选择图片" readonly style="flex:1;">
-                        <div class="path-btn-group">
-                            <button class="btn secondary path-browse-btn" id="browseBgOverlayBtn" type="button">浏览</button>
-                            <button class="btn secondary path-browse-btn" id="clearBgOverlayBtn" type="button">清除</button>
-                            <button class="btn secondary path-browse-btn" id="openBgOverlaySettingsBtn" type="button">设置</button>
+                    <div class="row">
+                        <label for="globalUiLocale">界面语言</label>
+                        <div class="path-input-row">
+                            <select id="globalUiLocale"></select>
+                            <span class="global-field-hint" id="uiLocaleHint">切换后重载面板生效</span>
                         </div>
                     </div>
+                    <div class="row">
+                        <label for="globalModuleMotion">模块转场</label>
+                        <div class="path-input-row">
+                            <select id="globalModuleMotion"></select>
+                        </div>
+                    </div>
+                    <div class="row">
+                        <label for="globalModuleTransitionStyle">转场样式</label>
+                        <div class="path-input-row">
+                            <select id="globalModuleTransitionStyle"></select>
+                        </div>
+                    </div>
+                    <div class="row">
+                        <label for="globalBgOverlayPath">背景叠加层</label>
+                        <div class="path-input-row">
+                            <input type="text" id="globalBgOverlayPath" placeholder="未选择图片" readonly>
+                            <div class="path-btn-group">
+                                <button class="btn secondary path-browse-btn" id="browseBgOverlayBtn" type="button">浏览</button>
+                                <button class="btn secondary path-browse-btn" id="clearBgOverlayBtn" type="button">清除</button>
+                                <button class="btn secondary path-browse-btn" id="openBgOverlaySettingsBtn" type="button">设置</button>
+                            </div>
+                        </div>
+                    </div>
+                    <div class="row">
+                        <label for="globalSoundVolume">音效音量</label>
+                        <div class="global-volume-control">
+                            <button type="button" id="globalSoundVolumeIndicator" class="vol-indicator" title="长按蓄力，松开发射（蓄力越久音量越高）">
+                                <span class="vol-indicator-icon">
+                                    <svg viewBox="0 0 24 24" aria-hidden="true"><path d="M4 9v6h4l5 4V5L8 9H4z"/><path d="M16 8.5a4.5 4.5 0 0 1 0 7" fill="none" stroke="currentColor" stroke-width="1.6" stroke-linecap="round"/></svg>
+                                </span>
+                                <span class="vol-charge-ring" aria-hidden="true"></span>
+                            </button>
+                            <input type="range" id="globalSoundVolume" min="0" max="100" value="100" step="1">
+                            <span id="globalSoundVolumeLabel">100%</span>
+                            <div class="vol-projectile" id="globalSoundVolumeProjectile" aria-hidden="true"></div>
+                        </div>
+                    </div>
+                </section>
+                <section class="global-settings-section">
+                    <h3>工作区</h3>
+                    <div class="row">
+                        <label for="globalDataDir">扩展数据目录</label>
+                        <div class="path-input-row">
+                            <input type="text" id="globalDataDir" placeholder="留空使用默认 AppData 位置">
+                            <div class="path-btn-group">
+                                <button class="btn secondary path-browse-btn" id="browseGlobalDataDirBtn" type="button">浏览</button>
+                                <button class="btn secondary path-browse-btn" id="openGlobalDataDirBtn" type="button">打开</button>
+                            </div>
+                        </div>
+                    </div>
+                    <div class="row">
+                        <label for="globalHotboxHotkey">热盒快捷键</label>
+                        <div class="path-input-row">
+                            <input type="text" id="globalHotboxHotkey" readonly placeholder="Alt+Q（默认）">
+                            <div class="path-btn-group">
+                                <button class="btn secondary path-browse-btn" id="recordHotboxHotkeyBtn" type="button">录制</button>
+                                <button class="btn secondary path-browse-btn" id="resetHotboxHotkeyBtn" type="button">默认</button>
+                            </div>
+                        </div>
+                    </div>
+                    <div class="row checkbox-row">
+                        <label for="globalLowPerfToggleBtn">低性能模式</label>
+                        <label class="toggle-wrap">
+                            <input type="checkbox" id="globalLowPerfToggleBtn" class="switch-input">
+                            <span class="switch-slider" aria-hidden="true"></span>
+                            <span>降低各模块性能开销，适合配置较低的设备</span>
+                        </label>
+                    </div>
+                    <div class="row checkbox-row">
+                        <label for="globalDebugToggleBtn">调试模式</label>
+                        <label class="toggle-wrap">
+                            <input type="checkbox" id="globalDebugToggleBtn" class="switch-input">
+                            <span class="switch-slider" aria-hidden="true"></span>
+                            <span>开启后展示更多状态信息</span>
+                        </label>
+                    </div>
+                </section>
+            </div>
+            <div class="btn-row global-settings-actions">
+                <div class="global-settings-tools">
+                    <button class="btn secondary" id="openPetSettingsBtn" type="button" aria-label="桌宠设置" title="桌宠设置" hidden>
+                        <svg viewBox="0 0 24 24" aria-hidden="true"><ellipse cx="5" cy="10" rx="1.7" ry="2.2"/><ellipse cx="10" cy="6" rx="1.7" ry="2.4"/><ellipse cx="15.5" cy="6.5" rx="1.7" ry="2.4"/><ellipse cx="19.5" cy="11" rx="1.7" ry="2.2"/><path d="M12 11c-2.4 0-6 4.5-6 7s3 3 6 1.5c3 1.5 6 1 6-1.5s-3.6-7-6-7z"/></svg>
+                        <span>桌宠设置</span>
+                    </button>
+                    <button class="btn secondary" id="exportDiagLogBtn" type="button" aria-label="导出诊断日志" title="把各进程日志打包成一个文件，供反馈问题使用">
+                        <svg viewBox="0 0 24 24" aria-hidden="true"><path d="M12 3v12m-5-5 5 5 5-5M4 15v4a1 1 0 0 0 1 1h14a1 1 0 0 0 1-1v-4"/></svg>
+                        <span>导出诊断日志</span>
+                    </button>
+                    <button class="btn secondary" id="aboutExtensionBtn" type="button" aria-label="关于扩展" title="关于扩展">
+                        <svg viewBox="0 0 24 24" aria-hidden="true"><circle cx="12" cy="12" r="9"/><path d="M12 7.5v.1M11 11h1v5h1"/></svg>
+                        <span>关于扩展</span>
+                    </button>
                 </div>
-                <div class="btn-row">
-                    <button class="btn secondary" id="exportDiagLogBtn" type="button" title="把各进程日志打包成一个文件，供反馈问题使用">导出诊断日志</button>
-                    <button class="btn" id="saveGlobalSettingsBtn">保存全局设置</button>
-                    <button class="btn secondary" id="aboutExtensionBtn">关于扩展</button>
-                    <button class="btn secondary" id="openPetSettingsBtn" hidden>桌宠设置</button>
-                </div>
+                <button class="btn run" id="saveGlobalSettingsBtn" type="button">保存全局设置</button>
             </div>
         </div>
     </div>
@@ -858,7 +925,7 @@
 </div>
 
 <div class="cube-backdrop" id="cubeBackdrop"></div>
-<div class="cube-modal" id="cubeModal">
+<div class="cube-modal" id="cubeModal" role="dialog" aria-label="模块导航">
     <div class="cube-scene" id="cubeScene">
         <div class="cube-scale-wrapper" id="cubeScaleWrap">
             <div class="cube-root" id="cubeRoot">

@@ -20,13 +20,13 @@ AS_ExtP 以 MIT 许可发布（见 [LICENSE](../LICENSE)）。本文档列出本
 
 > 本项目不参与该二进制的分发，不承担其 GPL 分发义务；脚本安装成功时会打印一行 GPL 提示，并把上游许可文本保留在 `vendor/ffmpeg/`。若你把含 ffmpeg 的目录再分发出去，需自行满足 GPL-3.0-or-later 的义务（附许可、提供对应源码）。
 
-### Node.js 22.23.2 — MIT
+### Node.js 22.24.0 — MIT
 
 | 项 | 说明 |
 | --- | --- |
 | 分发方式 | 随 Release 完整包分发（源码仓库不含；源码克隆请自装 Node ≥ 20.18） |
 | 位置 | `vendor/node/node.exe` |
-| 许可全文 | `vendor/node/LICENSE` —— 官方 `node-v22.23.2-win-x64.zip` 内的原件，含 Node 内置各组件的许可声明。安装脚本用钉死的 SHA-256 `1177b413…` 校验该发行包（`tools/install.bat`、`tools/check-env.bat`），该值与上游 `SHASUMS256.txt` 一致；包内 `node.exe` 与本目录的 `node.exe` 哈希一致（`0d0f5e39…`） |
+| 许可全文 | `vendor/node/LICENSE` —— 官方 `node-v22.24.0-win-x64.zip` 内的原件，含 Node 内置各组件的许可声明。安装脚本用钉死的 SHA-256 `4263b6f7…` 校验该发行包（`tools/install.bat`、`tools/check-env.bat`），该值与上游 `SHASUMS256.txt` 一致；包内 `node.exe` 与本目录的 `node.exe` 哈希一致（`f691be79…`） |
 | 用途 | 本地 Bridge 与 stdio MCP 服务器的运行时 |
 
 ## 二、npm 依赖（`vendor/node_modules/`，随 Release 完整包分发）
@@ -49,7 +49,7 @@ AS_ExtP 以 MIT 许可发布（见 [LICENSE](../LICENSE)）。本文档列出本
 | jszip | 3.10.1 | MIT OR GPL-3.0-or-later（本项目按 MIT 使用） |
 | lie | 3.3.0 | MIT |
 | lop | 0.4.2 | BSD-2-Clause |
-| mammoth | 1.12.1 | BSD-2-Clause |
+| mammoth | 1.12.3 | BSD-2-Clause |
 | option | 0.2.4 | BSD-2-Clause |
 | pako | 1.0.11 | MIT AND Zlib ※（包内只附 MIT 文本，Zlib 全文见附录） |
 | path-is-absolute | 1.0.1 | MIT |

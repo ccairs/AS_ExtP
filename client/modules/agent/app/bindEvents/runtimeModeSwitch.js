@@ -118,6 +118,7 @@
                         if (r === false) {
                             if (window.AEToast) window.AEToast.show(AEI18n.t('团队模式开启失败（设置未写入或装配失败）'), 'error');
                         } else {
+                            if (typeof global.aeBeep === 'function') global.aeBeep('tab');
                             _tryHook('apply-settings', function () { applySettingsToUI({ ...getCachedSettings() }); });
                             _tryHook('refresh-list', function () { refreshList(); });
                         }
@@ -183,6 +184,7 @@
                             window.AEToast.show(AEI18n.t('会话数据尚未就绪，请稍后再切换模式'), 'warn');
                         }
                     } else {
+                        if (typeof global.aeBeep === 'function') global.aeBeep('tab');
                         // 切换本体已成功——后续 UI 补全步骤逐段隔离（_tryHook 在工厂层）
                         // 补全模式切换后的 UI 更新（switchMode 内部不触发这些）
                         _tryHook('apply-settings', function () {

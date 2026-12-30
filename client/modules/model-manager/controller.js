@@ -1,6 +1,16 @@
 (function (global) {
   'use strict';
 
+  // 各入口的 controller 共享同一份 providers.json，读改写操作按调用顺序执行。
+  var _configOpQueue = Promise.resolve();
+  function _serializeConfigOp(fn) {
+    var run = _configOpQueue.then(function () {
+      return Promise.resolve().then(fn);
+    });
+    _configOpQueue = run.then(function () {}, function () {});
+    return run;
+  }
+
   function createModelManagerController(context) {
     var ctx = context || {};
     var _subscribers = [];
@@ -81,21 +91,6 @@
       if (_state.selectedProviderId) {
         _state.selectedProvider = registry.getProvider(_state.selectedProviderId);
       }
-    }
-
-    // ── userConfig 读-改-写串行化（对照 settingsStore._serializedWrite）──
-    // saveUserProviders 异步写盘完成后才更新内存快照，窗口内并发的第二次 getUserConfig()
-    // 仍返回旧快照，后保存者整包覆盖前者（更新静默丢失，如复制按钮快速双击）。
-    // 所有"读快照→修改→保存"的公共入口一律入队串行；同一操作内部的嵌套调用
-    // （duplicateProvider → 新增副本）不经此队列、直调核心实现，避免自锁。
-    var _configOpQueue = Promise.resolve();
-    function _serializeConfigOp(fn) {
-      var run = _configOpQueue.then(function () {
-        return Promise.resolve().then(fn);
-      });
-      // 防止链断裂：吞掉 run 中的错误，由调用方自行处理
-      _configOpQueue = run.then(function () {}, function () {});
-      return run;
     }
 
     // 观察项：updateCustomProvider 的 Key 迁移失败收尾。
@@ -1338,4 +1333,28 @@
 
   global.AE_LLM = global.AE_LLM || {};
   global.AE_LLM.createModelManagerController = createModelManagerController;
+
+  // 模型管理面板未挂载时，其他模块通过相同的保存通道切换默认平台和模型。
+  global.AE_LLM.switchActiveProviderModel = async function (context, providerId, modelId, expected) {
+    var ctrl = createModelManagerController(context);
+    try {
+      await ctrl.init();
+      var state = ctrl.getState();
+      var defaults = state.globalSettings || {};
+      var provider = state.providers.find(function (p) { return p.id === providerId; });
+      var stale = expected && ((defaults.defaultProviderId || defaults.defaultPlatform || '') !== expected.providerId
+          || (defaults.defaultModelId || defaults.defaultModel || '') !== expected.modelId);
+      if (stale || !provider || provider.enabled === false || !(provider.models || []).some(function (m) { return m.id === modelId; })) {
+        return { ok: false, error: AEI18n.t('模型选择保存失败') };
+      }
+      var previous = ctrl.getProviderSelectedModel(providerId);
+      var selected = await ctrl.setProviderSelectedModel(providerId, modelId);
+      if (!selected || !selected.ok) return selected;
+      var result = await ctrl.setDefaultModel(providerId, modelId);
+      if (!result.ok) await ctrl.setProviderSelectedModel(providerId, previous || '');
+      return result;
+    } finally {
+      ctrl.destroy();
+    }
+  };
 })(window);

@@ -3,7 +3,7 @@
 // 故首次让用户选择是否生成缓存：分批遍历 + 原子落盘，之后工具直接读缓存秒回。
 //
 // 状态机：absent（无缓存）→ generating（生成中）→ ready（就绪）；skipped（用户跳过）
-// 防未完成读取：生成期写 .tmp，完成后原子 rename 到正式文件；读侧只认正式文件。
+// 缓存生成完成后原子写入，读侧只认正式文件。
 // 进度：内存 + localStorage 存百分比，handler 据此提示 LLM。
 (function (global) {
     var CACHE_FILENAME = 'effects_cache.json';
@@ -51,12 +51,7 @@
         try { localStorage.removeItem(PROGRESS_KEY); } catch (_) {}
     }
 
-    // 残留 tmp 提升：上一轮 rename 失败把唯一完整副本留在 .tmp，refreshState
-    // 只认正式文件 → 状态恒 absent 且无恢复路径（用户只能重新全量生成）；
-    // 发现「无正式 + 有 tmp」时尝试一次 rename 提升。AEFS.renameFile 是异步的，
-    // 当前轮同步返回仍 absent，成功后下次 refreshState 命中正式文件转 ready。
-    // 一次性守卫：提升失败不反复重试（避免每次 getState 刷屏 + 无效 IO），
-    // 下一轮 generate 开始时会重置（新 tmp 重新获得提升机会）。
+    // 缺失正式文件时，仅从可解析的缓存副本排他恢复，不移动原件。
     var tmpPromoteTried = false;
     var tmpPromoteInFlight = false;
 
@@ -69,29 +64,36 @@
         return false;
     }
 
-    function _tryPromoteTmp() {
+    function validCache(raw) {
+        try {
+            var parsed = JSON.parse(raw);
+            return parsed && Array.isArray(parsed.categories) && Number.isFinite(parsed.total) && parsed.total >= 0;
+        } catch (_) { return false; }
+    }
+
+    async function _tryPromoteTmp() {
         if (tmpPromoteTried || tmpPromoteInFlight) return;
         tmpPromoteTried = true;
         tmpPromoteInFlight = true;
         try {
-            Promise.resolve(AEFS.renameFile(tmpPath(), cachePath())).then(function (ok) {
-                tmpPromoteInFlight = false;
-                if (ok) {
-                    console.log('[EffectsCache] 残留 .tmp 已提升为正式缓存（上次 rename 失败恢复）');
-                    state = 'ready';
-                    progress = 100;
-                    saveProgress(100);
-                    setSkipFlag(false);
-                } else {
-                    console.warn('[EffectsCache] 残留 .tmp 提升失败，保持 absent（不反复重试）');
-                }
-            }, function (e) {
-                tmpPromoteInFlight = false;
-                console.warn('[EffectsCache] 残留 .tmp 提升异常，保持 absent（不反复重试）: ' + e);
-            });
+            var root = dataDir();
+            if (!root) return;
+            var dst = cachePath();
+            var raw = await AEFS.readFile(tmpPath());
+            if (!validCache(raw) || dataDir() !== root || generating) return;
+            if (await AEFS.writeFile(dst, raw, { atomic: true, exclusive: true }) !== true) {
+                console.warn('[EffectsCache] 残留 .tmp 提升失败，保留副本');
+                return;
+            }
+            if (root !== dataDir() || generating) return;
+            state = 'ready';
+            progress = 100;
+            saveProgress(100);
+            setSkipFlag(false);
         } catch (e) {
+            console.warn('[EffectsCache] 残留 .tmp 提升失败: ' + e);
+        } finally {
             tmpPromoteInFlight = false;
-            console.warn('[EffectsCache] 残留 .tmp 提升异常，保持 absent（不反复重试）: ' + e);
         }
     }
 
@@ -108,14 +110,8 @@
             }
             if (exists) { state = 'ready'; progress = 100; return; }
         } catch (_) {}
-        // 无正式 + 有 .tmp：tmp 是上次 rename 失败保下的唯一完整副本，尝试提升一次
-        //（失败保持 absent，不删 tmp、不反复重试；见 _tryPromoteTmp 注释）
         if (_hasTmp()) _tryPromoteTmp();
         if (skipFlag()) { state = 'skipped'; return; }
-        // 有 .tmp 不主动删除：它可能是上次 rename 失败时保下的**唯一完整副本**
-        //（正式缓存已为 rename 让路被删，见 generate 的 rename 重试）。读侧只认
-        // 正式文件；提升由上方 _tryPromoteTmp 负责（异步、一次性）。
-        // 对齐 bootstrap saveToolsToJson「失败不清理 .tmp」的兜底。
         state = 'absent';
         progress = loadProgress();
     }
@@ -185,11 +181,11 @@
     }
 
     // 分批生成全量缓存。onProgress(done,total) 回调。
-    // 结果累计在内存，全部完成后写 .tmp 再 rename 到正式名（原子落盘）；中途失败不保留进度。
+    // 结果累计在内存，完成后核对原件并原子写入。
     async function generate(onProgress) {
         if (generating) return { ok: false, error: 'ALREADY_GENERATING' };
         generating = true;
-        tmpPromoteTried = false; // 新一轮生成的 .tmp 重新获得提升机会（上次失败不永久封死）
+        tmpPromoteTried = false;
         state = 'generating';
         progress = 0;
         saveProgress(0);
@@ -197,7 +193,11 @@
         var offset = 0;
         var total = 0;
         try {
-            // 先拿总数
+            var root = dataDir();
+            if (!root) throw new Error('数据目录不可用');
+            var file = cachePath();
+            var original = await AEFS.readFile(file);
+            if (original != null && !validCache(original)) throw new Error('现有效果缓存格式无效');
             var first = await runBatch(0);
             // error 为空串也是错（CSInterface 不可用/回调空 → evalScript resolve ''）。
             // truthy 判错会放行空串 → total:0 空缓存落盘并置 ready，
@@ -230,16 +230,9 @@
                 generatedAt: new Date().toISOString()
             };
             var jsonStr = JSON.stringify(payload);
-            var writeOk = await AEFS.writeFile(tmpPath(), jsonStr);
-            if (!writeOk) throw new Error('write tmp failed');
-            var renameOk = await AEFS.renameFile(tmpPath(), cachePath());
-            if (!renameOk) {
-                // rename 通道对已存在的目标文件可能失败：此时新数据已安全写入 tmp，
-                // 删旧缓存后重试一次，将"无缓存窗口"压缩到最小
-                try { await AEFS.deleteFile(cachePath()); } catch (_) {}
-                renameOk = await AEFS.renameFile(tmpPath(), cachePath());
-            }
-            if (!renameOk) throw new Error('rename failed');
+            if (root !== dataDir()) throw new Error('数据目录已变化');
+            var options = original == null ? { atomic: true, exclusive: true } : { atomic: true, expectedContent: original };
+            if (await AEFS.writeFile(file, jsonStr, options) !== true || root !== dataDir()) throw new Error('效果缓存保存失败');
 
             state = 'ready';
             progress = 100;
@@ -248,9 +241,7 @@
             return { ok: true, total: allItems.length };
         } catch (e) {
             console.warn('[EffectsCache] generate failed: ' + e);
-            // 失败不清理 .tmp：rename 兜底也失败时它已是唯一完整副本（旧缓存已为
-            // rename 让路删除），留盘可手工恢复（对齐 bootstrap saveToolsToJson 的
-            // 兜底）。refreshState 同样不再清理 .tmp，回退状态不会把副本删掉。
+
             generating = false; // 先落 flag 再重算，否则 refreshState 被 generating 短路成死调用
             refreshState();
             return { ok: false, error: String(e) };
@@ -292,12 +283,7 @@
     // 强制重新生成（模块设置"重新生成"）
     async function regenerate(onProgress) {
         setSkipFlag(false);
-        // 不预删正式缓存也不预删 .tmp：
-        // - 正式缓存靠 generate 的 tmp→rename 原子替换，预删会让中途失败摧毁旧缓存；
-        // - .tmp 可能是上次 rename 兜底失败保留的唯一完整副本（见 generate catch），
-        //   预删等于摧毁兜底；generate 的 writeFile 本就会覆盖它。且预删发生在
-        //   generate 的 ALREADY_GENERATING 检查之前——并发重试时会在在途 generate 的
-        //   writeFile(tmp)→rename 之间删掉 tmp，造成正式+临时双丢。只清进度即可。
+
         clearProgress();
         return generate(onProgress);
     }

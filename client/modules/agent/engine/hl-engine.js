@@ -214,6 +214,7 @@
     //   getLanguage(): Prism.languages.<name> 对象（未就绪返回 null）
     //   getLanguageName(): 语言名（script=javascript / shader=glsl）
     //   onPrismMissing(cb): Prism 未就绪时策略（script 传 loadPrismJs 重试；shader 不传=纯文本降级）
+    //   onRebuild(value): 可选，全部行节点替换完成后通知调用方恢复行标记。
     function create(options) {
         const $ta = typeof options.getTextarea === 'function' ? function () { return options.getTextarea(); } : function () { return null; };
         const $code = typeof options.getOverlay === 'function' ? function () { return options.getOverlay(); } : function () { return null; };
@@ -261,6 +262,7 @@
                 lines = res.lines.map((html, i) => ({ src: srcArr[i], html: html, open: res.open[i] || null }));
                 code.innerHTML = res.lines.map(h => '<div class="hl-line">' + h + '</div>').join('');
                 lastHighlightedCode = value;
+                if (typeof options.onRebuild === 'function') options.onRebuild(value);
                 if (wrap) wrap.classList.add('has-highlight');
                 if (statusEl) statusEl.textContent = 'Prism: OK';
                 syncScroll();

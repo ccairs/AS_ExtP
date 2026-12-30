@@ -28,6 +28,10 @@
         var lightboxCloseTimer = null;   // 关闭过渡定时器：重开时须取消，防 200ms 后把新开的图藏掉（对齐 canvas/sharedUtils）
         var formCache = {};  // 按模板ID缓存表单值，切换模板时保留
         var currentTemplateId = null;
+        var _submittedText = new Map();
+        var _submittedFiles = new WeakMap();
+        var _readingWorkflows = new Set();
+        var _workflowRevision = 0;
         // 当前正在执行的 form 任务 promptId（WS progress/executing 事件记录）。
         // 取消当前批次时 /interrupt 必须打到这张正在跑的（见 cancelFormBatch）；
         // 全局 currentPromptId 是"最后一次提交"，批量时指向排队末尾，打上去无效。
@@ -320,9 +324,16 @@
                         var file = ev.target.files[0];
                         if (!file) return;
                         var reader = new FileReader();
+                        _readingWorkflows.add(reader);
+                        _workflowRevision++;
+                        reader.onabort = function () { _readingWorkflows.delete(reader); };
+                        reader.onerror = function () {
+                            _readingWorkflows.delete(reader);
+                            showError(AEI18n.t('工作流加载失败: {detail}', { detail: (reader.error && reader.error.message) || file.name }));
+                        };
                         reader.onload = async function (rev) {
-                            var jsonContent = rev.target.result;
                             try {
+                                var jsonContent = rev.target.result;
                                 // 处理中状态：UI 格式（编辑器 Save）转换要拉 /object_info，
                                 // 冷启动首次可能秒级
                                 showStatus(AEI18n.t('正在导入工作流...'));
@@ -389,9 +400,15 @@
                                 }
                             } catch (err) {
                                 showError(AEI18n.t('工作流加载失败: {detail}', { detail: err.message }));
+                            } finally {
+                                _readingWorkflows.delete(reader);
                             }
                         };
-                        reader.readAsText(file);
+                        try { reader.readAsText(file); }
+                        catch (err) {
+                            _readingWorkflows.delete(reader);
+                            showError(AEI18n.t('工作流加载失败: {detail}', { detail: err.message }));
+                        }
                     });
                     input.click();
                 });
@@ -400,7 +417,11 @@
             var generateBtn = panel.querySelector('.comfyui-generate-btn');
             if (generateBtn) on(generateBtn, 'click', function () {
                 var values = collectParamValues();
-                ctrl.generate(values).catch(function (e) {
+                var fields = _formFields(true);
+                ctrl.generate(values).then(function (result) {
+                    if (!result || !(typeof result === 'string' || result.prompt_id)) return;
+                    fields.forEach(function (field) { field.submitted.set(field.key, field.value); });
+                }).catch(function (e) {
                     showError(AEI18n.t('生成失败: {detail}', { detail: e.message }), 'form');  // 表单生成失败终态，移除进度卡
                 });
             });
@@ -784,7 +805,7 @@
                 html += '<label>' + escapeHtml(AEI18n.t(p.label || p.key)) + '</label>';
 
                 if (p.type === 'textarea') {
-                    html += '<textarea data-key="' + safeKey + '" rows="3">' + escapeHtml(val) + '</textarea>';
+                    html += '<textarea data-key="' + safeKey + '" rows="3">' + escapeHtml(p.default) + '</textarea>';
                 } else if (p.type === 'number') {
                     html += '<div class="comfyui-slider-row">';
                     html += '<input type="range" class="comfyui-slider" data-key="' + safeKey + '"' + numAttr('min', p.min, 0) + numAttr('max', p.max, 100) + numAttr('step', p.step, 1) + ' value="' + escapeHtml(val || 0) + '">';
@@ -828,7 +849,7 @@
                     });
                     html += '</select>';
                 } else {
-                    html += '<input type="text" data-key="' + safeKey + '" value="' + escapeHtml(val) + '"' + (p.placeholder ? ' placeholder="' + escapeHtml(p.placeholder) + '"' : '') + '>';
+                    html += '<input type="text" data-key="' + safeKey + '" value="' + escapeHtml(p.default) + '"' + (p.placeholder ? ' placeholder="' + escapeHtml(p.placeholder) + '"' : '') + '>';
                 }
 
                 html += '</div>';
@@ -847,6 +868,11 @@
                 }
             }
             paramsContainer.innerHTML = html;
+            // 模板决定 defaultValue。切回时只恢复 value，保留用户可恢复的原始默认值。
+            paramsContainer.querySelectorAll('textarea[data-key], input[type="text"][data-key]').forEach(function (input) {
+                var key = input.dataset.key;
+                if (Object.prototype.hasOwnProperty.call(cached, key)) input.value = cached[key];
+            });
             bindParamEvents();
         }
 
@@ -1118,6 +1144,7 @@
             if (clearBtn) clearBtn.style.display = 'none';
             delete zone.dataset.filename;
             zone._file = null;
+            _submittedFiles.delete(zone);
         }
 
         function handleImageDrop(zone, file) {
@@ -1134,6 +1161,31 @@
             if (clearBtn) clearBtn.style.display = 'flex';
             zone.dataset.filename = file.name;
             zone._file = file;
+        }
+
+        // 仅检查当前表单中可清空的文本和参考文件。模板默认值、模型联动参数和隐藏模板缓存不阻止迁移。
+        function _formFields(includeDefaults) {
+            var fields = [];
+            var form = panel && panel.querySelector('.comfyui-params-form');
+            if (!form) return fields;
+            form.querySelectorAll('textarea[data-key], input[type="text"][data-key]').forEach(function (input) {
+                if (!input.disabled && !input.hidden && (includeDefaults || (input.value.trim() && input.value !== input.defaultValue))) {
+                    fields.push({ submitted: _submittedText, key: JSON.stringify([currentTemplateId, input.dataset.key]), value: input.value });
+                }
+            });
+            form.querySelectorAll('.comfyui-image-drop').forEach(function (zone) {
+                if (zone._file && !zone.hidden) fields.push({ submitted: _submittedFiles, key: zone, value: zone._file });
+            });
+            return fields;
+        }
+
+        function getMigrationGuard() {
+            var revision = _workflowRevision;
+            function unchanged() {
+                if (_readingWorkflows.size || revision !== _workflowRevision) return false;
+                return _formFields().every(function (field) { return field.submitted.get(field.key) === field.value; });
+            }
+            return unchanged() && unchanged;
         }
 
         function collectParamValues() {
@@ -1249,7 +1301,7 @@
             // 提交循环立即停止后续提交（在途 submit 返回后不再登记新的 form 任务，否则新任务
             // 不在本函数点击瞬间的 targets 快照里，clearQueue/interrupt 打不到）；本地解锁/
             // form-stale 收尾也不再依赖取消 HTTP 往返。请求成败只决定下方回执文案。
-            if (typeof ctrl.requestFormBatchCancel === 'function') ctrl.requestFormBatchCancel();
+            var epoch = typeof ctrl.requestFormBatchCancel === 'function' ? ctrl.requestFormBatchCancel() : undefined;
             var calls = [];
             function _issue(method, pid) {
                 if (typeof svc[method] !== 'function') return;
@@ -1282,10 +1334,8 @@
                 // 本地已按 stale 收尾（服务端任务可能仍在跑但不再改计数，且可再次取消——
                 // stale 已入 targets），回执仍如实报失败数。
                 if (failed < calls.length && typeof ctrl.settleFormBatchCancel === 'function') {
-                    ctrl.settleFormBatchCancel();
-                    // 与 settle 同条件收尾进度卡——此后不会再有完成/错误事件
-                    // 到达当前批次（来源已 stale、进度不再投递），不收尾卡片永久停留
-                    removeProgressCard();
+                    // 若取消回执回来时已开启下一批，进度卡和完成提示归新批次。
+                    if (ctrl.settleFormBatchCancel(epoch) !== false) removeProgressCard();
                 }
                 if (failed === 0) {
                     showStatus(AEI18n.t('已取消本批任务（') + targets.length + AEI18n.t(' 张）'), 'success');
@@ -1519,6 +1569,7 @@
         // 自有错误呈现），无条件移除会误伤正在批量生成的表单进度卡（进度仍在走
         // 但卡片消失）。不传 source 的调用（提示/操作失败类）同样不动进度卡。
         function showError(message, source) {
+            if ((!source || source === 'form') && typeof global.aeBeep === 'function') global.aeBeep('error');
             if (!panel) return;  // unbind 后 panel=null
             var resultsPanel = panel.querySelector('.comfyui-results');
             if (!resultsPanel) return;
@@ -1552,6 +1603,7 @@
         // 表单批量生成中画布提交失败会误伤其进度反馈。只有表单自身的提交失败（source==='form'）
         // 才移除进度卡；不传 source 的调用维持原行为（兼容）。
         function showNodeErrors(errorData, source) {
+            if ((!source || source === 'form') && typeof global.aeBeep === 'function') global.aeBeep('error');
             if (!panel) return;  // unbind 后 panel=null，LLM 工具提交失败时仍会调用
             var msg = '节点错误:';
             var hasDetails = false;
@@ -1756,7 +1808,6 @@
                     // 仍即时生效，文案保持原样。工作流目录已固定（只读展示，不参与保存）。
                     var _deferredKeys = [];
                     if (newSettings.defaultTemplate !== _origDefaultTemplate) _deferredKeys.push('默认模板');
-                    if (newSettings.defaultTemplate !== _origDefaultTemplate) _deferredKeys.push('默认模板');
                     ctrl.saveSettings(newSettings).then(function () {
                         if (_deferredKeys.length) {
                             showStatus(AEI18n.t('模块设置已保存（') + _deferredKeys.join('/') + AEI18n.t('将在重开面板后生效）'), 'success');
@@ -1843,6 +1894,7 @@
         return {
             bind: bind,
             unbind: unbind,
+            getMigrationGuard: getMigrationGuard,
             renderParams: renderParams,
             collectParamValues: collectParamValues,
             updateProgress: updateProgress,

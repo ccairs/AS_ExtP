@@ -22,13 +22,13 @@ AS_ExtP est publié sous licence MIT (voir [LICENSE](../LICENSE)). Ce document �
 
 > Ce projet ne participe pas à la distribution de ce binaire et n’assume aucune obligation de distribution GPL à son égard ; une installation par script réussie affiche une ligne de rappel GPL et conserve les textes de licence amont dans `vendor/ffmpeg/`. Si vous redistribuez un dossier contenant ffmpeg, il vous incombe de satisfaire les obligations GPL-3.0-or-later (joindre la licence, fournir le code source correspondant).
 
-### Node.js 22.23.2 — MIT
+### Node.js 22.24.0 — MIT
 
 | Élément | Description |
 | --- | --- |
 | Mode de distribution | Distribué avec le paquet Release complet (absent du dépôt source ; pour un clone source, installez Node ≥ 20.18 vous-même) |
 | Emplacement | `vendor/node/node.exe` |
-| Texte de licence intégral | `vendor/node/LICENSE` — l’original contenu dans `node-v22.23.2-win-x64.zip` officiel, avec les mentions de licence des composants intégrés à Node. Le script d’installation vérifie ce paquet de distribution avec le SHA-256 figé `1177b413…` (`tools/install.bat`, `tools/check-env.bat`), valeur identique à celle du `SHASUMS256.txt` amont ; le `node.exe` du paquet et celui de ce dossier ont le même hachage (`0d0f5e39…`) |
+| Texte de licence intégral | `vendor/node/LICENSE` — l’original contenu dans `node-v22.24.0-win-x64.zip` officiel, avec les mentions de licence des composants intégrés à Node. Le script d’installation vérifie ce paquet de distribution avec le SHA-256 figé `4263b6f7…` (`tools/install.bat`, `tools/check-env.bat`), valeur identique à celle du `SHASUMS256.txt` amont ; le `node.exe` du paquet et celui de ce dossier ont le même hachage (`f691be79…`) |
 | Usage | Environnement d’exécution du Bridge local et du serveur MCP stdio |
 
 ## 2. Dépendances npm (`vendor/node_modules/`, distribuées avec le paquet Release complet)
@@ -51,7 +51,7 @@ Sauf les paquets marqués ※ dans le tableau ci-dessous, chaque dossier de paqu
 | jszip | 3.10.1 | MIT OR GPL-3.0-or-later (utilisé ici sous MIT) |
 | lie | 3.3.0 | MIT |
 | lop | 0.4.2 | BSD-2-Clause |
-| mammoth | 1.12.1 | BSD-2-Clause |
+| mammoth | 1.12.3 | BSD-2-Clause |
 | option | 0.2.4 | BSD-2-Clause |
 | pako | 1.0.11 | MIT AND Zlib ※ (le paquet ne joint que le texte MIT ; texte intégral de Zlib en annexe) |
 | path-is-absolute | 1.0.1 | MIT |
